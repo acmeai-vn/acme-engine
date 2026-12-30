@@ -1,0 +1,103 @@
+#version 450
+
+// Prefill GEMM F32 kha dung moi thiet bi (BM=64, BN=64, BK=32, 16.9 KB LDS).
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint in_dim;
+    uint out_dim;
+    uint row_offset;
+    uint batch;
+    uint x_offset;
+    uint y_offset;
+    uint y_stride;
+    uint pad0;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { float w_buf[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x_buf[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y_out[]; };
+
+shared float smem_a[64 * 33];
+shared float smem_b[64 * 33];
+
+void main() {
+    uint bn0 = gl_WorkGroupID.x * 64u;
+    uint bm0 = gl_WorkGroupID.y * 64u;
+    if (bn0 >= p.out_dim || bm0 >= p.batch) {
+        return;
+    }
+
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+
+    float acc[8][4];
+    for (uint mi = 0u; mi < 8u; mi++) {
+        for (uint ni = 0u; ni < 4u; ni++) {
+            acc[mi][ni] = 0.0;
+        }
+    }
+
+    for (uint k_base = 0u; k_base < p.in_dim; k_base += 32u) {
+        for (uint pass = 0u; pass < 4u; pass++) {
+            uint r_loc = pass * 16u + (tid >> 3u);
+            uint ks = (tid & 7u) << 2u;
+            uint sm_off = r_loc * 33u + ks;
+            uint gm = bm0 + r_loc;
+            uint gk = k_base + ks;
+            if (gm < p.batch) {
+                uint gx = p.x_offset + gm * p.in_dim + gk;
+                for (uint c = 0u; c < 4u; c++) {
+                    smem_a[sm_off + c] = (gk + c < p.in_dim) ? x_buf[gx + c] : 0.0;
+                }
+            } else {
+                for (uint c = 0u; c < 4u; c++) {
+                    smem_a[sm_off + c] = 0.0;
+                }
+            }
+
+            uint gn = bn0 + r_loc;
+            if (gn < p.out_dim) {
+                uint gw = gn * p.in_dim + gk;
+                for (uint c = 0u; c < 4u; c++) {
+                    smem_b[sm_off + c] = (gk + c < p.in_dim) ? w_buf[gw + c] : 0.0;
+                }
+            } else {
+                for (uint c = 0u; c < 4u; c++) {
+                    smem_b[sm_off + c] = 0.0;
+                }
+            }
+        }
+        barrier();
+
+        uint k_lim = min(32u, p.in_dim - k_base);
+        for (uint k = 0u; k < k_lim; k++) {
+            float a_reg[8];
+            for (uint mi = 0u; mi < 8u; mi++) {
+                a_reg[mi] = smem_a[(ly + mi * 8u) * 33u + k];
+            }
+            for (uint ni = 0u; ni < 4u; ni++) {
+                float b_val = smem_b[(lx + ni * 16u) * 33u + k];
+                for (uint mi = 0u; mi < 8u; mi++) {
+                    acc[mi][ni] += a_reg[mi] * b_val;
+                }
+            }
+        }
+        barrier();
+    }
+
+    for (uint mi = 0u; mi < 8u; mi++) {
+        uint gm = bm0 + ly + mi * 8u;
+        if (gm < p.batch) {
+            uint row_base = p.y_offset + gm * p.y_stride + p.row_offset;
+            for (uint ni = 0u; ni < 4u; ni++) {
+                uint gn = bn0 + lx + ni * 16u;
+                if (gn < p.out_dim) {
+                    y_out[row_base + gn] = acc[mi][ni];
+                }
+            }
+        }
+    }
+}

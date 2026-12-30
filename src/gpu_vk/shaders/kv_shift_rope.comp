@@ -1,0 +1,165 @@
+#version 450
+
+// Dich cua so KV cho KvMode::Shift va xoay lai RoPE delta am cho Key da dich.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint layer;
+    uint n_ctx;
+    uint n_kv_heads;
+    uint head_dim;
+    uint rope_dim;
+    uint sink_tokens;
+    uint stride;
+    uint moved;
+    uint kv_type;
+    uint rope_layout;
+    uint phase;
+    float rope_theta;
+} p;
+
+layout(set = 0, binding = 0) buffer KvK { uint kv_k[]; };
+layout(set = 0, binding = 1) buffer KvV { uint kv_v[]; };
+layout(set = 0, binding = 2) buffer KvKs { float kv_ks[]; };
+layout(set = 0, binding = 3) buffer KvVs { float kv_vs[]; };
+layout(set = 0, binding = 4) buffer TmpK { uint tmp_k[]; };
+layout(set = 0, binding = 5) buffer TmpV { uint tmp_v[]; };
+layout(set = 0, binding = 6) buffer TmpKs { float tmp_ks[]; };
+layout(set = 0, binding = 7) buffer TmpVs { float tmp_vs[]; };
+
+shared float k_smem[256];
+shared float inv_arr[16];
+
+int round_away(float v) {
+    return v >= 0.0 ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
+}
+
+uint q8_group_size(uint hd) {
+    if (hd >= 32u && (hd & 31u) == 0u) {
+        return 32u;
+    }
+    if (hd >= 16u && (hd & 15u) == 0u) {
+        return 16u;
+    }
+    return max(hd, 1u);
+}
+
+float i8_at(uint w, uint b) {
+    return float(bitfieldExtract(int(w), int(b * 8u), 8));
+}
+
+void main() {
+    uint pair = gl_WorkGroupID.x;
+    if (pair >= p.moved * p.n_kv_heads) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint tok = pair / p.n_kv_heads;
+    uint h = pair % p.n_kv_heads;
+    uint kvw = p.n_kv_heads * p.head_dim;
+
+    uint src_pos = p.sink_tokens + p.stride + tok;
+    uint dst_pos = p.sink_tokens + tok;
+
+    uint src_elem = (p.layer * p.n_ctx + src_pos) * kvw + h * p.head_dim;
+    uint dst_elem = (p.layer * p.n_ctx + dst_pos) * kvw + h * p.head_dim;
+    uint tmp_elem = pair * p.head_dim;
+
+    uint words_per_head = (p.kv_type == 0u) ? p.head_dim : ((p.kv_type == 1u) ? (p.head_dim >> 1u) : (p.head_dim >> 2u));
+    uint src_w = (p.kv_type == 0u) ? src_elem : ((p.kv_type == 1u) ? (src_elem >> 1u) : (src_elem >> 2u));
+    uint dst_w = (p.kv_type == 0u) ? dst_elem : ((p.kv_type == 1u) ? (dst_elem >> 1u) : (dst_elem >> 2u));
+    uint tmp_w = (p.kv_type == 0u) ? tmp_elem : ((p.kv_type == 1u) ? (tmp_elem >> 1u) : (tmp_elem >> 2u));
+
+    uint gs = q8_group_size(p.head_dim);
+    uint n_grp = p.head_dim / gs;
+    uint g_count = min(n_grp, 16u);
+
+    if (p.phase == 0u) {
+        for (uint w = tid; w < words_per_head; w += 64u) {
+            tmp_k[tmp_w + w] = kv_k[src_w + w];
+            tmp_v[tmp_w + w] = kv_v[src_w + w];
+        }
+        if (p.kv_type == 2u && tid < g_count) {
+            uint s_idx = ((p.layer * p.n_ctx + src_pos) * p.n_kv_heads + h) * g_count + tid;
+            tmp_ks[pair * g_count + tid] = kv_ks[s_idx];
+            tmp_vs[pair * g_count + tid] = kv_vs[s_idx];
+        }
+        return;
+    }
+
+    for (uint w = tid; w < words_per_head; w += 64u) {
+        kv_v[dst_w + w] = tmp_v[tmp_w + w];
+    }
+    if (p.kv_type == 2u && tid < g_count) {
+        uint s_dst = ((p.layer * p.n_ctx + dst_pos) * p.n_kv_heads + h) * g_count + tid;
+        kv_vs[s_dst] = tmp_vs[pair * g_count + tid];
+    }
+
+    for (uint d_i = tid; d_i < p.head_dim; d_i += 64u) {
+        float val;
+        if (p.kv_type == 0u) {
+            val = uintBitsToFloat(tmp_k[tmp_w + d_i]);
+        } else if (p.kv_type == 1u) {
+            vec2 pw = unpackHalf2x16(tmp_k[tmp_w + (d_i >> 1u)]);
+            val = ((d_i & 1u) == 1u) ? pw.y : pw.x;
+        } else {
+            uint grp = min(d_i / gs, g_count - 1u);
+            float d_sc = tmp_ks[pair * g_count + grp];
+            val = d_sc * i8_at(tmp_k[tmp_w + (d_i >> 2u)], d_i & 3u);
+        }
+        k_smem[d_i] = val;
+    }
+    barrier();
+
+    uint half_rope = p.rope_dim >> 1u;
+    for (uint pair_i = tid; pair_i < half_rope; pair_i += 64u) {
+        float freq_exp = -2.0 * float(pair_i) / float(p.rope_dim);
+        float angle = -float(p.stride) * exp(freq_exp * log(p.rope_theta));
+        float c = cos(angle);
+        float s = sin(angle);
+        uint i0 = (p.rope_layout == 0u) ? pair_i : (pair_i << 1u);
+        uint i1 = (p.rope_layout == 0u) ? (pair_i + half_rope) : (i0 + 1u);
+        float x0 = k_smem[i0];
+        float x1 = k_smem[i1];
+        k_smem[i0] = x0 * c - x1 * s;
+        k_smem[i1] = x0 * s + x1 * c;
+    }
+    barrier();
+
+    if (p.kv_type == 0u) {
+        for (uint i = tid; i < p.head_dim; i += 64u) {
+            kv_k[dst_w + i] = floatBitsToUint(k_smem[i]);
+        }
+    } else if (p.kv_type == 1u) {
+        uint half_hd = p.head_dim >> 1u;
+        for (uint wi = tid; wi < half_hd; wi += 64u) {
+            kv_k[dst_w + wi] = packHalf2x16(clamp(vec2(k_smem[wi << 1u], k_smem[(wi << 1u) + 1u]), vec2(-65504.0), vec2(65504.0)));
+        }
+    } else {
+        if (tid < g_count) {
+            uint g_off = tid * gs;
+            float amax = 0.0;
+            for (uint i = 0u; i < gs; i++) {
+                amax = max(amax, abs(k_smem[g_off + i]));
+            }
+            float sc = amax / 127.0;
+            uint s_dst = ((p.layer * p.n_ctx + dst_pos) * p.n_kv_heads + h) * g_count + tid;
+            kv_ks[s_dst] = sc;
+            inv_arr[tid] = (sc != 0.0) ? (1.0 / sc) : 0.0;
+        }
+        barrier();
+        uint q_words = p.head_dim >> 2u;
+        for (uint wi = tid; wi < q_words; wi += 64u) {
+            uint base = wi << 2u;
+            uint grp = min(base / gs, g_count - 1u);
+            float inv = inv_arr[grp];
+            uint packed = 0u;
+            for (uint b = 0u; b < 4u; b++) {
+                int q = clamp(round_away(k_smem[base + b] * inv), -127, 127);
+                packed |= (uint(q) & 0xFFu) << (b * 8u);
+            }
+            kv_k[dst_w + wi] = packed;
+        }
+    }
+}

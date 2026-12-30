@@ -1,0 +1,67 @@
+#version 450
+
+// SwiGLU tai cho (ho tro ghi f16x2 khi pad0 != 0):
+// Khi ffn_len_if_fused > 0: up chua cap [gate_row, up_row] xen ke stride 2*ffn_len, ghi ra gate.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint len;
+    uint ffn_len_if_fused;
+    uint pad0; // != 0: ghi packed f16x2 vao gate_u32[0 .. len/2]
+    uint pad1;
+} p;
+
+layout(set = 0, binding = 0) buffer GateBuf { uint gate_u32[]; };
+layout(set = 0, binding = 1) readonly buffer UpBuf { float up[]; };
+layout(set = 0, binding = 2) readonly buffer GateInBuf { float gate_in[]; };
+
+void main() {
+    if (p.pad0 != 0u) {
+        uint half_len = p.len >> 1u;
+        uint i2 = gl_GlobalInvocationID.x;
+        if (i2 >= half_len) {
+            return;
+        }
+        uint i0 = i2 << 1u;
+        uint i1 = i0 + 1u;
+        float y0;
+        float y1;
+        if (p.ffn_len_if_fused > 0u) {
+            uint tok = i0 / p.ffn_len_if_fused;
+            uint col = i0 % p.ffn_len_if_fused;
+            uint base = tok * (p.ffn_len_if_fused << 1u) + col;
+            float g0 = up[base];
+            float u0 = up[base + p.ffn_len_if_fused];
+            float g1 = up[base + 1u];
+            float u1 = up[base + 1u + p.ffn_len_if_fused];
+            y0 = (g0 / (1.0 + exp(-g0))) * u0;
+            y1 = (g1 / (1.0 + exp(-g1))) * u1;
+        } else {
+            float g0 = gate_in[i0];
+            float g1 = gate_in[i1];
+            y0 = (g0 / (1.0 + exp(-g0))) * up[i0];
+            y1 = (g1 / (1.0 + exp(-g1))) * up[i1];
+        }
+        gate_u32[i2] = packHalf2x16(clamp(vec2(y0, y1), vec2(-65504.0), vec2(65504.0)));
+        return;
+    }
+
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.len) {
+        return;
+    }
+    if (p.ffn_len_if_fused > 0u) {
+        uint tok = i / p.ffn_len_if_fused;
+        uint col = i % p.ffn_len_if_fused;
+        uint base = tok * (p.ffn_len_if_fused << 1u) + col;
+        float g = up[base];
+        float u = up[base + p.ffn_len_if_fused];
+        float silu = g / (1.0 + exp(-g));
+        gate_u32[i] = floatBitsToUint(silu * u);
+    } else {
+        float g = gate_in[i];
+        float silu = g / (1.0 + exp(-g));
+        gate_u32[i] = floatBitsToUint(silu * up[i]);
+    }
+}

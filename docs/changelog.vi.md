@@ -1,0 +1,379 @@
+# Lịch sử phiên bản & Công nghệ — Engine B (`minimind-engine`)
+
+Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`minimind-engine`)** từ `v0.0.0` đến **`v0.9.3`**. Mỗi mốc ghi rõ:
+1. **Công nghệ / kỹ thuật áp dụng** (kèm link tài liệu gốc & spec/code nội bộ).
+2. **Vấn đề / điểm nghẽn được khắc phục**.
+3. **Kết quả đo thực tế** (trên máy chuẩn `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics`, model `Qwen3-0.6B` & `MiniMind-3`).
+
+> Mốc so sánh đối thủ: **`llama.cpp b13141`** (Vulkan `-ngl 99 -fa 1` trên `qwen3-0.6b-q4_k_m-pad.gguf`): `pp512 / tg128` = **`2393.88 / 79.79 tok/s`** (`kv=q8_0`), **`2594.68 / 79.94 tok/s`** (`kv=f16`).
+
+---
+
+## Bảng tổng quan tiến hóa (`v0` → `v0.9.3`)
+
+| Phiên bản | Commit / Trạng thái | `Qwen3-0.6B` `pp512 / tg128` | Cột mốc chính |
+|---|---|---:|---|
+| **`v0.0.0` (`v0`)** | nền tảng | `1.5 / 1.4` *(1T `scalar` `F16`, 16/16)* | Chạy được model GGUF đầu tiên bằng Rust thuần, `0` proc-macro |
+| **`v0.1.0` (`v1`)** | đa luồng + SIMD | `45.6 / 33.3` *(8T `avx2` `Q4_0`)* | `Q8_0`/`Q4_0`, `ThreadPool`, `AVX2`/`NEON`, chat CLI |
+| **`v0.2.0` (`v2`)** | K-quant + Flash-Attn CPU | `167.4 / 26.4` *(8T `avx512` `Q4_K_M + q8`)* | `Q4_K_M`/`Q6_K`, `AVX-512`, `KV q8`/`shift`, Flash-Attention CPU |
+| **`v0.3.0` (`v3`)** | GPU `wgpu` đầu tiên | `474.0 / 51.5` *(Full-GPU `wgpu`)* | Hybrid/Full-GPU qua WebGPU (`WGSL`), vượt CPU `2.83×` prefill |
+| **`v0.4.0` (`v4`)** | Serving & Speculative | `468.4 / 51.6` *(Full-GPU `wgpu`)* | OpenAI HTTP/SSE, Grammar/`VocabTrie`, Tool Calling, Speculative, Continuous Batching |
+| **`v0.5.0` (`v5`)** | Tối ưu CPU/GPU lớn | `759.9 / 66.5` *(GPU)* · `558.6 / 63.5` *(CPU)* | `Repacked4x4`, 1-submit `wgpu`, `KV Q8_G`, **CPU `q8` decode vượt `llama.cpp` +71.7%** |
+| **`v0.6.0` (`v6`)** | Kernel VNNI & Split-K | `746.2 / 62.8` *(Win Balanced)* | Fused norm/swiglu+quant, `Repacked8x8`, Split-K `wgpu`, `vec4` GEMV |
+| **`v0.6.1` (`v6.1`)** | Vá nút thắt CPU | `792.9 / 71.6` *(GPU)* · `522.5 / 70.4` *(CPU)* | Dynamic stealing grain `[1..16]`, GQA KV-sharing, L1D `MT=8`, load nhanh `2.6×` |
+| **`v0.7.0` (`v7`)** | `b5d3940` | `1567.4 / 78.7` *(Native Vulkan)* | Native Vulkan 1.3 (`ash`, `coopmat` + `dp4a`), **Prefill tăng `2.04×` `wgpu`** |
+| **`v0.7.1` (`v7.1`)** | `620eb78` | `2428.2 / 76.3` *(Vulkan `Q4_K_M q8`)* | `coopmat_128` `128×64`, `uvec4` group-8, fused RoPE/KV — **Prefill vượt `llama.cpp` +2.0%** |
+| **`v0.7.2`** *(ILP P1)* | `5931436` | — *(pipeline lượng tử hoá)* | Lượng tử hoá ILP hai ràng buộc True Fisher Pha 1 (`profile-kernels`, `--plan`) |
+| **`v0.8.0`** *(ILP P2 + 3 đề xuất)* | `6d6a80b` | `2410.0 / 75.7` *(`Q4_K_M`)* · **`2358.0 / 82.6`** *(`ilp-fast+AquaPIC`)* | `Q5_0`/`IQ4_NL`, `AquaPIC` GPTQ, Stage 2 kernels, `KVBits` `MMKV` v1 (**nén KV `57.3×`**) |
+| **`v0.8.1`** *(Gói 1)* | đã đo & kiểm chứng | `2432.9 / 80.7` *(`Q4_K_M q8`)* · **`2346.7 / 84.8`** *(`ilp-fast+AquaPIC`)* | `Q6_K` 8-block `105×uvec4` zero-pad, `matvec` 4-row pair-interleaved, `kv=f16` zero-conv FA, `coopmat_128` `XBuf uvec4` |
+| **`v0.8.2`** *(Gói 2)* | `3a8050b` | **`KVBits r=64`**: `1753.6 / 69.5` *(`pp512`)* · `1004.8 / 62.0` *(`pp2048`)* | `KVBits` `f16x2` transposed `E/D`, Split-K + GQA + `uvec4` + `dp4a` + fused `Q8_1` (**decode nhanh `2.29×–4.46×`**) |
+| **`v0.8.3`** *(XGrammar)* | `b805a41` | **`Qwen3-0.6B` JSON Schema**: **`82.68` vs `82.29 tok/s`** *(~100% free decode)* | XGrammar adaptive mask cache (`6.083 →` **`0.014 ms/tok`**), server `GrammarCache`, Vulkan GPU masked Top-K |
+| **`v0.8.4`** *(NumericBridge)* | `6d9a1c4` | — *(khung chẩn đoán `0` overhead đường nóng)* | Trace từng tầng chéo backend + auto-bisect (`engine parity`, `tests/parity_bridge.rs`), khoanh vùng nhiễu `Q8_G` `L0` trên `Qwen3` |
+| **`v0.9.0`** *(Speculative v2)* | `ec6d85a` | **`247.0 tok/s`** *(repeat `100%`)* · **`220.7 tok/s`** *(`bench`)* · **`40.8 tok/s`** *(`F16+Q4_K_M`)* | Vulkan 1-submit Batched Verify (`VkVerifyBuffers`), Prompt Lookup N-gram (`--draft-ngram`, 0 draft model), vá lỗi `flash_attn_prefill_coopmat` RDNA3 |
+| **`v0.9.1`** *(EAGLE-3 sidecar)* | `a02691b` | **`F16` + SpecForge**: **`35.8 tok/s`** *(`+30%` vs `27.5`)* · **`Q4_K_M`**: `61.3%` accept (`K=8`) | Sidecar chuẩn **`LlamaForCausalLMEagle3`** (`MMEG` v1), converter HF (`convert_hf_eagle3.py`), Colab GPU trainer (`train_eagle3.py`), 3-layer Vulkan feature tap (`0` sửa shader) |
+| **`v0.9.2`** *(EAGLE-3 GPU Draft)* | `7ab805e` | **`Q4_K_M`**: **`103.4 tok/s`** *(`+26.6%` vs `81.7`)* · **`F16`**: **`77.4 tok/s`** *(`2.94×` vs `26.3`)* | `VkEagleDraft` 1-layer GPU Vulkan (`0` sửa `.spv`, `Q8_0` mặc định, `Q4_0` qua `MM_EAGLE3_GPU_QUANT=q4`), GPU Verify Batch Argmax (`B × 8 B`), Auto-Bypass `K=0` (`draft` `10.3 → 1.63 ms/tok`, **`6.3×`**) |
+| **`v0.9.3`** *(Small-Batch `dp4a`)* | hiện tại | **`bench ngram`**: **`320.7 tok/s`** *(`4.05×`)* · **`E3 Q4_K_M`**: **`131.1 tok/s`** *(`1.53×`)* | 4 shader `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, `0` shared mem, `0` spill), **`56` shader SPIR-V**, `verify` `~25 → ~15.5 ms`, prefill `5 tok` `47.9 → 18.2 ms` |
+
+---
+
+## Chi tiết từng phiên bản
+
+### `v0.0.0` (`v0`) — Khởi tạo engine thuần Rust tối giản
+- **Spec & tài liệu:** [`B-v0-spec.md`](specs/B-v0-spec.md)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - [GGUF v2/v3](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) đọc zero-copy qua [`memmap2`](https://docs.rs/memmap2/0.9.5/memmap2/).
+  - Kiến trúc Decoder-only Transformer: [RMSNorm (`arXiv:1910.07467`)](https://arxiv.org/abs/1910.07467), [RoPE (`arXiv:2104.09864`)](https://arxiv.org/abs/2104.09864), [SwiGLU (`arXiv:2002.05202`)](https://arxiv.org/abs/2002.05202), [GQA (`arXiv:2305.13245`)](https://arxiv.org/abs/2305.13245).
+  - Byte-level BPE chuẩn GPT-2 ([Radford et al., 2019](https://cdn.openai.com/better-language-models/language_models_are_unsupervised_multitask_learners.pdf)) & RNG tất định [ChaCha20 (RFC 8439)](https://datatracker.ietf.org/doc/html/rfc8439).
+  - Thiết kế **0 crate proc-macro**, tự viết `AppError`, CLI parser và đường nóng decode `0` cấp phát heap (`Scratch` tĩnh).
+- **Khắc phục vấn đề gì:** Có một engine suy luận tự chủ hoàn toàn bằng Rust, build/kiểm tra được ngay cả khi thiếu linker C/MSVC, chạy được checkpoint `F32`/`F16` đúng tuyệt đối làm chuẩn đối chiếu.
+- **Kết quả đạt được:** `Qwen3-0.6B F16` (1T `scalar`, 16/16): **`1.5 / 1.4 tok/s`**, RSS `1.200 MB`; nền tảng kiểm chứng số học sạch cho toàn bộ các phiên bản sau.
+
+---
+
+### `v0.1.0` (`v1`) — Đa luồng CPU, SIMD & lượng tử hoá `Q8_0`/`Q4_0`
+- **Spec:** [`B-v1-spec.md`](specs/B-v1-spec.md)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - Lượng tử hoá khối 32 phần tử [`Q8_0` / `Q4_0`](https://github.com/ggml-org/ggml/blob/master/ggml/src/ggml-quants.c) + kích hoạt động `Q8_0`.
+  - Dispatch tập lệnh SIMD lúc chạy: [Intel AVX2 + FMA + F16C](https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html) & [ARM NEON / `sdot` (`dotprod`)](https://developer.arm.com/architectures/instruction-sets/intrinsics/).
+  - `ThreadPool` cố định tự viết (`spin-then-park` tránh tốn overhead OS mutex) + `mmap` prefetch (`PrefetchVirtualMemory` / `posix_fadvise`).
+- **Khắc phục vấn đề gì:** Giải quyết tốc độ `1.4 tok/s` quá chậm và RAM lớn của bản `v0` (`F16` 1 luồng `scalar`).
+- **Kết quả đạt được:**
+  - `Qwen3-0.6B` (8T `avx2`): `F16` `31.3 / 25.1` (**~20×** `v0`), `Q8_0` `40.8 / 30.8`, **`Q4_0` `45.6 / 33.3 tok/s`** (RSS giảm còn `730 MB`).
+  - `MiniMind-3` (64M, 8T `avx2`): `Q4_0` đạt **`370.2 / 268.8 tok/s`** (RSS `63 MB`).
+
+---
+
+### `v0.2.0` (`v2`) — `Q4_K_M`/`Q6_K`, AVX-512, Flash-Attention CPU & `KV shift`
+- **Spec:** [`B-v2-spec.md`](specs/B-v2-spec.md)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - K-quants [`Q4_K` / `Q4_K_M` / `Q6_K`](https://github.com/ggml-org/llama.cpp/pull/1684) (`QK_K = 256`, super-block scales/mins).
+  - [Intel AVX-512 F/BW/VL + VNNI](https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html) cho dot-product `i8×u8`.
+  - [FlashAttention-2 (`arXiv:2307.08691`)](https://arxiv.org/abs/2307.08691) dạng online softmax tiling (`Bk = 64`) trên CPU (không cấp phát ma trận `T×T`).
+  - [StreamingLLM Attention Sinks (`arXiv:2309.17453`)](https://arxiv.org/abs/2309.17453) cho `--kv-mode shift` + `KV f16`/`q8` xoay lại RoPE tại chỗ.
+- **Khắc phục vấn đề gì:** Nén nhỏ model hơn mà giữ chất lượng cao hơn `Q4_0`; chạy prefill nhanh theo lô (GEMM); trò chuyện dài vượt `ctx` không bị crash `ContextOverflow`; tối ưu RAM KV cache.
+- **Kết quả đạt được:**
+  - `Qwen3-0.6B Q4_K_M + KV q8` (8T `avx512`): **`167.4 / 26.4 tok/s`** (**3.67×** prefill `v1`), RSS giảm xuống **`474 MB`**.
+  - `MiniMind-3 Q4_K_M + KV q8` (8T `avx512`): **`1253.2 / 301.7 tok/s`** (RSS `54 MB`).
+  - Chất lượng lượng tử hoá `Q8_0` lệch chỉ `0.44%–1.13%` PPL; `Q4_K_M` giữ Top-1 `76.64%–80.74%`.
+
+---
+
+### `v0.3.0` (`v3`) — GPU Compute đa nền tảng qua `wgpu` (`WGSL`)
+- **Spec:** [`B-v3-spec.md`](specs/B-v3-spec.md)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - [WebGPU / WGSL](https://www.w3.org/TR/webgpu/) qua crate [`wgpu =24.0.5`](https://docs.rs/wgpu/24.0.5/wgpu/) (`Vulkan`/`DX12`/`Metal`, **0 `unsafe`** trong `engine/src/gpu/`).
+  - Kiến trúc Hybrid (`prefill` GPU + `decode` CPU) & Full-GPU (`--gpu-offload all`), chia chunk `--gpu-prefill-chunk` tránh Windows TDR (`WATCHDOG 141`).
+  - `argmax` trên GPU giảm truyền `logits` lớn từ GPU về CPU.
+- **Khắc phục vấn đề gì:** Khai thác sức mạnh tính toán song song của iGPU/GPU (đặc biệt ở pha Prefill đọc prompt dài) mà vẫn giữ tương thích đa nền tảng không cần cài CUDA SDK.
+- **Kết quả đạt được:**
+  - `Qwen3-0.6B Q4_K_M + KV q8` (Radeon 780M): Hybrid **`460.4 / 24.5 tok/s`** (**2.75×** CPU `v2`); Full-GPU **`474.0 / 51.5 tok/s`** (**2.83×** prefill, **1.95×** decode CPU `v2`).
+  - `MiniMind-3` Full-GPU: **`2811.0 / 250.5 tok/s`**.
+
+---
+
+### `v0.4.0` (`v4`) — OpenAI HTTP Server, Grammar, Speculative & Continuous Batching
+- **Spec:** [`B-v4-spec.md`](specs/B-v4-spec.md)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - JSON parser ([RFC 8259](https://datatracker.ietf.org/doc/html/rfc8259)) & HTTP/1.1 + Server-Sent Events ([WHATWG SSE](https://html.spec.whatwg.org/multipage/server-sent-events.html)) viết thuần `std` (`0` `serde`, `0` `tokio`, `0` `unsafe`).
+  - Pushdown Grammar / JSON Schema / [GBNF](https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md) + `VocabTrie` (`0` heap alloc khi tính mask) & Tool Calling.
+  - [Speculative Decoding (`arXiv:2211.17192`)](https://arxiv.org/abs/2211.17192) không mất chất lượng (Leviathan et al., adaptive `K` + `KvCache::truncate`).
+  - [Orca Continuous Batching (OSDI'22)](https://www.usenix.org/conference/osdi22/presentation/yu) & Prefix Caching tái dùng KV cache chung.
+- **Khắc phục vấn đề gì:** Đưa engine từ CLI thử nghiệm lên server phục vụ ứng dụng thật (tương thích API OpenAI), ép đầu ra JSON đúng schema, tăng tốc độ giải mã bằng draft model và phục vụ nhiều người dùng cùng lúc.
+- **Kết quả đạt được:**
+  - `VocabTrie compute_mask`: `0.012 ms/tok` (`Part A 78M`), `6.134 ms/tok` (`Qwen3-0.6B`, `vocab=151.643`).
+  - Continuous Batching 4 slot: **`250.1 tok/s`** (**1.49×** so với 1 slot `167.5 tok/s`).
+  - Prefix Caching: giảm **76.2% TTFT** (`291.1 ms → 69.2 ms`).
+  - Speculative (`Qwen3 F16` + `Q4_K_M`): `accept_rate = 97.4%`, decode `1.06×` (sẽ cao hơn khi draft nhỏ hơn).
+
+---
+
+### `v0.5.0` (`v5`) — Bứt phá CPU & GPU `wgpu` (`Repacked4x4`, 1-submit, `Q8_G`)
+- **Spec:** [`B-v5-spec.md`](specs/B-v5-spec.md)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - CPU: `RepackedWeights` compact offset-0 4-hàng (`align(16)`) + fused `QKV`/`GateUp`, L2-blocked 16-token SIMD GEMM panels, `axpy_f16`/`f32` SIMD, dynamic `AtomicUsize` work-stealing `ThreadPool`.
+  - KV Cache: lượng tử hoá sub-group **`Q8_G`** (`G=32` cho `head_dim=128/96`, `G=16` cho `head_dim=80`) giảm ảnh hưởng K-outlier.
+  - GPU `wgpu`: gộp **1 `CommandEncoder` + 1 `ComputePass` + 1 `queue.submit`**, `argmax_topk.wgsl` đọc về tối đa `1.024 B`, `vec4<f32>` tiled GEMM `16 KB` LDS.
+- **Khắc phục vấn đề gì:** Loại bỏ overhead gọi `queue.submit` nhiều lần mỗi token trên GPU, bỏ việc đọc nhảy cóc và giải nén lặp lại trọng số trên CPU, nâng mạnh độ chính xác `KV q8`.
+- **Kết quả đạt được:**
+  - **CPU `Qwen3-0.6B Q4_K_M + KV q8`:** `558.6 /` **`63.5 tok/s`** (**+71.7% vượt `llama.cpp` `36.98 tok/s`**!); `KV f16`: **`721.1 / 73.0 tok/s`** (**6.93× / 5.70×** `v0.4.0`).
+  - **Full-GPU `wgpu` `Qwen3-0.6B Q4_K_M`:** `783.4 / 66.6` (`kv=f16`), `759.9 / 66.5` (`kv=q8`) — **đạt 81–87% decode `llama.cpp` Vulkan** dù bị giới hạn bởi `WGSL`.
+  - Top-1 agreement `Qwen3 Q4_K_M + KV q8`: tăng từ `66.09%` (`v2`) → **`77.78%`**.
+  - `MiniMind-3`: CPU 8T **`4685.7 / 544.8`**, GPU **`3797.2 / 409.8 tok/s`**.
+
+---
+
+### `v0.6.0` (`v6`) — Tối ưu sâu VNNI 512-bit, `Repacked8x8` & Split-K `wgpu`
+- **Spec:** [`B-v6-spec.md`](specs/B-v6-spec.md)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - CPU: fused `rmsnorm_quantize_*` / `swiglu_quantize_*`, `gemv_4rows_{q6k,q8_0}_vnni512`, `dot_i8_i8_vnni512` (64 pt/lượt), `--repack-width <4|8|auto>` (`Repacked8x8` `align(32)`), `_mm_prefetch`.
+  - GPU `wgpu`: `matvec_*_subgroup.wgsl` (`vec4<f32>`), Split-K Flash-Decoding (`flash_attn_decode_splitk.wgsl` dùng `subgroupShuffleXor` khi `n_kv >= 128`), fused `qk_norm_rope.wgsl`, `8×4` `matmul_*.wgsl`.
+- **Khắc phục vấn đề gì:** Giảm lượt đọc/ghi RAM trung gian giữa RMSNorm/SwiGLU và bước lượng tử hoá, giảm phân kỳ/băng thông Flash-Attention decode ở context dài trên GPU.
+- **Kết quả đạt được:**
+  - GPU `wgpu` tiếp tục cải thiện độ trễ mỗi token (`dispatch` giảm nhờ fused `qk_norm_rope`).
+  - Lộ ra nút thắt static GEMV split + `ucrtbase!roundf/expf` trên CPU (`v0.6.0` đo ở Win Balanced: `449.0 / 29.9` CPU) — được sửa triệt để ở `v0.6.1`.
+
+---
+
+### `v0.6.1` (`v6.1`) — Vá nút thắt CPU, GQA KV-sharing & L1D `MT=8`
+- **Spec:** [`B-v6-spec.md`](specs/B-v6-spec.md)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - Quay về dynamic work-stealing GEMV với `grain` giới hạn `clamp(1, 16)` + GQA KV-sharing (`flash_kv_group_online`).
+  - Thay `ucrtbase!roundf/expf` trong `quantize_block_q8_{k,0}`, `rmsnorm_scale_slice`, `swiglu_slice` bằng SIMD AVX-512/AVX2 thuần thanh ghi (`exp(-g)` bậc 9 `f64→f32`).
+  - `gemm_mtile4_*` L1D-blocked (`MT=8`), `DEFAULT_PREFILL_BATCH=512`, song song hoá `RepackedWeights` bằng `std::thread::scope`.
+- **Khắc phục vấn đề gì:** Chấm dứt nghẽn `Condvar` straggler ở 8 luồng CPU, cắt overhead gọi hàm toán học CRT và giảm thời gian nạp model.
+- **Kết quả đạt được:**
+  - CPU 8T `Qwen3-0.6B Q4_K_M`: `KV f16` bật lại **`522.5 / 70.4 tok/s`** (**+135% decode vs `v0.6.0`**), `KV q8` **`408.1 / 61.7 tok/s`** (**+83.4% vượt `llama.cpp` `33.65`**).
+  - Full-GPU `wgpu` `Q4_K_M + KV q8`: **`792.9 / 71.6 tok/s`** (**92.5%** decode `llama.cpp`).
+  - Thời gian nạp model (`load_ms`): `Qwen3-0.6B` giảm **`~555 ms → 194 ms`**, `MiniMind-3` **`39.4 ms → 13.3 ms`**.
+
+---
+
+### `v0.7.0` (`v7`, `b5d3940`) — Backend Native Vulkan 1.3 Compute (`coopmat` + `dp4a`)
+- **Spec:** [`B-v7-spec.md`](specs/B-v7-spec.md)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - [Vulkan 1.3](https://registry.khronos.org/vulkan/specs/1.3-extensions/html/vkspec.html) nạp động qua [`ash =0.38.0`](https://docs.rs/ash/0.38.0/ash/) (`loaded`, **0 C-SDK, 0 crate proc-macro**).
+  - [`VK_KHR_cooperative_matrix`](https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_cooperative_matrix.html) (`16×16×16` `f16×f16 + f32 → f32`) cho Prefill trên nhân ma trận RDNA3.
+  - [`SPV_KHR_integer_dot_product`](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_integer_dot_product.html) / `GL_EXT_integer_dot_product` (`dotPacked4x8EXT`) + kích hoạt `Q8_1` cho Decode.
+  - [`VK_KHR_synchronization2`](https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_synchronization2.html) (`vkQueueSubmit2`, `vkCmdPipelineBarrier2`), Push Constants `64 B`, `VkArenaAllocator` + `HOST_CACHED` staging.
+- **Khắc phục vấn đề gì:** Phá vỡ trần hiệu năng của `wgpu`/`WGSL` (`naga 24.0.0` thiếu `f16`, `dot4I8Packed`, `coopmat`), đưa Prefill GPU tăng gấp đôi và cắt RAM thừa của `wgpu`.
+- **Kết quả đạt được:**
+  - `Qwen3-0.6B Q4_K_M`: `kv=q8` **`1567.4 / 78.7 tok/s`** (**2.04×** `wgpu`, **97.1%** decode `llama.cpp`), `kv=f16` **`1577.9 / 75.7 tok/s`** (**2.01×** `wgpu`).
+  - `Qwen3-0.6B Q8_0 kv=f16`: **`1340.0 / 42.1 tok/s`**, giảm Peak RSS **`391 MB`** so với `wgpu`.
+  - `MiniMind-3 Q4_K_M q8`: **`6691.0 / 530.4 tok/s`** (`load 5.8 ms`).
+
+---
+
+### `v0.7.1` (`v7.1`, `620eb78`) — Tối ưu vi kiến trúc RDNA3 (`coopmat_128`, `uvec4`, fused RoPE/KV)
+- **Spec:** [`B-v7-spec.md`](specs/B-v7-spec.md)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - 5 shader `coopmat_128` (`BM=128, BN=64`, `uint`-LDS `19.0 KB`, `direct coopMatStore`, `f16x2` activation flow), nâng `DEFAULT_GPU_PREFILL_CHUNK = 512`.
+  - Đóng gói 8-block căn lề `uvec4` (`16 B`) cho `Q8_0` (`272 B / 256 pt`) & `Q4_0` (`144 B / 256 pt`).
+  - GPU Token Embedding (`embed_tokens.comp`), Wave32 `16`-row/WG `dp4a` + `MUL_MAT_ADD`, hợp nhất `qk_norm_rope + kv_append`, GQA register Split-K Flash-Decoding xuất thẳng `Q8_1`.
+- **Khắc phục vấn đề gì:** Thu hẹp nốt khoảng cách Prefill với `llama.cpp` do tile cũ `BM=64` nhỏ hơn `BM=128` và overhead copy `f32`/`embed`/barrier riêng lẻ.
+- **Kết quả đạt được:**
+  - **`Qwen3-0.6B Q4_K_M + KV q8`:** **`2428.2 / 76.3 tok/s`** (**vượt `llama.cpp` +2.0% ở Prefill**, **1.55×** `v7.0`, **3.01×** `wgpu`).
+  - `Qwen3-0.6B Q4_K_M + KV f16`: **`2214.1 / 66.6`** (**1.40×** `v7.0`); `Q8_0 f16`: **`2036.0 / 42.1`** (**1.52×** `v7.0`, giảm RSS `454.7 MB`).
+  - `MiniMind-3 Q4_K_M q8`: **`9907.9 / 565.8 tok/s`** (**1.48×** `v7.0`, `first tok 52 ms`).
+
+---
+
+### `v0.7.2` (`5931436`) — Lượng tử hoá ILP hai ràng buộc Pha 1
+- **Spec:** [`B-ilp-quant-spec.md`](specs/B-ilp-quant-spec.md)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - Lượng tử hoá hỗn hợp tối ưu bằng quy hoạch nguyên tuyến tính hai ràng buộc dung lượng–độ trễ theo **True Fisher** ([`arXiv:2612.31117`](https://arxiv.org/abs/2612.31117)), giải bằng [HiGHS / `scipy.optimize.milp`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.milp.html) (có bộ giải thuần NumPy fallback).
+  - Ràng buộc cấu trúc đặc thù engine: giữ fusion `QKV`/`Gate+Up`, tránh lượng tử hoá activation kép, tied embeddings cộng 2 nguồn Fisher, loại `F16` mặc định trên Vulkan.
+  - Thêm lệnh `engine profile-kernels` và `--plan <plan.json>` trong `engine quantize`, bộ giả lập đối chiếu bit-exact `quant_sim.py`.
+- **Khắc phục vấn đề gì:** Thay heuristic gán cứng kiểu `Q4_K_M` bằng kế hoạch lượng tử hoá đo đúng tốc độ/dung lượng thực tế trên từng backend (CPU/Vulkan).
+- **Kết quả đạt được:** Pipeline 4 bước end-to-end hoạt động đầy đủ trên `MiniMind-3` và `Qwen3-0.6B` (`quant_sim.py` khớp `<= 1e-5` với Rust), giữ **0 crate Rust mới** và **0 proc-macro**.
+
+---
+
+### `v0.8.0` (`6d6a80b`) — ILP Pha 2 (`Q5_0`/`IQ4_NL`) + `AquaPIC` + Stage 2 Kernels + `KVBits` (`MMKV` v1)
+- **Spec:** [`B-ilp-quant-spec.md §7–8`](specs/B-ilp-quant-spec.md), [`B-engine-manual.md §6.11`](manual.vi.md)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - **ILP Pha 2:** bổ sung đầy đủ **`Q5_0`** (`5.50 bpe`) và **`IQ4_NL`** (`4.50 bpe`, bảng tra phi tuyến 16 tâm) trên CPU/SIMD/`wgpu`/Vulkan, lệnh `engine ppl`, hiệu chỉnh độ trễ `recalibrate_latency.py` (sai số max `11.4% → 0.2%`), `--target-tok-s`.
+  - **Đề xuất 1 — [`AquaPIC` (`arXiv:2612.36316`)](https://arxiv.org/abs/2612.36316) / [GPTQ (`arXiv:2210.17323`)](https://arxiv.org/abs/2210.17323):** bù lỗi block-Cholesky từng layer offline (`compensate_aquapic.py`) với `0` chi phí runtime.
+  - **Đề xuất 2 — Stage 2 Kernel Opts:** CPU AVX-512 `gemm_mtile4_{q4k,q6k}_vnni512` (`<= 19` live ZMM, giải nén 1 lần cho mọi panel) + GQA-fused `cvt_f16_to_f32`; Vulkan `Q6_K` `14×uvec4 = 224 B`, `uvec2 q8_v2[]`, `coopmat_128` `BK=64` (`31.0 KB` LDS), Wave32 `qk_norm_rope`.
+  - **Đề xuất 3 — [`KVBits` *"The 2KB Token"* (`arXiv:2612.40502`)](https://arxiv.org/abs/2612.40502):** sidecar nhị phân `MMKV` v1 (SVD + KL self-distillation), runtime `kvbits.rs` (`0 unsafe`, `0` alloc decode) thực thi **Absorbed Latent Attention** trực tiếp trên mã `int4` group-32 (CPU + Native Vulkan, 3 shader mới → tổng **51 SPIR-V**).
+- **Khắc phục vấn đề gì:** Lấp khoảng trống Pareto giữa `4.5–6.5 bpe`, khôi phục chất lượng model nén sâu miễn phí lúc chạy, đẩy tốc độ `Q4_K_M` và `ilp-fast` tiến sát/vượt `llama.cpp`, và nén mạnh VRAM lịch sử chat dài.
+- **Kết quả đạt được:**
+  - **`Qwen3-0.6B ilp-fast + AquaPIC`** (`damp=0.10`, `369.6 MB`, `RSS 931 MB`): PPL giảm `102.87 →` **`96.21`** (**khôn hơn `Q4_K_M` `97.38`**, sát `F16` `94.60`), tốc độ Vulkan `kv=q8` **`2358.0 / 82.6 tok/s`** (**+3.5% decode vượt `llama.cpp` `79.79`**).
+  - **`MiniMind-3 ilp-p2 + AquaPIC`:** PPL giảm `719.24` (`Q4_K_M`) → `714.06` (RTN) → **`670.16`**.
+  - **Cùng file `Q4_K_M` (Stage 2):** Vulkan `kv=q8` `2381.4 / 72.4 →` **`2410.0 / 75.7 tok/s`** (**+0.7% prefill vượt `llama.cpp`**); CPU 8T `kv=f16` `522.5 / 70.4 →` **`691.6 / 75.4 tok/s`** (**+32.4% prefill, +7.1% decode**).
+  - **`KVBits` (`Qwen3-0.6B`, `ctx=2304`):** VRAM KV giảm từ `252.0 MB` (`f16`) / `141.8 MB` (`q8`) → **`4.4 MB` (`r=64`, `57.3×`, `2.016 B/tok`)** / **`8.9 MB` (`r=128`, `28.3×`)**; KL healing 100 bước CPU kéo PPL từ `599.342 → 4.338` (`138×`↓); tốc độ còn chậm (`1573.7 / 30.3` ở `pp512`, `918.1 / 20.7` ở `pp2048`).
+
+---
+
+### `v0.8.1` *(Gói 1 — đã đo & kiểm chứng)* — Kéo `Q4_K_M` bắt kịp & vượt `llama.cpp`
+- **Công nghệ / kỹ thuật đã áp dụng:**
+  - **1A — Đóng gói 8-block `uvec4` không byte rác cho `Q6_K` (`105 × uvec4 = 1680 B / 8 blocks`, tail `1 + rem × 13`):** bỏ hẳn `14 B` rác/khối (`-6.25%` VRAM trên `lm_head` `133 MB` của `Qwen3-0.6B`) trong [`gpu_vk/buffer.rs`](../src/gpu_vk/buffer.rs), [`profile_kernels.rs`](../src/profile_kernels.rs) và cả 5 shader `Q6_K`.
+  - **1B — `matvec_{q4_k,q6_k}_dp4a` 4-row/subgroup (`local_size = 32×4`) + bỏ nhánh `scale/min` + xen kẽ nạp cặp hàng:** đã thử 8-row/subgroup (`32×2`) nhưng profile cho thấy giảm occupancy trên RDNA3 với ma trận `Q4_K` vừa/nhỏ (`qkv_fused 72.5 → 86.1 µs`), nên giữ **4-row/subgroup** kết hợp branchless & pair-interleaved loads (`matvec_q4_k_dp4a.spv 14.356 B`, `matvec_q6_k_dp4a.spv 20.016 B`).
+  - **1C — Fast `kv=f16` Flash-Attention + `split_count = div_ceil(128)`:** [`flash_attn_prefill_coopmat.comp`](../src/gpu_vk/shaders/flash_attn_prefill_coopmat.comp) chuyển `smem_kv` sang `uint[16 * 68]` (`f16x2`) với đường copy `kv=f16` trực tiếp (0 convert thừa); [`flash_attn_decode_splitk_part.comp`](../src/gpu_vk/shaders/flash_attn_decode_splitk_part.comp) tách nhánh `kv_type` ra ngoài vòng `t`; đổi `split_count` sang `div_ceil(128)` giảm overhead partial-buffer.
+  - **1D — `matmul_{q4_k,q6_k}_coopmat_128` nạp `XBuf` bằng `uvec4` 128-bit:** cắt 4× số lệnh nạp A-matrix. *(Đã thử thu `smem_c` về `[256]` nhưng vòng `for (s=0..4) if (sg_id==s)` gây lỗi hạ mã `coopMatStore` trên driver RDNA3, nên giữ `smem_c[4 * 256]` — `vk_parity 9/9` pass.)*
+- **Khắc phục vấn đề gì:** Loại bỏ ~6,25% băng thông thừa của `Q6_K`, che độ trễ RAM ở `matvec`, bỏ convert `f16→f32→f16` thừa khi chạy `kv=f16` và giảm 4× lệnh load A-matrix ở Prefill.
+- **Kết quả đạt được (cùng phiên đo `v0.8.2` vs `llama.cpp b13141` `2374.29 / 80.76` `kv=q8_0`, `2678.50 / 81.87` `kv=f16`):**
+  - Profile vi mô `Q6_K`: `lm_head q6_k` `3328.9 →` **`3225.1 µs` (`-103.8 µs`)**, `ffn_gate_up_fused q6_k` `144.9 →` **`136.8 µs`**, `ffn_down q6_k` `70.9 →` **`68.2 µs`**, `lm_head q4_k` `2302.7 →` **`2255.4 µs`**.
+  - **`Q4_K_M kv=q8`:** `2410.0 / 75.7 →` **`2432.9 / 80.7 tok/s`** (**Prefill `+2.5%` vượt `llama.cpp`, Decode ngang bằng `99.9%` dù đo ở `pos=512..639` so với `0..127`!**).
+  - **`Q4_K_M kv=f16`:** `2410.0 / 72.7 →` **`2464.0 / 76.1 tok/s`** (`+54.0` prefill, `+3.4` decode).
+  - **`ilp-fast + AquaPIC kv=q8` (`370 MB`, `RSS 931 MB`, PPL `96.21`):** **`2346.7 / 84.8 tok/s`** (**Decode `+5.0%` vượt `llama.cpp`!**).
+  - **`MiniMind-3 Q4_K_M kv=q8`:** prefill vượt **`10.364 tok/s`** (`load 6.1 ms`).
+
+---
+
+### `v0.8.2` *(Gói 2 — đã đo & kiểm chứng)* — Tăng tốc `KVBits` Vulkan `2.29×–4.46×`
+- **Công nghệ / kỹ thuật đã áp dụng:**
+  - **2B — Ma trận chiếu `E/D` dạng `f16x2` đã transpose (coalesced) + song song hoá [`kvbits_encode.comp`](../src/gpu_vk/shaders/kvbits_encode.comp):** giảm `2×` VRAM & băng thông đọc `E_kv`, `D_k_t`, `D_v_t`; 32 lane trong Wave32 đọc liền kề 100%; lưới `kvbits_encode` nâng lên `(n_tok, 2, s_words)` × `8` Wave32/WG (0 tranh chấp scale word).
+  - **2A + 2C — Split-K + GQA-grouped + `uvec4` + `dp4a` Decode + fused `Q8_1` out:** [`flash_attn_kvbits_decode.comp`](../src/gpu_vk/shaders/flash_attn_kvbits_decode.comp) (Pass 1, `16.5 KB` LDS) lượng tử hoá `q_lat` sang `int8` dùng [`dotPacked4x8EXT`](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_integer_dot_product.html) và đọc `uvec4` `kv_k_q4`/`kv_v_q4`; shader mới **`flash_attn_kvbits_decode_reduce.comp`** (Pass 2, tổng **52 shader SPIR-V**) gộp Split-K, chiếu `d_v_t` `f16x2` coalesced và ghi thẳng `Q8_1` (bỏ 28 dispatch thừa/token, tái dùng `fa_split_out_buf` `0` cấp phát GPU).
+  - **2D — Tiled GQA `uvec4` + `dp4a` Prefill ([`flash_attn_kvbits_prefill.comp`](../src/gpu_vk/shaders/flash_attn_kvbits_prefill.comp)):** 4 query token/WG (`12.25 KB` LDS) chia sẻ `kvh` trong L1/L2, hỗ trợ xuất `f16x2` cho `Wo` `coopmat_128`.
+- **Khắc phục vấn đề gì:** Khắc phục tốc độ `KVBits` bản đầu (`20–30 tok/s`) do ít WG chạy song song, đọc `E/D` `FP32` nhảy cóc và giải mã `int4` scalar từng phần tử.
+- **Kết quả đạt được (`Qwen3-0.6B Q4_K_M`, Vulkan Full-GPU, giữ nén `57.3×` ở `ctx=2304`):**
+  - **`r=64` (`KV = 3.9–4.4 MB` vs `252 MB` `f16`):** `pp512 / tg128` `1573.7 / 30.3 →` **`1753.6 / 69.5 tok/s`** (**`2.29×` decode!**); `pp2048 / tg128` `918.1 / 20.7 →` **`1004.8 / 62.0 tok/s`** (**`3.00×` decode, đạt `94.4%` tốc độ `q8` `65.7 tok/s` với 1/32 VRAM KV!**).
+  - **`r=128` (`KV = 7.9–8.9 MB`):** `pp512 / tg128` `1129.3 / 19.1 →` **`1408.6 / 62.7 tok/s`** (**`3.28×` decode!**); `pp2048 / tg128` `562.3 / 12.5 →` **`786.9 / 55.7 tok/s`** (**`4.46×` decode!**).
+  - **Kiểm chứng chất lượng (`engine ppl`, `backend=vulkan`):** `Qwen3-0.6B r=128` `4338.33 →` **`4328.27`** (`-0.23%`, khớp tuyệt đối); `MiniMind-3 r=64` `3358.17 →` **`3440.08`** (`+2.4%` sai số nhỏ từ lượng tử `f16x2` `E/D` + `int8` `q_lat`).
+  - **Cổng chất lượng:** `fmt` PASS, **5/5 `clippy`** PASS, `ilp_quant 5/5`, `kvbits 3/3` (`CPU==Vulkan`), `vk_parity 9/9` (`0` decode GPU alloc), **`0` `proc-macro`** (`default` & `gpu-vulkan`).
+
+---
+
+### `v0.8.3` — XGrammar Adaptive Token Mask Cache & Vulkan GPU Masked Top-K
+- **Công nghệ / kỹ thuật áp dụng:**
+  - [**XGrammar (`arXiv:2411.15100`)**](https://arxiv.org/abs/2411.15100) — tách token *độc lập ngữ cảnh* và *phụ thuộc ngữ cảnh* theo từng vị trí luật trong [`grammar/cache.rs`](../src/grammar/cache.rs) (`CompiledGrammar`): tính điểm bất động `nullable`/`FIRST`/`FOLLOW` trên CFG mức byte, local DFA (giới hạn `256` trạng thái kèm stack DFS fallback), đường tắt O(1) cho subtree tự lặp không chạm `SENTINEL`, mặt nạ thích nghi `AdaptiveMask` (`Empty` / `Sparse <= 512` / `Bitset`), bảng `UncertainTable` gom nhóm theo byte đầu `FOLLOW ∩ FIRST(parent)` (giới hạn `8192` + `fallback_dynamic`).
+  - **Tra cứu byte token O(1) & 0-alloc:** [`grammar/trie.rs`](../src/grammar/trie.rs) thêm `token_bytes_blob` + `token_byte_ranges` (`token_bytes()`); [`grammar/gbnf.rs`](../src/grammar/gbnf.rs) dẫn xuất `Hash`/`PartialEq`/`Eq` cho `Grammar` và `ByteSet::intersect`; [`grammar/matcher.rs`](../src/grammar/matcher.rs) dùng `Arc<CompiledGrammar>` với đường nóng `compute_mask` **0 cấp phát heap** (đường tắt 1-byte suffix không cần stack verify).
+  - **Cache ngữ pháp ở Server & CLI:** [`server/tools.rs`](../src/server/tools.rs) tách `compile_tool_grammar_spec`; [`server/scheduler.rs`](../src/server/scheduler.rs) thêm `GrammarCache` (cap `64`) dùng chung giữa các request `json_object`, JSON Schema, GBNF và `tools`; [`main.rs`](../src/main.rs) biên dịch `CompiledGrammar` 1 lần cho `generate` và mọi lượt `chat`.
+  - **Native Vulkan GPU-side Masked Top-K / Argmax (1-submit, `0` GPU alloc):** [`argmax_topk_pass1.comp`](../src/gpu_vk/shaders/argmax_topk_pass1.comp) thêm binding 3 `MaskBuf` và push constant `use_mask` cho cả nhánh nhanh Wave32 (`top_k == 1`) lẫn nhánh tổng quát (`top_k <= 128`); [`gpu_vk/session.rs`](../src/gpu_vk/session.rs), [`gpu_backend.rs`](../src/gpu_backend.rs) và [`model/forward.rs`](../src/model/forward.rs) cấp phát tĩnh `grammar_mask_buf` (~`19 KB` cho `Qwen3`) + `mask_upload_bytes` trước `baseline_allocs`, cho phép `Session::step_sample` chạy **1 `vkQueueSubmit2`** duy nhất khi có `allowed_mask` (không kéo `606 KB` logits về CPU).
+- **Khắc phục vấn đề gì:** Trước `v0.8.3`, `VocabTrie::compute_mask` duyệt DFS từ vựng mất `6.083 ms/tok` (đỉnh `14.974 ms`) trên `Qwen3-0.6B` (`vocab=151.669`) cộng chi phí kéo `606 KB` logits về CPU, kéo tụt tốc độ decode GPU khi ép JSON Schema / Tool Calling.
+- **Kết quả đạt được (`AMD Radeon 780M`, `Qwen3-0.6B Q4_K_M`, cùng máy với baseline `v0.8.2`):**
+  - **Micro-benchmark `compute_mask` (`tests/grammar.rs`):**
+    - `Part A 78M` (`vocab=24.000`): `compile = 0.43 ms`, `compute_mask` `0.012 ms/tok →` **`0.000 ms/tok`** (`max 0.000 ms/tok`).
+    - `Qwen3-0.6B` (`vocab=151.669`): `compile = 7.10 ms`, `compute_mask` `6.083 ms/tok (max 14.974 ms) →` **`0.014 ms/tok (max 0.033 ms)`** (**nhanh hơn `435×` trung bình, `454×` đỉnh**).
+  - **End-to-end Vulkan Full-GPU (`engine generate`, `kv=q8`, `temp=0`, prompt `31` tok, sau khi khôi phục 51 `.spv` `-O`):**
+    - Decode tự do (không schema, `128` tok): **`82.29 tok/s`** (`1.56 s`).
+    - Decode ép **`--json-schema`** (XGrammar + Vulkan GPU masked Top-K, `91` tok hoàn tất JSON hợp lệ): **`82.68 tok/s`** (`1.10 s`, **ngang bằng ~100% tốc độ tự do**; bản trước đó chưa khôi phục `-O` đạt `78.08` vs `81.93 tok/s`).
+  - **Standard `engine bench` (`pp512 / tg128`, `kv=q8`):** `2356.6 / 75.9` (`load 126.3 ms`).
+  - **Cổng chất lượng:** `fmt` PASS, **5/5 `clippy`** PASS (`default`, `gpu-vulkan`, `gpu-wgpu`, `gpu-wgpu,gpu-vulkan`, `aarch64-unknown-linux-gnu`), `grammar 5/5` (gồm parity vét cạn đa bước cho JSON Schema, GBNF nullable/ambiguous, triggered `<tool_call>` và `0` heap alloc), `vk_parity 10/10` (gồm `test_vk_masked_topk_parity` greedy + `top_k=16` với `0` GPU alloc), `continuous_batching 3/3`, `server_api 1/1`, `speculative 5/5`, **`0` `proc-macro`** (`default` & `gpu-vulkan`); chỉ `argmax_topk_pass1.spv` được biên dịch lại qua `glslang.exe` (Vulkan 1.3; `spirv-val` chưa có sẵn trong `scratch\vk-tools\bin`).
+
+---
+
+### `v0.8.4` — NumericBridge Per-Layer Cross-Backend Parity & Auto-Bisect Harness
+- **Công nghệ / kỹ thuật áp dụng:**
+  - [**NumericBridge (`arXiv:2612.41334`)**](https://arxiv.org/abs/2612.41334) — khung đối chiếu số học từng tầng chéo backend trong [`parity.rs`](../src/parity.rs) (`0 unsafe`): thu thập `embed`, `(L{i}.post_attn, L{i}.post_ffn)` và `logits`; tính `max_abs_err`, `mean_abs_err`, `rmse`, `rel_l2_err`, `cosine_sim`, `nan_inf_count`, `top1`, `top5_overlap`, `kl_div` (softmax `f64` ổn định); tự chỉ đích danh `first_divergent_stage` và phân loại nguyên nhân gốc (`nan_or_inf`, `layout_or_indexing`, `norm_or_scale_mismatch`, `quant_or_rounding_drift`).
+  - **Hook trace `0` chi phí đường nóng:** [`model/layer.rs`](../src/model/layer.rs) thêm `forward_layer_traced` / `forward_layer_batch_traced`; [`gpu_vk/session.rs`](../src/gpu_vk/session.rs) thêm `record_trace_copy` (`trace_staging: Option<&VkAllocatedBuffer>`, không đổi `baseline_allocs` hay dispatch khi `None`); [`gpu_backend.rs`](../src/gpu_backend.rs) & [`model/forward.rs`](../src/model/forward.rs) xuất `Session::trace_prefill` / `trace_step` (đầy đủ per-layer trên CPU & Vulkan, `embed`+`logits` trên `wgpu`).
+  - **Lệnh CLI `engine parity` ([`main.rs`](../src/main.rs)):** hỗ trợ `--ref <scalar|cpu>`, `--cand <cpu|vulkan|wgpu>`, `--kv-type`, `--ref-kv-type` (mặc định khớp `--kv-type` khi `--ref cpu`), `--n-prompt`, `--tokens`, `--cos-tol`, `--abs-tol`, `--json-out` (không BOM), đồng thời sửa banner `--help` động theo `engine v{VERSION}`.
+- **Khắc phục vấn đề gì:** Trước `v0.8.4`, các test parity chỉ so sánh logits cuối nên khó khoanh vùng tầng/shader đầu tiên bị lệch số (như lỗi `coopMatStore` `cos=0.0414` hay trôi số `KVBits f16x2` ở `v0.8.1–v0.8.2`).
+- **Kết quả chẩn đoán thực tế đầu tiên (`AMD Radeon 780M`, `engine parity` & `tests/parity_bridge.rs`):**
+  - **Cùng kiểu KV (`CPU` vs `Vulkan`):**
+    - `MiniMind-3 Q4_K_M kv=f16`: worst `decode_step_0/L7.post_ffn`, `1-cos = 4.34e-3`, `max_abs = 0.287`, `top5 = 5/5`, `kl = 1.102e-2` (**PASS**).
+    - `MiniMind-3 Q4_K_M kv=q8`: worst `decode_step_1/logits`, `1-cos = 3.42e-3`, `max_abs = 1.187`, `top1 = OK`, `top5 = 5/5`, `kl = 1.478e-2` (**PASS**).
+    - `Qwen3-0.6B Q4_K_M kv=f16`: worst `prefill/logits`, `1-cos = 3.41e-3`, `max_abs = 0.927`, `top1 = OK`, `top5 = 5/5`, `kl = 4.878e-3` (**PASS**).
+    - `Qwen3-0.6B Q4_K_M kv=q8`: worst `prefill/logits`, `1-cos = 9.28e-3`, `max_abs = 1.534`, `top1 = OK`, `top5 = 4/5`, `kl = 3.450e-2` (**PASS**).
+  - **Phát hiện gốc rễ thật trên `Qwen3-0.6B` (`--ref-kv-type f32`):**
+    - Nhiễu lượng tử **`CPU f32` vs `CPU f16` KV** tại `L0.post_attn`: **`1-cos = 2.04e-6`** (prefill) / `1.02e-5` (decode).
+    - Nhiễu lượng tử **`CPU f32` vs `CPU Q8_G` KV** tại `L0.post_attn`: **`1-cos = 9.79e-3`** (prefill) / **`1.53e-2`** (decode) — cao hơn **`4.800×`** so với `f16` ngay trên CPU (trong khi `CPU Q8_G` vs `Vulkan Q8_G` lệch nhỏ hơn `7×`: `1.38e-3..2.05e-3`), chỉ ra cơ hội cải thiện chất lượng `Q8_G` cho các kênh outlier tầng đầu `Qwen3` ở bản sau.
+  - **Cổng chất lượng:** `fmt` PASS, **5/5 `clippy`** PASS (`default`, `gpu-vulkan`, `gpu-wgpu`, `gpu-wgpu,gpu-vulkan`, `aarch64-unknown-linux-gnu`), `parity_bridge 3/3` (gồm auto-bisect 4 loại lỗi nhân tạo + JSON roundtrip + `CPU Scalar` vs `SIMD` + `Vulkan selftest` & real models), `vk_parity 10/10`, `grammar 5/5` (`Qwen3` `0.007 ms/tok` mean), `kvbits 3/3`, **`0` `proc-macro`** (`default` & `gpu-vulkan`).
+
+---
+
+### `v0.9.0` — Speculative Decoding v2: Native Vulkan 1-Submit Batched Verify & Prompt Lookup N-gram
+- **Công nghệ / kỹ thuật áp dụng:**
+  - [**Speculative Decoding (Leviathan et al., `arXiv:2211.17192`)**](https://arxiv.org/abs/2211.17192) — sửa nút thắt `Session::forward_all_batched` trước đây bị rơi về `self.forward_all` tuần tự (`K+1` lần đọc trọng số & `K+1` submit) trên Full-GPU Vulkan: bổ sung **`VkVerifyBuffers` lazy** (`VK_MAX_VERIFY_BATCH = 16`, `0` VRAM & `0` alloc cho decode thường) trong [`gpu_vk/session.rs`](../src/gpu_vk/session.rs), [`gpu_backend.rs`](../src/gpu_backend.rs) và [`model/forward.rs`](../src/model/forward.rs), chạy `rmsnorm` + `matmul_*_coopmat` đa hàng cho `lm_head` trong **1 `vkQueueSubmit2`** duy nhất (0 chỉnh sửa shader, `SPV_DIFF=0`).
+  - [**Prompt Lookup Decoding (PLD)**](https://github.com/apoorvumang/prompt-lookup-decoding) — thêm `PromptLookupConfig`, `PromptLookupRunner` và `lookup_ngram_draft` (`0 unsafe`) trong [`speculative.rs`](../src/speculative.rs): khớp hậu tố n-gram dài nhất & gần nhất trong `prompt + generated`, lọc tiền tố hợp lệ theo `GrammarMatcher` (`snapshot`/`restore`), **0 model nháp / 0 VRAM phụ**, bảo toàn chính xác greedy lẫn phân phối stochastic (Dirac-delta `q(t)=1` → chấp nhận `p(t)` / lấy mẫu lại trên `p` đã đặt `p(t)=0`), và tự rơi về `step_sample` (GPU Top-K / Masked Top-K) khi miss để giữ overhead ~0%.
+  - **Nối đồng bộ CLI / `bench` / `serve`:** cờ `--draft-ngram <2..=6>` (`min_ngram = n.min(3)`, loại trừ lẫn nhau với `--draft-model`) trong [`main.rs`](../src/main.rs), [`server/routes.rs`](../src/server/routes.rs) và [`server/scheduler.rs`](../src/server/scheduler.rs).
+  - **Phát hiện & vá lỗi phần cứng AMD RDNA3 bằng `v0.8.4` NumericBridge:** `engine parity` khoanh vùng lỗi có sẵn trên `flash_attn_prefill_coopmat` khi `kv_type != F32`, `start_pos + batch > 16` và workgroup cuối có subgroup 1 rỗng (`last_wg_toks <= 16` — xảy ra ở mọi batched verify `batch <= 16` và prefill `n_tok % 32 in 1..=16`, gây `L0.post_attn 1-cos = 0.58–0.75`). Vá gọn trong [`gpu_vk/session.rs`](../src/gpu_vk/session.rs) bằng điều kiện `prefer_coop_fa = kv_type != F32 && batch >= 17 && last_wg_toks > 16` (`0` sửa `.spv`): `L0.post_attn` giảm từ `0.628 → 6.61e-4` (`n=24, chunk=8`), `0.586 → 4.53e-4` (`n=48 kv=q8`), `0.639 → 9.92e-5` (`n=48 kv=f16`); self-draft `Qwen3 Q4_K_M` nhảy từ `5.8%` → **`100.0%` accept**.
+- **Khắc phục vấn đề gì:** Mở khoá tăng tốc thực tế của cả `--draft-model` lẫn `--draft-ngram` trên Vulkan Full-GPU (`Qwen3-0.6B`) vượt xa ngưỡng băng thông decode 1-token (~`80 tok/s`).
+- **Kết quả đo thực tế (`AMD Radeon 780M`, `Qwen3-0.6B`, Vulkan Full-GPU `kv=q8` vs `llama.cpp b13141` `79.79–80.76 tok/s`):**
+
+| Kịch bản đo | Standalone (`tok/s`) | `v0.9.0` Speculative (`tok/s`) | Accept / K | Tăng tốc (vs standalone / vs `llama.cpp`) |
+|---|---:|---:|---:|---:|
+| **`bench` `Q4_K_M` `512/128` (baseline 3 lần)** | **`79.4`** (`79.3–79.6`) | — | — | không hồi quy |
+| **`bench` `Q4_K_M` `--draft-ngram 3 -k 8 --draft-adaptive`** *(synthetic-repeat)* | `79.4` | **`220.7`** (`pp 2399.0`) | **`89.0%` / `K=8`** | **`2.78×`** / **`2.73×`** |
+| **W1 Verbatim Repeat (`generate` 128 tok, `temp=0`, exact match)** | `84.68` | **`247.03`** *(0.52s gộp prefill)* | **`100.0%` / `K=8`** | **`2.92×`** / **`3.06×`** |
+| **W2b Direct Code-Edit (`generate` 64 tok, `temp=0`, no `<think>`)** | `80.48` | **`91.43`** *(gộp 0.07s prefill)* | `35.6%` / `K=5` | **`1.14×`** (~`1.26×` thuần decode) |
+| **W2 ChatML Code-Edit (`generate` 128 tok, có `<think>`)** | `84.23` | **`86.91`** | `34.5%` / `K=7` | `+3.2%` *(lệch tie `coopmat` vs `dp4a` trong `<think>`)* |
+| **W3 JSON Schema (`generate` 27 tok, cả hai JSON hợp lệ)** | `84.82` | `68.42` *(0.39s gộp 0.06s prefill)* | `0%` (`0` hit, `28` miss) | ~`81.8 tok/s` thuần decode |
+| **W4 Open-ended Chat (`generate` 128 tok, low-overlap)** | `84.39` | **`86.35`** | `87.5%` (`1` hit / `120` miss) | `+2.3%` *(~0 overhead)* |
+| **W5 `--draft-model`: `F16` target + `Q4_K_M` draft (`128 tok`)** | `27.25` | **`40.76`** *(adaptive `K=8`)* / **`37.29`** *(fixed `K=4`)* | **`77.2%`** / **`77.0%`** | **`1.50×`** / **`1.37×`** |
+| **Sanity Self-Draft: `Q4_K_M` + `Q4_K_M` (`64 tok`)** | `85.18` | `53.16` | **`100.0%` / `K=4`** | kiểm chứng pipeline 1-submit đúng 100% |
+
+- **Cổng chất lượng:** `fmt` PASS, **5/5 `clippy`** PASS (`default`, `gpu-vulkan`, `gpu-wgpu`, `gpu-wgpu,gpu-vulkan`, `aarch64-unknown-linux-gnu`), `vk_parity 11/11` (thêm `test_vk_batched_verify_matches_sequential` kiểm cả `F32`/`F16`/`Q8`, `truncate` và hồi quy `MiniMind-3 n=48 kv=q8`), `speculative 9/9` (thêm 4 test `PromptLookup`: longest-recent match, greedy exact, Dirac residual 60.000 mẫu, JSON Schema), `parity_bridge 3/3`, `grammar 5/5`, `server_api 1/1`, **`PROC_MACRO_DEFAULT=0`**, **`PROC_MACRO_VULKAN=0`**, **`SPV_DIFF=0`**.
+- **Lộ trình kế tiếp (`v0.9.1`):** EAGLE-3 1-layer sidecar ([`arXiv:2503.01840`](https://arxiv.org/abs/2503.01840)) + tree attention verify khi có checkpoint trọng số draft 1-layer GGUF tương thích.
+
+---
+
+### `v0.9.1` — EAGLE-3 1-Layer Sidecar Speculative Decoding (`LlamaForCausalLMEagle3` / `MMEG` v1)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - [**EAGLE-3 (`arXiv:2503.01840`)**](https://arxiv.org/abs/2503.01840) — căn chỉnh **khớp 100% kiến trúc chính thức `LlamaForCausalLMEagle3` của SGLang / SpecForge**: trích **3 tầng hidden states `post_ffn`** `[l0, l1, l2]` (`[1, L//2-1, L-4]`, tức `[1, 13, 24]` cho `Qwen3-0.6B`), giữ `prev_feat` làm attention residual, nối `[input_layernorm(emb) || hidden_norm(prev_feat)]` (`2*d`) đưa thẳng vào `q/k/v_proj`, từ vựng nháp thu gọn `draft_vocab <= target_vocab` kèm bảng ánh xạ `d2t`.
+  - **Định dạng sidecar nhị phân `MMEG` v1 (`56` byte header, `0 unsafe`)** trong [`eagle3.rs`](../src/eagle3.rs): tự lượng tử hoá ma trận `F16` → `Q8_0` khi `in_dim % 32 == 0` để tăng tốc `matvec_with` CPU SIMD (tất cả luồng vật lý); kiểm chứng đầy đủ magic/version/shape/`d2t`.
+  - **Trích 3 tầng hidden state trên CPU & Native Vulkan (`0` sửa shader, `SPV_DIFF=0`):** thêm `VkEagleTapBuffers` lazy (`HostStaging`, `0` VRAM / `0` alloc cho decode thường) và `record_eagle_tap_copy` trong [`gpu_vk/session.rs`](../src/gpu_vk/session.rs), [`gpu_backend.rs`](../src/gpu_backend.rs), [`model/forward.rs`](../src/model/forward.rs) (`prefill_with_features`, `forward_all_batched_with_features`).
+  - **Tích hợp đồng bộ & lossless:** `Eagle3Runner` hỗ trợ greedy exact, residual sampling trên tập con `d2t` (bảo toàn 100% cả token nằm ngoài `d2t`), adaptive `K`, lọc `GrammarMatcher` kèm fallback target khi grammar chặn sạch `d2t`; nối cờ `--eagle3 <path.eagle3>` vào `generate`, `bench`, `serve` (loại trừ lẫn nhau với `--draft-model` và `--draft-ngram`).
+  - **Công cụ chuyển đổi HuggingFace & Trainer Colab GPU:**
+    - [`engine/tools/eagle3/convert_hf_eagle3.py`](../tools/eagle3/convert_hf_eagle3.py) (thuần Python + NumPy, không cần cài `safetensors`/`transformers`): tải và convert trực tiếp checkpoint chính thức **`LlamaForCausalLMEagle3`** từ HuggingFace (ví dụ [`GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge`](https://huggingface.co/GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge), 68K ShareGPT × 10 epochs, MIT) sang `.eagle3` (`MMEG` v1) trong `10` giây.
+    - [`engine/tools/eagle3/train_eagle3.py`](../tools/eagle3/train_eagle3.py): hỗ trợ `--device cuda`, `--bf16`, `--hf-dataset`, `--batch-size`, `--save-every` để train trên Google Colab GPU hoặc thử nghiệm nhanh CPU.
+- **Kết quả đo thực tế (`AMD Radeon 780M`, Vulkan Full-GPU `kv=q8`, sidecar thật `GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge` `106.64 MB`, `V_d=32000/151936`, `tap=[1, 13, 24]`):**
+
+| Model / Kịch bản (`128 tok`, `temp=0`) | Standalone (`tok/s`) | `--eagle3` (`tok/s`) | Accept / K | So sánh |
+|---|---:|---:|---:|---|
+| **`Qwen3-0.6B F16`** — Plain completion | `27.52` | **`35.75`** *(adaptive)* | **`44.7%` / `K=2`** | **`+29.9%` nhanh hơn `F16`** |
+| **`Qwen3-0.6B F16`** — Python code (`def fibonacci`) | `27.39` | **`33.31`** *(adaptive)* | **`43.5%` / `K=5`** | **`+21.6%` nhanh hơn `F16`** |
+| **`Qwen3-0.6B F16`** — ChatML Coding | `26.57` | **`32.01`** *(adaptive)* | **`39.1%` / `K=1`** | **`+20.5%` nhanh hơn `F16`** |
+| **`Qwen3-0.6B F16`** — ChatML Q&A (`<think>`) | `27.00` | `26.57` *(adaptive)* / `26.71` (`K=4`) | `33.9%` / `15.9%` | ngang bằng |
+| **`Qwen3-0.6B Q4_K_M`** — Plain completion | `84.19` | `63.74` *(adaptive)* | **`61.3%` / `K=8`** | bị giới hạn bởi `lm_head` `32K` chạy CPU |
+| **`Qwen3-0.6B Q4_K_M`** — ChatML Q&A | `79.28` | `50.22` *(adaptive)* / `43.15` (`K=4`) | `40.2%` / `25.4%` | `K=4→8` tốn `~10.3 ms/tok` draft CPU |
+| **`Qwen3-0.6B Q4_K_M`** — ChatML Coding | `84.82` | `49.36` *(adaptive)* | `36.0%` / `K=1` | `lm_head` CPU chưa lên GPU |
+
+> **Phát hiện nút thắt chính cho `v0.9.2`:** So với bản prototype 22 giây (`accept=4.3%`), checkpoint thật SpecForge đẩy tỷ lệ chấp nhận trên `Q4_K_M` lên **`61.3%` (`K=8`)** và giúp **`F16` nhanh hơn `+20–30%` ngay lập tức**. Tuy nhiên trên **`Q4_K_M`**, bước nháp `1`-tầng kèm `lm_head 32K × 1024` đang chạy trên **CPU** (`~10.3 ms`/từ nháp — gần bằng cả model 28 tầng trên Vulkan GPU `11.6 ms`!). Đưa **bộ nháp EAGLE-3 lên Vulkan GPU** + thêm `Auto-Bypass` (`K=0`) + small-batch `dp4a` verify là chìa khoá để `Q4_K_M` vượt mốc `120–160+ tok/s`.
+
+- **Cổng chất lượng:** `fmt` PASS, **5/5 `clippy`** PASS (`default`, `gpu-vulkan`, `gpu-wgpu`, `gpu-wgpu,gpu-vulkan`, `aarch64-unknown-linux-gnu`), `eagle3 4/4`, `vk_parity 12/12` (gồm `test_vk_eagle_feature_tap_matches_cpu` trên selftest & `MiniMind-3 Q4_K_M` cho `F32`/`Q8` và `test_vk_full_decode_zero_alloc`), `speculative 9/9`, `parity_bridge 3/3`, `grammar 5/5`, `server_api 1/1`, **`PROC_MACRO_DEFAULT=0`**, **`PROC_MACRO_VULKAN=0`**, **`SPV_DIFF=0`**.
+
+---
+
+### `v0.9.2` — Vulkan GPU EAGLE-3 Draft (`VkEagleDraft`), GPU Verify Batch Argmax & Auto-Bypass (`K=0`)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - **Đưa toàn bộ bộ nháp EAGLE-3 1 tầng lên GPU Native Vulkan ([`gpu_vk/eagle.rs`](../src/gpu_vk/eagle.rs), `0` sửa `.spv`):** tái sử dụng 100% compute shader SPIR-V có sẵn (`embed_tokens` đọc trực tiếp bảng embedding tied trên VRAM với `target_vocab`, `rmsnorm_q8_1` song song `row_offset=0/1`, `matvec_*_dp4a` với `MUL_MAT_ADD`, `rope`, `kv_append` `v_fused`, `flash_attn_decode` `fa_fused_q8`, `swiglu_q8_1`, `argmax_topk_pass1/2`). Truyền trực tiếp 3 tầng feature `TapSlot(slot)` trên VRAM từ `eagle_tap_bufs` (thêm `TRANSFER_SRC` + `last_batch`) vào `fc_fuse`, bỏ hẳn copy feature/hidden/logits về CPU khi `temp=0` (chỉ đọc về **8 byte**).
+  - **Mặc định `Q8_0` trên GPU + tuỳ chọn `Q4_0`:** thêm `EagleGpuQuant` (`Q8_0` mặc định — tỷ lệ chấp nhận cao hơn `+2.9%` và không tốn bước lượng tử hoá lại lúc nạp; có thể đặt `MM_EAGLE3_GPU_QUANT=q4` hoặc `q4_0` để giảm nửa VRAM bộ nháp).
+  - **GPU Verify Batch Argmax ([`gpu_vk/pipelines.rs`](../src/gpu_vk/pipelines.rs), [`gpu_vk/session.rs`](../src/gpu_vk/session.rs)):** thêm `write_descriptor_set_ranges`, mở rộng `VkVerifyBuffers` (`argmax_out_buf`, `argmax_staging`, `sets_argmax`) và `VkForwardCopy::BatchArgmax` — chạy `argmax_topk_pass1/2` cho từng hàng `r in 0..B` ngay trên GPU, giảm đọc ngược mỗi vòng verify từ `B × 151.936 × 4 B` (`~5.5 MB`) xuống **`B × 8 B` (`72 B`)**.
+  - **Cầu chì Auto-Bypass (`K = 0`) trong [`eagle3.rs`](../src/eagle3.rs):** khi `--draft-adaptive` bật, không hạ `K` xuống `1` nếu `k_draft >= 2`; khi `steps >= 4` và có 2 vòng liên tiếp `(accepted == 0 || alpha < 0.25) && ema_alpha < 0.28`, tạm chuyển sang `target.step_sample` (GPU Top-K) trong cửa sổ `32 → 64 → 128` token rồi reset draft & thăm dò lại EAGLE-3.
+- **Khắc phục vấn đề gì:** Giải quyết triệt để nút thắt `lm_head 32K×1024` chạy CPU của `v0.9.1`: thời gian mỗi từ nháp tụt từ **`~10.3 ms` → `~1.63 ms/từ` (nhanh hơn `6.3×`)**, kéo `Qwen3-0.6B Q4_K_M` vượt mốc `100 tok/s`, kéo `F16` gần gấp `3×` baseline, và giảm mạnh thiệt hại ở các prompt `<think>` / khó nhờ Auto-Bypass.
+- **Kết quả đo thực tế (`AMD Radeon 780M`, Vulkan Full-GPU `kv=q8`, `128 tok`, `temp=0`, `repeat-penalty=1.0`, `qwen3-0.6b-specforge.eagle3` `106.64 MB`, so với `llama.cpp b13141` `79.79–80.76 tok/s`):**
+
+| Model / Kịch bản | Baseline (`tok/s`) | `v0.9.2` EAGLE-3 GPU (`tok/s`) | Accept / K | Tăng tốc (vs baseline) |
+|---|---:|---:|---:|---:|
+| **`Q4_K_M`** — `"The capital of France is"` (`Q8_0`, adaptive) | `81.72` | **`103.42`** | **`67.6%` / `K=8`** | **`1.27×`** (`+28.1%` vs `llama.cpp`) |
+| **`Q4_K_M`** — `"The capital of France is"` (`Q8_0`, `K=4` / `K=8`) | `81.72` | **`98.76`** / **`94.05`** | `60.4%` / `37.6%` | **`1.21×`** / `1.15×` |
+| **`Q4_K_M`** — `"The capital of France is"` (`Q4_0`, `K=4`) | `81.72` | **`98.22`** | `62.3%` / `K=4` | **`1.20×`** |
+| **`Q4_K_M`** — `"AI 1950s"` (`Q8_0`, `K=4` / adaptive) | `80.40` | `70.59` / `69.96` | `34.3%` / `7.4%` (bypass) | Auto-Bypass giữ sát baseline |
+| **`Q4_K_M`** — `"def fibonacci(n):"` (`Q8_0`, `K=4` / adaptive) | `77.55` | `57.43` / **`70.18`** | `22.7%` / `10.3%` (bypass) | `+12.8 tok/s` nhờ Auto-Bypass |
+| **`Q4_K_M`** — ChatML `<think>` BST (`Q8_0`, adaptive) | `81.17` | **`69.05`** *(v0.9.1: `50.22`)* | `15.6%` (bypass) | **`+37.5%` vs `v0.9.1`** |
+| **`F16`** — `"The capital of France is"` (`Q8_0`, `K=8` / `K=4`) | `26.32` | **`77.40`** / **`67.41`** | **`55.3%`** / **`78.9%`** | **`2.94×`** / **`2.56×`** |
+| **`F16`** — `"AI 1950s"` (`Q8_0`, `K=4` / `K=8`) | `26.28` | **`50.19`** / **`49.72`** | **`52.1%`** / `29.9%` | **`1.91×`** / `1.89×` |
+| **`F16`** — `"def fibonacci(n):"` (`Q8_0`, `K=4`) | `26.39` | **`34.82`** | `26.3%` / `K=4` | **`1.32×`** |
+
+> **Điểm nghẽn tiếp theo cho `v0.9.3`:** Nháp GPU giờ chỉ còn `~1.63 ms/từ`, nhưng mỗi vòng **verify `B = 2..16` trên `Q4_K_M`** đang mất **`~25 ms`** (gấp `2.1×` decode `1` token `12 ms`) vì `matmul_q4_k_coopmat` dùng tile cố định **`64×64`** phải đệm `0` tới `85–95%` khi `B = 2..9`. Bổ sung kernel **small-batch `dp4a` verify (`B = 2..8`)** sẽ kéo vòng verify về `~13–15 ms`, mở đường đưa `Q4_K_M` lên **`150–185+ tok/s`**.
+
+- **Cổng chất lượng:** `fmt --check` PASS, **5/5 `clippy --all-targets -- -D warnings`** PASS (`default`, `gpu-vulkan`, `gpu-wgpu`, `gpu-wgpu,gpu-vulkan`, `aarch64-unknown-linux-gnu`), `eagle3 5/5` (thêm `eagle3_adaptive_auto_bypass_stays_lossless`), `vk_parity 14/14` (thêm `test_vk_verify_batch_argmax_matches_full_logits` trên selftest & `MiniMind-3 Q4_K_M`, `test_vk_eagle3_gpu_draft_matches_cpu_and_lossless` xác minh `Q8_0` GPU vs CPU `cos > 0.999` + `Argmax` khớp 100% + end-to-end greedy tie-safe), `speculative 9/9`, `parity_bridge 3/3`, `grammar 5/5`, `server_api 1/1`, **`PROC_MACRO_DEFAULT=0`**, **`PROC_MACRO_VULKAN=0`**, **`SPV_DIFF=0`**.
+
+---
+
+### `v0.9.3` — Small-Batch `dp4a` Verify (`mmq_small_*_dp4a`, `B = 2..=9`)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - **4 compute shader mới cho lô nhỏ (`2 <= batch <= 9`, `52 → 56` shader GLSL→SPIR-V, `0` sửa `.spv` cũ):**
+    - `mmq_small_q4_k_dp4a.comp` (`Q4_K`, `9 uvec4 / 256`)
+    - `mmq_small_q6_k_dp4a.comp` (`Q6_K`, `105 uvec4 / 8 blocks`)
+    - `mmq_small_q4_0_dp4a.comp` (`Q4_0`, `9 uvec4 / 256`)
+    - `mmq_small_q8_0_dp4a.comp` (`Q8_0`, `17 uvec4 / 256`)
+  - **Thiết kế chống VGPR spill & tối ưu băng thông:** Wave32 `2`-row/subgroup × `4` subgroups (`8` rows/WG, `B_TILE = 9`, `0` shared memory), dùng **18 thanh ghi vô hướng phẳng (`a0..a8`, `b0..b8`)** thay cho mảng động, nạp & giải nén trọng số `(row0, row1)` **1 lần duy nhất** tái sử dụng cho cả `b_cnt` token, hỗ trợ `accum_y` (`MUL_MAT_ADD`), gọi `subgroupAdd` đầy đủ toàn wave (biên dịch bằng `glslc.exe --target-env=vulkan1.3 -O` & xác thực `spirv-val.exe --target-env vulkan1.3`).
+  - **Tích hợp toàn tuyến `2 <= batch <= 9` trong [`gpu_vk/pipelines.rs`](../src/gpu_vk/pipelines.rs) & [`gpu_vk/session.rs`](../src/gpu_vk/session.rs):** nối `mmq_small_pipeline` vào `QKV`, `attn_out` (`fa_fused_q8` vẫn chỉ bật khi `is_decode`, `quantize_q8_1` nhân đủ `batch * qw / 32`), `gate_up`, `swiglu_q8_1`, `ffn_down` (`MUL_MAT_ADD`) và `lm_head` (`rmsnorm_q8_1` skip `f32`). Không đụng nhánh `batch == 1` hay `batch >= 10` (`coopmat`/`coopmat_128`).
+- **Khắc phục vấn đề gì:** Loại bỏ hoàn toàn lãng phí đệm `0` tới `85–95%` của `matmul_*_coopmat` tile `64×64` trong pha kiểm chứng Speculative / prefill ngắn (`B = 2..9`): kéo thời gian verify `B=5` từ **`~25 ms` → `~15.5 ms`**, prefill ngắn `5` token giảm **`47.9 → 18.2 ms` (`2.63×`)**, giúp cả `--draft-ngram` lẫn `--eagle3` tăng tốc mạnh trên **`Qwen3-0.6B Q4_K_M`**.
+- **Kết quả đo thực tế (`AMD Radeon 780M`, `Qwen3-0.6B Q4_K_M`, Vulkan Full-GPU `kv=q8`, `128 tok`, `temp=0`, `repeat-penalty=1.0`, so với `llama.cpp b13141` `79.79–80.76 tok/s`):**
+
+| Kịch bản đo | Baseline (`tok/s`) | Trước (`v0.9.0`/`v0.9.2`) | **`v0.9.3` (`tok/s`)** | Accept / K | So với baseline / `llama.cpp` |
+|---|---:|---:|---:|---:|---:|
+| **`bench` `512/128` baseline** *(không hồi quy)* | `79.1` (`pp 2448.9`) | `79.4` | **`79.1`** (`pp 2448.9`) | — | ~`llama.cpp` (`pp` vượt) |
+| **`bench` `--draft-ngram 3 -k 8 --draft-adaptive`** | `79.1` | `220.7` *(`v0.9.0`)* | **`320.7`** (`+45.3%`) | **`96%` / `K=8`** | **`4.05×`** / **`4.02×`** |
+| **W1 Verbatim Repeat (`--draft-ngram 3 -k 8 --draft-adaptive`)** | `85.24` | `247.03` *(`v0.9.0`)* | **`266.05`** (`0.48s`) | **`100%` / `K=8`** | **`3.12×`** / **`3.29×`** |
+| **EAGLE-3 GPU** — `"The capital of France is"` (`Q8_0`, `K=4`) | `85.56` | `98.76` *(`v0.9.2`)* | **`131.10`** (`0.98s`) | **`48.6%` / `K=4`** | **`1.53×`** / **`+62.3%`** |
+| **EAGLE-3 GPU** — `"The capital of France is"` (`Q8_0`, `K=8`) | `85.56` | `94.05` | **`95.50`** | `25.1%` / `K=8` | `1.12×` |
+| **EAGLE-3 GPU** — `"AI 1950s"` (`Q8_0`, `K=4`) | `85.96` | `70.59` *(`v0.9.2`)* | **`120.37`** (`+70.5%`) | **`45.1%` / `K=4`** | **`1.40×`** / **`+49.0%`** |
+| **EAGLE-3 GPU** — `"def fibonacci(n):"` (`Q8_0`, `K=4`) | `84.58` | `57.43` *(`v0.9.2`)* | **`87.92`** (`+53.1%`) | `23.7%` / `K=4` | **`1.04×`** *(vượt baseline dù `23.7%`!)* |
+| **EAGLE-3 GPU** — ChatML `<think>` BST (`Q8_0`, adaptive) | `85.36` | `69.05` *(`v0.9.2`)* | **`78.03`** (`+55.4%` vs `v0.9.1`) | `15.6%` *(bypass)* | giữ sát baseline |
+
+- **Ghi chú số học:** `FRANCE_EXACT_MATCH=False` sau câu đầu `"Paris, and the capital of the United States is Washington, and the capital of the United Kingdom is London."` do 1 tie nhỏ (`"So, the"` vs `"The"`) giữa `flash_attn_prefill` và `flash_attn_decode` trên `kv=q8`.
+- **Cổng chất lượng:** `fmt --check` PASS, **5/5 `clippy --all-targets -- -D warnings`** PASS (`default`, `gpu-vulkan`, `gpu-wgpu`, `gpu-wgpu,gpu-vulkan`, `aarch64-unknown-linux-gnu`), `vk_parity 15/15` (thêm `test_vk_mmq_small_dp4a_matches_cpu` kiểm đủ 4 kiểu `Q4_K`/`Q6_K`/`Q4_0`/`Q8_0`, `out_dim=135`, `batch = 2, 5, 9, 12`, `accum_y = false/true`, `cos > 0.999` & `max_err < 0.15`), `eagle3 5/5`, `speculative 9/9`, `parity_bridge 3/3`, `grammar 5/5`, `server_api 1/1`, **`PROC_MACRO_DEFAULT=0`**, **`PROC_MACRO_VULKAN=0`**, chỉ thêm đúng **4 file `.spv` mới** (0 file `.spv` cũ bị sửa).

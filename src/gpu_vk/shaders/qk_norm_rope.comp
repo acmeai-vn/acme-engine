@@ -1,0 +1,240 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Fused QK-norm + RoPE (+ tuy chon ghi thang K, V vao VkKvCache khi flags & 16 != 0).
+// flags bit 0: Interleaved RoPE, bit 1: K nam trong QBuf, bit 2: q_norm, bit 3: k_norm,
+// flags bit 4 (16u): fuse kv_append, bit 5 (32u): bo ghi nguoc K ve q_buf (decode), bit 6 (64u): V nam trong QBuf.
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint rope_dim;
+    uint q_stride;
+    uint k_stride;
+    uint k_base;
+    uint flags;
+    int start_pos;
+    float eps;
+    float rope_theta;
+    uint layer;
+    uint n_ctx;
+    uint kv_type;
+    uint v_base_or_stride;
+} p;
+
+layout(set = 0, binding = 0) buffer QBuf { float q_buf[]; };
+layout(set = 0, binding = 1) buffer KOrVBuf { float kv_in_buf[]; };
+layout(set = 0, binding = 2) readonly buffer QNormW { float q_norm_w[]; };
+layout(set = 0, binding = 3) readonly buffer KNormW { float k_norm_w[]; };
+layout(set = 0, binding = 4) buffer KvK { uint kv_k[]; };
+layout(set = 0, binding = 5) buffer KvV { uint kv_v[]; };
+layout(set = 0, binding = 6) buffer KvKs { float kv_ks[]; };
+layout(set = 0, binding = 7) buffer KvVs { float kv_vs[]; };
+
+shared float head_smem[256];
+shared float red_smem[32];
+shared float inv_kv_arr[16];
+
+int round_away(float v) {
+    return v >= 0.0 ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
+}
+
+uint q8_group_size(uint hd) {
+    if (hd >= 32u && (hd & 31u) == 0u) {
+        return 32u;
+    }
+    if (hd >= 16u && (hd & 15u) == 0u) {
+        return 16u;
+    }
+    return max(hd, 1u);
+}
+
+void store_kv_head_from_smem(bool is_v, uint pos, uint h, uint tid) {
+    uint kv_width = p.n_kv_heads * p.head_dim;
+    uint dst_elem = (p.layer * p.n_ctx + pos) * kv_width + h * p.head_dim;
+    if (p.kv_type == 0u) {
+        for (uint i = tid; i < p.head_dim; i += 32u) {
+            uint bits = floatBitsToUint(head_smem[i]);
+            if (is_v) {
+                kv_v[dst_elem + i] = bits;
+            } else {
+                kv_k[dst_elem + i] = bits;
+            }
+        }
+    } else if (p.kv_type == 1u) {
+        uint half_hd = p.head_dim >> 1u;
+        uint dst_w = dst_elem >> 1u;
+        for (uint w = tid; w < half_hd; w += 32u) {
+            uint o = w << 1u;
+            uint packed = packHalf2x16(clamp(vec2(head_smem[o], head_smem[o + 1u]), vec2(-65504.0), vec2(65504.0)));
+            if (is_v) {
+                kv_v[dst_w + w] = packed;
+            } else {
+                kv_k[dst_w + w] = packed;
+            }
+        }
+    } else {
+        uint gs = q8_group_size(p.head_dim);
+        uint n_grp = p.head_dim / gs;
+        uint g_count = min(n_grp, 16u);
+        if (tid < g_count) {
+            uint g_off = tid * gs;
+            float amax = 0.0;
+            for (uint i = 0u; i < gs; i++) {
+                amax = max(amax, abs(head_smem[g_off + i]));
+            }
+            float sc = amax / 127.0;
+            uint s_idx = ((p.layer * p.n_ctx + pos) * p.n_kv_heads + h) * g_count + tid;
+            if (is_v) {
+                kv_vs[s_idx] = sc;
+            } else {
+                kv_ks[s_idx] = sc;
+            }
+            inv_kv_arr[tid] = (sc != 0.0) ? (1.0 / sc) : 0.0;
+        }
+        barrier();
+
+        uint q_words = p.head_dim >> 2u;
+        uint dst_w = dst_elem >> 2u;
+        for (uint w = tid; w < q_words; w += 32u) {
+            uint elem_off = w << 2u;
+            uint grp = min(elem_off / gs, g_count - 1u);
+            float inv_s = inv_kv_arr[grp];
+            uint pword = 0u;
+            for (uint b = 0u; b < 4u; b++) {
+                int qv = clamp(round_away(head_smem[elem_off + b] * inv_s), -127, 127);
+                pword |= (uint(qv) & 0xFFu) << (b * 8u);
+            }
+            if (is_v) {
+                kv_v[dst_w + w] = pword;
+            } else {
+                kv_k[dst_w + w] = pword;
+            }
+        }
+    }
+}
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    bool fuse_kv = (p.flags & 16u) != 0u;
+    uint heads_tot = fuse_kv ? (p.n_heads + 2u * p.n_kv_heads) : (p.n_heads + p.n_kv_heads);
+    if (r >= heads_tot * p.n_tok || p.head_dim > 256u) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint tok = r / heads_tot;
+    uint h_all = r % heads_tot;
+
+    if (fuse_kv && h_all >= p.n_heads + p.n_kv_heads) {
+        uint vh = h_all - (p.n_heads + p.n_kv_heads);
+        bool v_in_q = (p.flags & 64u) != 0u;
+        uint v_base = v_in_q
+            ? (tok * p.q_stride + p.v_base_or_stride + vh * p.head_dim)
+            : (tok * p.v_base_or_stride + vh * p.head_dim);
+        for (uint i = tid; i < p.head_dim; i += 32u) {
+            head_smem[i] = v_in_q ? q_buf[v_base + i] : kv_in_buf[v_base + i];
+        }
+        barrier();
+        uint pos_v = uint(p.start_pos + int(tok));
+        store_kv_head_from_smem(true, pos_v, vh, tid);
+        return;
+    }
+
+    bool is_k = h_all >= p.n_heads;
+    uint h = is_k ? (h_all - p.n_heads) : h_all;
+
+    uint layout_kind = p.flags & 1u;
+    bool k_in_q = (p.flags & 2u) != 0u;
+    bool has_q_norm = (p.flags & 4u) != 0u;
+    bool has_k_norm = (p.flags & 8u) != 0u;
+    bool skip_k_qbuf_write = is_k && ((p.flags & 32u) != 0u);
+    bool do_norm = is_k ? has_k_norm : has_q_norm;
+    bool use_k_buf = is_k && !k_in_q;
+
+    uint base_q = tok * p.q_stride + (is_k ? (p.k_base + h * p.head_dim) : (h * p.head_dim));
+    uint base_k = tok * p.k_stride + h * p.head_dim;
+
+    float ss = 0.0;
+    for (uint i = tid; i < p.head_dim; i += 32u) {
+        float v = use_k_buf ? kv_in_buf[base_k + i] : q_buf[base_q + i];
+        head_smem[i] = v;
+        ss += v * v;
+    }
+
+    if (do_norm) {
+        float tot_ss;
+        if (gl_SubgroupSize >= 32u) {
+            tot_ss = subgroupAdd(ss);
+        } else {
+            red_smem[tid] = ss;
+            barrier();
+            for (uint s = 16u; s > 0u; s >>= 1u) {
+                if (tid < s) {
+                    red_smem[tid] += red_smem[tid + s];
+                }
+                barrier();
+            }
+            tot_ss = red_smem[0];
+        }
+        float rms_a = tot_ss / float(p.head_dim) + p.eps;
+        float inv_rms = inversesqrt(rms_a);
+        inv_rms = inv_rms * (1.5 - 0.5 * rms_a * inv_rms * inv_rms);
+        for (uint i = tid; i < p.head_dim; i += 32u) {
+            float nw = is_k ? k_norm_w[i] : q_norm_w[i];
+            head_smem[i] = head_smem[i] * inv_rms * nw;
+        }
+    }
+    barrier();
+
+    uint half_rope = p.rope_dim >> 1u;
+    int pos = p.start_pos + int(tok);
+    for (uint pair_idx = tid; pair_idx < half_rope; pair_idx += 32u) {
+        float freq_exp = -2.0 * float(pair_idx) / float(p.rope_dim);
+        float inv_freq = exp(freq_exp * log(p.rope_theta));
+        float angle = float(pos) * inv_freq;
+        float c = cos(angle);
+        float s = sin(angle);
+
+        uint i0 = (layout_kind != 0u) ? (pair_idx << 1u) : pair_idx;
+        uint i1 = (layout_kind != 0u) ? (i0 + 1u) : (pair_idx + half_rope);
+        float x0 = head_smem[i0];
+        float x1 = head_smem[i1];
+        float out0 = x0 * c - x1 * s;
+        float out1 = x0 * s + x1 * c;
+        if (fuse_kv && is_k) {
+            head_smem[i0] = out0;
+            head_smem[i1] = out1;
+        }
+        if (!skip_k_qbuf_write) {
+            if (use_k_buf) {
+                kv_in_buf[base_k + i0] = out0;
+                kv_in_buf[base_k + i1] = out1;
+            } else {
+                q_buf[base_q + i0] = out0;
+                q_buf[base_q + i1] = out1;
+            }
+        }
+    }
+
+    if (!skip_k_qbuf_write) {
+        for (uint tail_i = p.rope_dim + tid; tail_i < p.head_dim; tail_i += 32u) {
+            float out_v = head_smem[tail_i];
+            if (use_k_buf) {
+                kv_in_buf[base_k + tail_i] = out_v;
+            } else {
+                q_buf[base_q + tail_i] = out_v;
+            }
+        }
+    }
+
+    if (fuse_kv && is_k) {
+        barrier();
+        store_kv_head_from_smem(false, uint(pos), h, tid);
+    }
+}

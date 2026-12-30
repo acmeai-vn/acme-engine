@@ -1,0 +1,1231 @@
+//! Scheduler Continuous Batching + Prefix Caching cho slot pool cố định (`docs/B-v4-spec.md §8`).
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use crate::eagle3::{Eagle3Config, Eagle3Runner, Eagle3Weights};
+use crate::error::{AppError, Result};
+use crate::gguf::GgufFile;
+use crate::gpu_config::{DeviceMode, GpuOffload};
+use crate::grammar::{compile_json_object, CompiledGrammar, Grammar, GrammarMatcher, VocabTrie};
+use crate::kv_cache::KvMode;
+use crate::model::{batched_decode_step, BatchScratch, Model, Session, SessionOptions};
+use crate::sampler::{Sampler, SamplerConfig};
+use crate::server::metrics::ServerMetrics;
+use crate::server::sse::StopStreamBuffer;
+use crate::server::tools::{compile_tool_grammar_spec, ToolChoice, ToolDef};
+use crate::speculative::{
+    check_vocab_compatibility, PromptLookupConfig, PromptLookupRunner, SpeculativeConfig,
+    SpeculativeRunner, MAX_NGRAM_N, MIN_NGRAM_N,
+};
+use crate::thread_pool::ThreadPool;
+use crate::tokenizer::Bpe;
+
+pub const DEFAULT_PARALLEL_SLOTS: usize = 4;
+pub const MAX_PARALLEL_SLOTS: usize = 16;
+pub const DEFAULT_SERVER_CTX: usize = 8192;
+pub const DEFAULT_PREFILL_CHUNK: usize = 128;
+pub const DEFAULT_MAX_QUEUE: usize = 32;
+const GRAMMAR_CACHE_CAP: usize = 64;
+
+/// Bộ đệm giới hạn lưu `CompiledGrammar` theo chính `Grammar` để tái sử dụng XGrammar mask cache.
+struct GrammarCache {
+    cap: usize,
+    entries: HashMap<Grammar, Arc<CompiledGrammar>>,
+    order: VecDeque<Grammar>,
+    json_object: Grammar,
+}
+
+impl GrammarCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            json_object: compile_json_object(),
+        }
+    }
+
+    fn get_or_compile(
+        &mut self,
+        grammar: Grammar,
+        trie: &VocabTrie,
+    ) -> Result<Arc<CompiledGrammar>> {
+        if let Some(cached) = self.entries.get(&grammar) {
+            return Ok(Arc::clone(cached));
+        }
+        let compiled = Arc::new(CompiledGrammar::compile(grammar.clone(), trie)?);
+        if self.entries.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(grammar.clone());
+        self.entries.insert(grammar, Arc::clone(&compiled));
+        Ok(compiled)
+    }
+
+    fn json_object_compiled(&mut self, trie: &VocabTrie) -> Result<Arc<CompiledGrammar>> {
+        let g = self.json_object.clone();
+        self.get_or_compile(g, trie)
+    }
+}
+
+/// Thông tin model đang phục vụ.
+#[derive(Debug, Clone)]
+pub struct ModelSummary {
+    pub model_name: String,
+    pub device_label: String,
+    pub vocab_size: usize,
+    pub model_ctx: usize,
+    pub slot_ctx: usize,
+    pub parallel: usize,
+}
+
+/// Ngữ pháp đính kèm mỗi request (đã biên dịch trước ở HTTP handler để trả 400 sớm).
+#[derive(Debug, Clone)]
+pub enum RequestGrammar {
+    None,
+    JsonObject,
+    Compiled(Grammar),
+    Tools {
+        tools: Vec<ToolDef>,
+        choice: ToolChoice,
+    },
+}
+
+/// Yêu cầu suy luận gửi vào scheduler.
+pub struct GenerationRequest {
+    pub prompt_text: Option<String>,
+    pub prompt_tokens: Option<Vec<u32>>,
+    pub max_tokens: usize,
+    pub sampler: SamplerConfig,
+    pub stop_sequences: Vec<String>,
+    pub grammar: RequestGrammar,
+    pub cancel_flag: Arc<AtomicBool>,
+    pub event_tx: mpsc::Sender<StreamEvent>,
+}
+
+/// Sự kiện streaming trả về cho kết nối HTTP/SSE hoặc batch test.
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    Delta(String),
+    Done {
+        finish_reason: &'static str,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        prefilled_tokens: usize,
+        raw_text: String,
+    },
+    Error(String),
+}
+
+/// Cấu hình scheduler.
+#[derive(Debug, Clone)]
+pub struct SchedulerConfig {
+    pub model_path: PathBuf,
+    pub model_name: String,
+    pub draft_model_path: Option<PathBuf>,
+    pub draft_ngram: Option<usize>,
+    pub eagle3_path: Option<PathBuf>,
+    pub draft_cfg: SpeculativeConfig,
+    pub parallel: usize,
+    pub total_ctx: usize,
+    pub prefill_chunk: usize,
+    pub max_queue: usize,
+    pub session_opts: SessionOptions,
+}
+
+impl SchedulerConfig {
+    pub fn validated(&self) -> Result<()> {
+        if self.parallel == 0 || self.parallel > MAX_PARALLEL_SLOTS {
+            return Err(AppError::Server(format!(
+                "--parallel phải trong 1..={MAX_PARALLEL_SLOTS}, nhận {}",
+                self.parallel
+            )));
+        }
+        if self.prefill_chunk == 0 {
+            return Err(AppError::Server("--prefill-chunk phải >= 1".into()));
+        }
+        if self.max_queue == 0 {
+            return Err(AppError::Server("--max-queue phải >= 1".into()));
+        }
+        let spec_modes = usize::from(self.draft_model_path.is_some())
+            + usize::from(self.draft_ngram.is_some())
+            + usize::from(self.eagle3_path.is_some());
+        if spec_modes > 1 {
+            return Err(AppError::Server(
+                "chỉ được dùng 1 trong 3: --draft-model, --draft-ngram hoặc --eagle3".into(),
+            ));
+        }
+        if let Some(n) = self.draft_ngram {
+            if !(MIN_NGRAM_N..=MAX_NGRAM_N).contains(&n) {
+                return Err(AppError::Server(format!(
+                    "--draft-ngram phải trong {MIN_NGRAM_N}..={MAX_NGRAM_N}, nhận {n}"
+                )));
+            }
+        }
+        let slot_ctx = self.total_ctx / self.parallel;
+        if slot_ctx < 32 {
+            return Err(AppError::Server(format!(
+                "ngữ cảnh mỗi slot ({slot_ctx}) quá nhỏ (cần --ctx-size / --parallel >= 32)"
+            )));
+        }
+        Ok(())
+    }
+}
+
+enum WorkerCmd {
+    Submit(GenerationRequest),
+    Shutdown,
+}
+
+/// Handle điều khiển scheduler an toàn giữa nhiều luồng HTTP.
+#[derive(Clone)]
+pub struct SchedulerHandle {
+    tx: mpsc::Sender<WorkerCmd>,
+    pub metrics: Arc<ServerMetrics>,
+    pub summary: ModelSummary,
+    max_queue: usize,
+    pending_queue: Arc<AtomicU64>,
+    join: Arc<std::sync::Mutex<Option<JoinHandle<()>>>>,
+}
+
+impl SchedulerHandle {
+    pub fn start(cfg: SchedulerConfig) -> Result<Self> {
+        cfg.validated()?;
+        let metrics = Arc::new(ServerMetrics::default());
+        metrics
+            .slots_total
+            .store(cfg.parallel as u64, Ordering::Relaxed);
+        let max_queue = cfg.max_queue;
+        let pending_queue = Arc::new(AtomicU64::new(0));
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (init_tx, init_rx) = mpsc::channel::<Result<ModelSummary>>();
+
+        let metrics_bg = Arc::clone(&metrics);
+        let pq_bg = Arc::clone(&pending_queue);
+
+        let handle = thread::Builder::new()
+            .name("minimind-scheduler".into())
+            .spawn(move || {
+                run_worker(cfg, cmd_rx, init_tx, metrics_bg, pq_bg);
+            })
+            .map_err(|e| AppError::Server(format!("không tạo được luồng scheduler: {e}")))?;
+
+        let summary = init_rx
+            .recv()
+            .map_err(|e| AppError::Server(format!("scheduler chết lúc khởi động: {e}")))??;
+
+        Ok(Self {
+            tx: cmd_tx,
+            metrics,
+            summary,
+            max_queue,
+            pending_queue,
+            join: Arc::new(std::sync::Mutex::new(Some(handle))),
+        })
+    }
+
+    pub fn submit(&self, req: GenerationRequest) -> Result<()> {
+        let cur = self.pending_queue.fetch_add(1, Ordering::SeqCst) as usize;
+        if cur >= self.max_queue {
+            self.pending_queue.fetch_sub(1, Ordering::SeqCst);
+            return Err(AppError::Server("queue_full".into()));
+        }
+        self.metrics
+            .queue_depth
+            .store((cur + 1) as u64, Ordering::Relaxed);
+        self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        if self.tx.send(WorkerCmd::Submit(req)).is_err() {
+            self.pending_queue.fetch_sub(1, Ordering::SeqCst);
+            return Err(AppError::Server("scheduler đã dừng".into()));
+        }
+        Ok(())
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(WorkerCmd::Shutdown);
+        if let Ok(mut guard) = self.join.lock() {
+            if let Some(h) = guard.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl Drop for SchedulerHandle {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.join) == 1 {
+            self.shutdown();
+        }
+    }
+}
+
+/// Độ dài tiền tố chung dài nhất giữa hai dãy token (Prefix Caching).
+pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+struct ActiveTask {
+    prompt_tokens: Vec<u32>,
+    prefill_pos: usize,
+    prefilled_new_tokens: usize,
+    max_tokens: usize,
+    generated: Vec<u32>,
+    sampler: Sampler,
+    matcher: Option<GrammarMatcher>,
+    stop_buf: StopStreamBuffer,
+    raw_text: String,
+    cancel_flag: Arc<AtomicBool>,
+    event_tx: mpsc::Sender<StreamEvent>,
+    started_at: Instant,
+    first_tok_recorded: bool,
+    last_logits: Vec<f32>,
+    pending_input_tok: Option<u32>,
+    speculative_done: bool,
+}
+
+enum SlotPhase {
+    Idle,
+    Prefilling,
+    Decoding,
+}
+
+struct Slot<'g, 'm> {
+    session: Session<'g, 'm>,
+    cached_tokens: Vec<u32>,
+    phase: SlotPhase,
+    last_idle_tick: u64,
+    active: Option<ActiveTask>,
+}
+
+fn run_worker(
+    cfg: SchedulerConfig,
+    cmd_rx: mpsc::Receiver<WorkerCmd>,
+    init_tx: mpsc::Sender<Result<ModelSummary>>,
+    metrics: Arc<ServerMetrics>,
+    pending_queue: Arc<AtomicU64>,
+) {
+    let target_file = match GgufFile::open(&cfg.model_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = init_tx.send(Err(e));
+            return;
+        }
+    };
+    let repack_width = (!cfg.session_opts.no_repack
+        && !(cfg.session_opts.device == DeviceMode::Gpu
+            && cfg.session_opts.gpu_offload == GpuOffload::All))
+        .then_some(cfg.session_opts.repack_width);
+    let target_model = match Model::load_with_repack(&target_file, repack_width) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = init_tx.send(Err(e));
+            return;
+        }
+    };
+    let bpe = match Bpe::from_gguf(&target_file) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = init_tx.send(Err(e));
+            return;
+        }
+    };
+    let trie = VocabTrie::from_bpe(&bpe);
+    let mut grammar_cache = GrammarCache::new(GRAMMAR_CACHE_CAP);
+    let stop_ids = bpe.stop_token_ids();
+
+    let draft_file = match &cfg.draft_model_path {
+        Some(p) => match GgufFile::open(p) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                let _ = init_tx.send(Err(e));
+                return;
+            }
+        },
+        None => None,
+    };
+    let draft_model = match &draft_file {
+        Some(f) => match Model::load_with_repack(f, repack_width) {
+            Ok(m) => match Bpe::from_gguf(f) {
+                Ok(dbpe) => {
+                    if let Err(e) = check_vocab_compatibility(&dbpe, &bpe) {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                    Some(m)
+                }
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            },
+            Err(e) => {
+                let _ = init_tx.send(Err(e));
+                return;
+            }
+        },
+        None => None,
+    };
+
+    let slot_ctx = cfg.total_ctx / cfg.parallel;
+    if slot_ctx > target_model.cfg.n_ctx {
+        let _ = init_tx.send(Err(AppError::ContextOverflow {
+            pos: slot_ctx,
+            ctx: target_model.cfg.n_ctx,
+        }));
+        return;
+    }
+
+    let mut slots: Vec<Slot<'_, '_>> = Vec::with_capacity(cfg.parallel);
+    for _ in 0..cfg.parallel {
+        match Session::with_options(&target_model, slot_ctx, cfg.session_opts.clone()) {
+            Ok(session) => slots.push(Slot {
+                session,
+                cached_tokens: Vec::with_capacity(slot_ctx),
+                phase: SlotPhase::Idle,
+                last_idle_tick: 0,
+                active: None,
+            }),
+            Err(e) => {
+                let _ = init_tx.send(Err(e));
+                return;
+            }
+        }
+    }
+
+    let mut draft_session = match &draft_model {
+        Some(dm) => match Session::with_options(dm, slot_ctx, cfg.session_opts.clone()) {
+            Ok(ds) => Some(ds),
+            Err(e) => {
+                let _ = init_tx.send(Err(e));
+                return;
+            }
+        },
+        None => None,
+    };
+    let mut spec_runner = if draft_session.is_some() {
+        match SpeculativeRunner::new(cfg.draft_cfg, stop_ids.clone(), target_model.cfg.vocab) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                let _ = init_tx.send(Err(e));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let mut prompt_lookup_runner = if let Some(n) = cfg.draft_ngram {
+        let pl_cfg = PromptLookupConfig {
+            max_ngram: n,
+            min_ngram: n.min(3),
+            k_draft: cfg.draft_cfg.k_draft,
+            adaptive: cfg.draft_cfg.adaptive,
+        };
+        match PromptLookupRunner::new(pl_cfg, stop_ids.clone(), target_model.cfg.vocab) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                let _ = init_tx.send(Err(e));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let eagle3_weights = match &cfg.eagle3_path {
+        Some(p) => match Eagle3Weights::load(p, &target_model.cfg) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                let _ = init_tx.send(Err(e));
+                return;
+            }
+        },
+        None => None,
+    };
+    let mut eagle3_runner = match &eagle3_weights {
+        Some(w) => match Eagle3Runner::new(
+            Eagle3Config {
+                k_draft: cfg.draft_cfg.k_draft,
+                adaptive: cfg.draft_cfg.adaptive,
+            },
+            stop_ids.clone(),
+            target_model.cfg.vocab,
+            w.draft_vocab,
+        ) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                let _ = init_tx.send(Err(e));
+                return;
+            }
+        },
+        None => None,
+    };
+
+    let summary = ModelSummary {
+        model_name: cfg.model_name.clone(),
+        device_label: slots[0].session.backend_label(),
+        vocab_size: target_model.cfg.vocab,
+        model_ctx: target_model.cfg.n_ctx,
+        slot_ctx,
+        parallel: cfg.parallel,
+    };
+    let _ = init_tx.send(Ok(summary));
+
+    let mut batch_scratch = BatchScratch::new(&target_model.cfg, cfg.parallel.max(4));
+    let batch_pool = ThreadPool::new(
+        cfg.session_opts
+            .threads
+            .unwrap_or_else(crate::default_threads),
+    );
+    let mut waiting: std::collections::VecDeque<GenerationRequest> =
+        std::collections::VecDeque::new();
+    let mut tick: u64 = 0;
+
+    loop {
+        tick = tick.wrapping_add(1);
+        let any_busy = slots.iter().any(|s| !matches!(s.phase, SlotPhase::Idle));
+
+        if !any_busy && waiting.is_empty() {
+            match cmd_rx.recv() {
+                Ok(WorkerCmd::Submit(req)) => {
+                    waiting.push_back(req);
+                }
+                Ok(WorkerCmd::Shutdown) | Err(_) => {
+                    pending_queue.store(waiting.len() as u64, Ordering::Relaxed);
+                    metrics
+                        .queue_depth
+                        .store(waiting.len() as u64, Ordering::Relaxed);
+                    break;
+                }
+            }
+        } else {
+            loop {
+                match cmd_rx.try_recv() {
+                    Ok(WorkerCmd::Submit(req)) => {
+                        waiting.push_back(req);
+                    }
+                    Ok(WorkerCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+        }
+
+        // 1) Kiểm tra huỷ kết nối trên các slot đang chạy
+        for slot in &mut slots {
+            if let Some(ref task) = slot.active {
+                if task.cancel_flag.load(Ordering::Relaxed) {
+                    slot.phase = SlotPhase::Idle;
+                    slot.last_idle_tick = tick;
+                    slot.active = None;
+                }
+            }
+        }
+
+        // 2) Nhận request từ hàng đợi vào slot Idle có Prefix dài nhất
+        let speculative_mode =
+            draft_session.is_some() || prompt_lookup_runner.is_some() || eagle3_runner.is_some();
+        while waiting.front().is_some() {
+            if waiting
+                .front()
+                .is_some_and(|req| req.cancel_flag.load(Ordering::Relaxed))
+            {
+                let _ = waiting.pop_front();
+                pending_queue.fetch_sub(1, Ordering::Relaxed);
+                continue;
+            }
+            if !slots.iter().any(|s| matches!(s.phase, SlotPhase::Idle)) {
+                break;
+            }
+            let Some(req) = waiting.pop_front() else {
+                break;
+            };
+            pending_queue.fetch_sub(1, Ordering::Relaxed);
+            admit_request(
+                req,
+                &mut slots,
+                &bpe,
+                &trie,
+                &mut grammar_cache,
+                &target_model,
+                slot_ctx,
+                &metrics,
+                speculative_mode,
+            );
+        }
+        metrics
+            .queue_depth
+            .store(pending_queue.load(Ordering::Relaxed), Ordering::Relaxed);
+
+        // 3) Prefill tối đa 1 chunk cho 1 slot đang Prefilling (tránh làm nghẽn decode)
+        if let Some(p_idx) = slots
+            .iter()
+            .position(|s| matches!(s.phase, SlotPhase::Prefilling))
+        {
+            let slot = &mut slots[p_idx];
+            if let Some(ref mut task) = slot.active {
+                if task.prefill_pos < task.prompt_tokens.len() {
+                    let end = (task.prefill_pos + cfg.prefill_chunk).min(task.prompt_tokens.len());
+                    let chunk = &task.prompt_tokens[task.prefill_pos..end];
+                    match slot.session.prefill(chunk) {
+                        Ok(logits) => {
+                            task.prefill_pos = end;
+                            task.prefilled_new_tokens += chunk.len();
+                            metrics
+                                .prefill_tokens_total
+                                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+
+                            if task.prefill_pos == task.prompt_tokens.len() {
+                                task.last_logits.clear();
+                                task.last_logits.extend_from_slice(logits);
+                                slot.phase = SlotPhase::Decoding;
+                            }
+                            if slot.session.shift_count() > 0 {
+                                slot.cached_tokens.clear();
+                            } else {
+                                slot.cached_tokens.extend_from_slice(chunk);
+                            }
+                        }
+                        Err(e) => {
+                            let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
+                            slot.phase = SlotPhase::Idle;
+                            slot.last_idle_tick = tick;
+                            slot.active = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4) Nếu đang chạy Speculative (`--draft-model`), xử lý các slot chưa hoàn tất qua SpeculativeRunner
+        if let (Some(dsess), Some(runner)) = (draft_session.as_mut(), spec_runner.as_mut()) {
+            for slot in &mut slots {
+                if !matches!(slot.phase, SlotPhase::Decoding) {
+                    continue;
+                }
+                let Some(mut task) = slot.active.take() else {
+                    continue;
+                };
+                if task.speculative_done {
+                    slot.active = Some(task);
+                    continue;
+                }
+                dsess.reset();
+                let mut d_sampler =
+                    Sampler::new(target_model.cfg.vocab, task.sampler.config().clone());
+                let g_opt = task.matcher.as_mut().map(|g| (g, &trie));
+                slot.session.reset();
+                slot.cached_tokens.clear();
+                let prev_drafted = runner.stats.drafted;
+                let prev_accepted = runner.stats.accepted;
+                match runner.generate(
+                    dsess,
+                    &mut slot.session,
+                    &bpe,
+                    &task.prompt_tokens,
+                    task.max_tokens,
+                    &mut d_sampler,
+                    &mut task.sampler,
+                    g_opt,
+                ) {
+                    Ok(gen_toks) => {
+                        let ttft_ms =
+                            (task.started_at.elapsed().as_secs_f64() * 1e3).round() as u64;
+                        metrics
+                            .prefill_tokens_total
+                            .fetch_add(task.prompt_tokens.len() as u64, Ordering::Relaxed);
+                        metrics.ttft_ms_sum.fetch_add(ttft_ms, Ordering::Relaxed);
+                        metrics.ttft_ms_count.fetch_add(1, Ordering::Relaxed);
+                        metrics.speculative_drafted_total.fetch_add(
+                            (runner.stats.drafted - prev_drafted) as u64,
+                            Ordering::Relaxed,
+                        );
+                        metrics.speculative_accepted_total.fetch_add(
+                            (runner.stats.accepted - prev_accepted) as u64,
+                            Ordering::Relaxed,
+                        );
+                        if slot.session.shift_count() > 0 {
+                            slot.cached_tokens.clear();
+                        } else {
+                            slot.cached_tokens.extend_from_slice(&task.prompt_tokens);
+                            slot.cached_tokens.extend_from_slice(&gen_toks);
+                        }
+                        let mut finish_reason: &'static str = "length";
+                        for &tok in &gen_toks {
+                            if stop_ids.contains(&tok) {
+                                finish_reason = "stop";
+                                break;
+                            }
+                            let (delta, hit_stop) = task.stop_buf.push_token(&bpe, tok);
+                            if !delta.is_empty() {
+                                task.raw_text.push_str(&delta);
+                                let _ = task.event_tx.send(StreamEvent::Delta(delta));
+                            }
+                            task.generated.push(tok);
+                            if hit_stop {
+                                finish_reason = "stop";
+                                break;
+                            }
+                        }
+                        if finish_reason == "length" {
+                            let tail = task.stop_buf.finish(&bpe);
+                            if !tail.is_empty() {
+                                task.raw_text.push_str(&tail);
+                                let _ = task.event_tx.send(StreamEvent::Delta(tail));
+                            }
+                        }
+                        metrics
+                            .decode_tokens_total
+                            .fetch_add(task.generated.len() as u64, Ordering::Relaxed);
+                        let _ = task.event_tx.send(StreamEvent::Done {
+                            finish_reason,
+                            prompt_tokens: task.prompt_tokens.len(),
+                            completion_tokens: task.generated.len(),
+                            prefilled_tokens: task.prompt_tokens.len(),
+                            raw_text: task.raw_text,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
+                    }
+                }
+                task.speculative_done = true;
+                slot.phase = SlotPhase::Idle;
+                slot.last_idle_tick = tick;
+            }
+        }
+
+        // 4b) Nếu đang chạy Prompt Lookup Speculative (`--draft-ngram`), xử lý tương tự 1 lượt GPU verify
+        if let Some(runner) = prompt_lookup_runner.as_mut() {
+            for slot in &mut slots {
+                if !matches!(slot.phase, SlotPhase::Decoding) {
+                    continue;
+                }
+                let Some(mut task) = slot.active.take() else {
+                    continue;
+                };
+                if task.speculative_done {
+                    slot.active = Some(task);
+                    continue;
+                }
+                let g_opt = task.matcher.as_mut().map(|g| (g, &trie));
+                slot.session.reset();
+                slot.cached_tokens.clear();
+                let prev_drafted = runner.stats.drafted;
+                let prev_accepted = runner.stats.accepted;
+                match runner.generate(
+                    &mut slot.session,
+                    &bpe,
+                    &task.prompt_tokens,
+                    task.max_tokens,
+                    &mut task.sampler,
+                    g_opt,
+                ) {
+                    Ok(gen_toks) => {
+                        let ttft_ms =
+                            (task.started_at.elapsed().as_secs_f64() * 1e3).round() as u64;
+                        metrics
+                            .prefill_tokens_total
+                            .fetch_add(task.prompt_tokens.len() as u64, Ordering::Relaxed);
+                        metrics.ttft_ms_sum.fetch_add(ttft_ms, Ordering::Relaxed);
+                        metrics.ttft_ms_count.fetch_add(1, Ordering::Relaxed);
+                        metrics.speculative_drafted_total.fetch_add(
+                            (runner.stats.drafted - prev_drafted) as u64,
+                            Ordering::Relaxed,
+                        );
+                        metrics.speculative_accepted_total.fetch_add(
+                            (runner.stats.accepted - prev_accepted) as u64,
+                            Ordering::Relaxed,
+                        );
+                        if slot.session.shift_count() > 0 {
+                            slot.cached_tokens.clear();
+                        } else {
+                            slot.cached_tokens.extend_from_slice(&task.prompt_tokens);
+                            slot.cached_tokens.extend_from_slice(&gen_toks);
+                        }
+                        let mut finish_reason: &'static str = "length";
+                        for &tok in &gen_toks {
+                            if stop_ids.contains(&tok) {
+                                finish_reason = "stop";
+                                break;
+                            }
+                            let (delta, hit_stop) = task.stop_buf.push_token(&bpe, tok);
+                            if !delta.is_empty() {
+                                task.raw_text.push_str(&delta);
+                                let _ = task.event_tx.send(StreamEvent::Delta(delta));
+                            }
+                            task.generated.push(tok);
+                            if hit_stop {
+                                finish_reason = "stop";
+                                break;
+                            }
+                        }
+                        if finish_reason == "length" {
+                            let tail = task.stop_buf.finish(&bpe);
+                            if !tail.is_empty() {
+                                task.raw_text.push_str(&tail);
+                                let _ = task.event_tx.send(StreamEvent::Delta(tail));
+                            }
+                        }
+                        metrics
+                            .decode_tokens_total
+                            .fetch_add(task.generated.len() as u64, Ordering::Relaxed);
+                        let _ = task.event_tx.send(StreamEvent::Done {
+                            finish_reason,
+                            prompt_tokens: task.prompt_tokens.len(),
+                            completion_tokens: task.generated.len(),
+                            prefilled_tokens: task.prompt_tokens.len(),
+                            raw_text: task.raw_text,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
+                    }
+                }
+                task.speculative_done = true;
+                slot.phase = SlotPhase::Idle;
+                slot.last_idle_tick = tick;
+            }
+        }
+
+        // 4c) Nếu đang chạy EAGLE-3 1-layer sidecar (`--eagle3`)
+        if let (Some(e3w), Some(runner)) = (eagle3_weights.as_ref(), eagle3_runner.as_mut()) {
+            for slot in &mut slots {
+                if !matches!(slot.phase, SlotPhase::Decoding) {
+                    continue;
+                }
+                let Some(mut task) = slot.active.take() else {
+                    continue;
+                };
+                if task.speculative_done {
+                    slot.active = Some(task);
+                    continue;
+                }
+                let mut d_sampler = Sampler::new(e3w.draft_vocab, task.sampler.config().clone());
+                let g_opt = task.matcher.as_mut().map(|g| (g, &trie));
+                slot.session.reset();
+                slot.cached_tokens.clear();
+                let prev_drafted = runner.stats.drafted;
+                let prev_accepted = runner.stats.accepted;
+                match runner.generate(
+                    &mut slot.session,
+                    e3w,
+                    &bpe,
+                    &task.prompt_tokens,
+                    task.max_tokens,
+                    &mut d_sampler,
+                    &mut task.sampler,
+                    g_opt,
+                ) {
+                    Ok(gen_toks) => {
+                        let ttft_ms =
+                            (task.started_at.elapsed().as_secs_f64() * 1e3).round() as u64;
+                        metrics
+                            .prefill_tokens_total
+                            .fetch_add(task.prompt_tokens.len() as u64, Ordering::Relaxed);
+                        metrics.ttft_ms_sum.fetch_add(ttft_ms, Ordering::Relaxed);
+                        metrics.ttft_ms_count.fetch_add(1, Ordering::Relaxed);
+                        metrics.speculative_drafted_total.fetch_add(
+                            (runner.stats.drafted - prev_drafted) as u64,
+                            Ordering::Relaxed,
+                        );
+                        metrics.speculative_accepted_total.fetch_add(
+                            (runner.stats.accepted - prev_accepted) as u64,
+                            Ordering::Relaxed,
+                        );
+                        if slot.session.shift_count() > 0 {
+                            slot.cached_tokens.clear();
+                        } else {
+                            slot.cached_tokens.extend_from_slice(&task.prompt_tokens);
+                            slot.cached_tokens.extend_from_slice(&gen_toks);
+                        }
+                        let mut finish_reason: &'static str = "length";
+                        for &tok in &gen_toks {
+                            if stop_ids.contains(&tok) {
+                                finish_reason = "stop";
+                                break;
+                            }
+                            let (delta, hit_stop) = task.stop_buf.push_token(&bpe, tok);
+                            if !delta.is_empty() {
+                                task.raw_text.push_str(&delta);
+                                let _ = task.event_tx.send(StreamEvent::Delta(delta));
+                            }
+                            task.generated.push(tok);
+                            if hit_stop {
+                                finish_reason = "stop";
+                                break;
+                            }
+                        }
+                        if finish_reason == "length" {
+                            let tail = task.stop_buf.finish(&bpe);
+                            if !tail.is_empty() {
+                                task.raw_text.push_str(&tail);
+                                let _ = task.event_tx.send(StreamEvent::Delta(tail));
+                            }
+                        }
+                        metrics
+                            .decode_tokens_total
+                            .fetch_add(task.generated.len() as u64, Ordering::Relaxed);
+                        let _ = task.event_tx.send(StreamEvent::Done {
+                            finish_reason,
+                            prompt_tokens: task.prompt_tokens.len(),
+                            completion_tokens: task.generated.len(),
+                            prefilled_tokens: task.prompt_tokens.len(),
+                            raw_text: task.raw_text,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
+                    }
+                }
+                task.speculative_done = true;
+                slot.phase = SlotPhase::Idle;
+                slot.last_idle_tick = tick;
+            }
+        }
+
+        // 5) Lấy mẫu token tiếp theo từ `last_logits` cho mọi slot đang `Decoding`
+        let mut step_indices: Vec<usize> = Vec::new();
+        let mut step_tokens: Vec<u32> = Vec::new();
+
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if !matches!(slot.phase, SlotPhase::Decoding) {
+                continue;
+            }
+            let Some(mut task) = slot.active.take() else {
+                continue;
+            };
+            if task.cancel_flag.load(Ordering::Relaxed) {
+                slot.phase = SlotPhase::Idle;
+                slot.last_idle_tick = tick;
+                continue;
+            }
+            if task.max_tokens == 0 {
+                let _ = task.event_tx.send(StreamEvent::Done {
+                    finish_reason: "length",
+                    prompt_tokens: task.prompt_tokens.len(),
+                    completion_tokens: 0,
+                    prefilled_tokens: task.prefilled_new_tokens,
+                    raw_text: String::new(),
+                });
+                slot.phase = SlotPhase::Idle;
+                slot.last_idle_tick = tick;
+                continue;
+            }
+
+            let sample_res = match task.matcher.as_mut() {
+                Some(gm) => match gm.compute_mask(&trie) {
+                    Ok(mask) => {
+                        task.sampler
+                            .sample_with_mask(&task.last_logits, &task.generated, mask)
+                    }
+                    Err(e) => Err(e),
+                },
+                None => task
+                    .sampler
+                    .sample_with_mask(&task.last_logits, &task.generated, None),
+            };
+
+            let tok = match sample_res {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
+                    slot.phase = SlotPhase::Idle;
+                    slot.last_idle_tick = tick;
+                    continue;
+                }
+            };
+
+            if let Some(gm) = task.matcher.as_mut() {
+                if let Err(e) = gm.advance_token(&bpe, tok) {
+                    let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
+                    slot.phase = SlotPhase::Idle;
+                    slot.last_idle_tick = tick;
+                    continue;
+                }
+            }
+
+            if !task.first_tok_recorded {
+                task.first_tok_recorded = true;
+                metrics.ttft_ms_sum.fetch_add(
+                    task.started_at.elapsed().as_millis() as u64,
+                    Ordering::Relaxed,
+                );
+                metrics.ttft_ms_count.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let mut finish_reason: Option<&'static str> = None;
+            if stop_ids.contains(&tok) {
+                let tail = task.stop_buf.finish(&bpe);
+                if !tail.is_empty() {
+                    task.raw_text.push_str(&tail);
+                    let _ = task.event_tx.send(StreamEvent::Delta(tail));
+                }
+                finish_reason = Some("stop");
+            } else {
+                task.generated.push(tok);
+                metrics.decode_tokens_total.fetch_add(1, Ordering::Relaxed);
+                let (delta, hit_stop) = task.stop_buf.push_token(&bpe, tok);
+                if !delta.is_empty() {
+                    task.raw_text.push_str(&delta);
+                    let _ = task.event_tx.send(StreamEvent::Delta(delta));
+                }
+                if hit_stop {
+                    finish_reason = Some("stop");
+                } else if task.generated.len() >= task.max_tokens
+                    || (slot.session.pos() >= slot_ctx
+                        && matches!(slot.session.kv_mode(), KvMode::Strict))
+                {
+                    let tail = task.stop_buf.finish(&bpe);
+                    if !tail.is_empty() {
+                        task.raw_text.push_str(&tail);
+                        let _ = task.event_tx.send(StreamEvent::Delta(tail));
+                    }
+                    finish_reason = Some("length");
+                }
+            }
+
+            if let Some(reason) = finish_reason {
+                let _ = task.event_tx.send(StreamEvent::Done {
+                    finish_reason: reason,
+                    prompt_tokens: task.prompt_tokens.len(),
+                    completion_tokens: task.generated.len(),
+                    prefilled_tokens: task.prefilled_new_tokens,
+                    raw_text: task.raw_text,
+                });
+                slot.phase = SlotPhase::Idle;
+                slot.last_idle_tick = tick;
+                continue;
+            }
+
+            task.pending_input_tok = Some(tok);
+            slot.active = Some(task);
+            step_indices.push(idx);
+            step_tokens.push(tok);
+        }
+
+        // 6) Gộp lô `batched_decode_step` cho tất cả slot vừa sinh token & cần logits bước kế tiếp
+        if !step_indices.is_empty() {
+            let mut session_refs: Vec<&mut Session<'_, '_>> =
+                Vec::with_capacity(step_indices.len());
+            let mut idx_pos = 0usize;
+            for (s_idx, slot) in slots.iter_mut().enumerate() {
+                if idx_pos < step_indices.len() && step_indices[idx_pos] == s_idx {
+                    session_refs.push(&mut slot.session);
+                    idx_pos += 1;
+                }
+            }
+
+            match batched_decode_step(
+                &target_model,
+                &mut session_refs,
+                &step_tokens,
+                &mut batch_scratch,
+                &batch_pool,
+            ) {
+                Ok(()) => {
+                    drop(session_refs);
+                    for (k_i, &s_idx) in step_indices.iter().enumerate() {
+                        let slot = &mut slots[s_idx];
+                        let tok = step_tokens[k_i];
+                        if slot.session.shift_count() > 0 {
+                            slot.cached_tokens.clear();
+                        } else if slot.cached_tokens.len() < slot_ctx {
+                            slot.cached_tokens.push(tok);
+                        }
+                        if let Some(ref mut task) = slot.active {
+                            task.last_logits.clear();
+                            task.last_logits.extend_from_slice(slot.session.logits());
+                            task.pending_input_tok = None;
+                        }
+                    }
+                }
+                Err(e) => {
+                    drop(session_refs);
+                    let msg = e.to_string();
+                    for &s_idx in &step_indices {
+                        let slot = &mut slots[s_idx];
+                        if let Some(task) = slot.active.take() {
+                            let _ = task.event_tx.send(StreamEvent::Error(msg.clone()));
+                        }
+                        slot.phase = SlotPhase::Idle;
+                        slot.last_idle_tick = tick;
+                    }
+                }
+            }
+        }
+
+        let busy_now = slots
+            .iter()
+            .filter(|s| !matches!(s.phase, SlotPhase::Idle))
+            .count() as u64;
+        metrics.slots_busy.store(busy_now, Ordering::Relaxed);
+        metrics.requests_active.store(busy_now, Ordering::Relaxed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_request(
+    req: GenerationRequest,
+    slots: &mut [Slot<'_, '_>],
+    bpe: &Bpe,
+    trie: &VocabTrie,
+    grammar_cache: &mut GrammarCache,
+    model: &Model<'_>,
+    slot_ctx: usize,
+    metrics: &ServerMetrics,
+    speculative_mode: bool,
+) {
+    let prompt_tokens = match req.prompt_tokens {
+        Some(t) => t,
+        None => {
+            let txt = req.prompt_text.as_deref().unwrap_or("");
+            bpe.encode(txt)
+        }
+    };
+    if prompt_tokens.is_empty() {
+        let _ = req
+            .event_tx
+            .send(StreamEvent::Error("prompt không được rỗng".into()));
+        return;
+    }
+    if prompt_tokens.len() > slot_ctx {
+        let _ = req.event_tx.send(StreamEvent::Error(format!(
+            "prompt ({} token) vượt quá ngưỡng mỗi slot ({slot_ctx})",
+            prompt_tokens.len()
+        )));
+        return;
+    }
+
+    let matcher = match req.grammar {
+        RequestGrammar::None => None,
+        RequestGrammar::JsonObject => {
+            match grammar_cache
+                .json_object_compiled(trie)
+                .and_then(|c| GrammarMatcher::from_compiled(c, trie))
+            {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    let _ = req.event_tx.send(StreamEvent::Error(e.to_string()));
+                    return;
+                }
+            }
+        }
+        RequestGrammar::Compiled(g) => {
+            match grammar_cache
+                .get_or_compile(g, trie)
+                .and_then(|c| GrammarMatcher::from_compiled(c, trie))
+            {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    let _ = req.event_tx.send(StreamEvent::Error(e.to_string()));
+                    return;
+                }
+            }
+        }
+        RequestGrammar::Tools { tools, choice } => {
+            match compile_tool_grammar_spec(&tools, &choice) {
+                Ok(None) => None,
+                Ok(Some((g, trigger))) => {
+                    let res = grammar_cache
+                        .get_or_compile(g, trie)
+                        .and_then(|c| match trigger {
+                            Some(bytes) => GrammarMatcher::from_compiled_triggered(c, bytes, trie),
+                            None => GrammarMatcher::from_compiled(c, trie),
+                        });
+                    match res {
+                        Ok(m) => Some(m),
+                        Err(e) => {
+                            let _ = req.event_tx.send(StreamEvent::Error(e.to_string()));
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = req.event_tx.send(StreamEvent::Error(e.to_string()));
+                    return;
+                }
+            }
+        }
+    };
+
+    // Tìm slot Idle có common_prefix_len lớn nhất (Prefix Caching)
+    let mut best_slot = 0usize;
+    let mut best_prefix = 0usize;
+    let mut best_tick = u64::MAX;
+    let mut found = false;
+
+    for (i, s) in slots.iter().enumerate() {
+        if !matches!(s.phase, SlotPhase::Idle) {
+            continue;
+        }
+        let p = if s.session.shift_count() > 0 || speculative_mode {
+            0
+        } else {
+            common_prefix_len(&s.cached_tokens, &prompt_tokens)
+        };
+        if !found || p > best_prefix || (p == best_prefix && s.last_idle_tick < best_tick) {
+            best_slot = i;
+            best_prefix = p;
+            best_tick = s.last_idle_tick;
+            found = true;
+        }
+    }
+    if !found {
+        return;
+    }
+
+    let slot = &mut slots[best_slot];
+    let (keep, initial_phase) = if speculative_mode {
+        slot.session.reset();
+        slot.cached_tokens.clear();
+        (0, SlotPhase::Decoding)
+    } else {
+        if slot.session.shift_count() > 0 {
+            slot.session.reset();
+            slot.cached_tokens.clear();
+        }
+        let keep = best_prefix
+            .min(slot.session.pos())
+            .min(prompt_tokens.len().saturating_sub(1));
+
+        if let Err(e) = slot.session.truncate(keep) {
+            let _ = req.event_tx.send(StreamEvent::Error(e.to_string()));
+            return;
+        }
+        slot.cached_tokens.truncate(keep);
+        if keep > 0 {
+            metrics
+                .prefix_cache_hits_total
+                .fetch_add(1, Ordering::Relaxed);
+            metrics
+                .prefix_cached_tokens_total
+                .fetch_add(keep as u64, Ordering::Relaxed);
+        }
+        (keep, SlotPhase::Prefilling)
+    };
+
+    slot.phase = initial_phase;
+    slot.active = Some(ActiveTask {
+        prompt_tokens,
+        prefill_pos: keep,
+        prefilled_new_tokens: 0,
+        max_tokens: req.max_tokens,
+        generated: Vec::with_capacity(req.max_tokens.min(slot_ctx)),
+        sampler: Sampler::new(model.cfg.vocab, req.sampler),
+        matcher,
+        stop_buf: StopStreamBuffer::new(req.stop_sequences),
+        raw_text: String::new(),
+        cancel_flag: req.cancel_flag,
+        event_tx: req.event_tx,
+        started_at: Instant::now(),
+        first_tok_recorded: false,
+        last_logits: Vec::new(),
+        pending_input_tok: None,
+        speculative_done: false,
+    });
+}

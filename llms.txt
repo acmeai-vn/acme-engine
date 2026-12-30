@@ -1,0 +1,50 @@
+# ACME Engine
+
+> Zero-dependency Pure Rust + Native Vulkan 1.3 GGUF LLM inference engine with 0 proc-macro crates, 56 SPIR-V shaders (`coopmat`/`dp4a` + Small-Batch verify), GPU EAGLE-3 speculative decoding, XGrammar JSON Schema, KVBits compression, and OpenAI HTTP/SSE server.
+
+## Overview
+
+`ACME Engine` (`acme-engine` `v0.9.3`) is a standalone native GGUF inference engine written in Rust 2021 (`rust-version = 1.89`) under **`AGPL-3.0-only`**. It supports dense Transformer GGUF models (e.g., Qwen3, Llama, MiniMind-3) across CPU (AVX-512 VNNI / L1D-tiled repacked kernels), Native Vulkan 1.3 (`ash` loaded dynamically, 56 SPIR-V shaders), and `wgpu` fallback (35 WGSL shaders).
+
+- Repository: https://github.com/acmeai-vn/acme-engine
+- License: `AGPL-3.0-only`
+- Core dependencies: `memmap2 = "=0.9.5"`, `half = "=2.4.1"` (`0` proc-macro crates)
+- Optional GPU backends: `gpu-vulkan` (`ash = "=0.38.0"`), `gpu-wgpu` (`wgpu = "=24.0.5"`, `pollster = "=0.4.0"`)
+
+## Verified `v0.9.3` Benchmarks (AMD Ryzen 7 7840HS + Radeon 780M, `Qwen3-0.6B`)
+
+- Vulkan `Q4_K_M kv=q8`: `pp512` `2448.9 tok/s` (`+2.3%..+3.1%` vs `llama.cpp b13141`), `tg128` `79.1–80.7 tok/s` (`~100%` parity)
+- Vulkan `ilp-fast + AquaPIC kv=q8` (`370 MB`, PPL `96.21`): `84.8 tok/s` (`+5.0%` vs `llama.cpp 80.8 tok/s`, `-31 MB` disk, `-108 MB` RSS)
+- Vulkan EAGLE-3 GPU (`Q8_0`, `K=4`, `temp=0`): `120.4–131.1 tok/s` (`+49%..+62%` vs `llama.cpp` baseline `80.76 tok/s`)
+- Vulkan `F16` EAGLE-3 GPU (`K=4..8`): `50.2–77.4 tok/s` (`1.9×–2.9×` vs baseline)
+- Vulkan `--draft-ngram 3`: `320.7 tok/s` (`4.05×`) on bench; `266.1 tok/s` (`3.12×`) on verbatim repeat
+- JSON Schema (`XGrammar` + GPU Top-K): `82.68 tok/s` (`0.007 ms/tok` mask overhead)
+- CPU 8T `Q4_K_M kv=q8`: `61.7–63.5 tok/s` (`+71%..+83%` vs `llama.cpp 33.7–37.0 tok/s`)
+- `KVBits r=64` (`ctx=2304`): `4.4 MB` KV (`57.3×` compression), `pp2048/tg128 = 1004.8 / 62.0 tok/s`
+
+## CLI Subcommands
+
+- `acme-engine serve` — OpenAI-compatible HTTP/1.1 + SSE server with continuous batching, prefix cache, and `/metrics` Prometheus endpoint
+- `acme-engine chat` — Interactive terminal REPL chat
+- `acme-engine generate` — Single-prompt generation with sampling, grammar/JSON Schema, EAGLE-3, or N-gram drafting
+- `acme-engine inspect` — Inspect GGUF metadata, tensor types, and RAM estimate
+- `acme-engine bench` — Prefill/decode throughput benchmark with CSV export
+- `acme-engine ppl` — Perplexity evaluation
+- `acme-engine parity` — Per-layer `NumericBridge`-style cross-backend numerical parity checker
+- `acme-engine profile-kernels` — Micro-benchmark decode kernels and emit `kernel_profile.json` for offline ILP quantization
+- `acme-engine quantize` — Quantize GGUF (`q8_0`, `q4_0`, `q5_0`, `iq4_nl`, `q4_k`, `q4_k_m`, `q6_k`) or apply `--plan plan.json`
+- `acme-engine selftest` — Generate synthetic GGUF and verify self-tests
+- `acme-engine version` — Print version
+
+## Documentation
+
+- [README (English)](https://github.com/acmeai-vn/acme-engine/blob/main/README.md)
+- [README (Vietnamese)](https://github.com/acmeai-vn/acme-engine/blob/main/README.vi.md)
+- [Changelog (VI)](https://github.com/acmeai-vn/acme-engine/blob/main/docs/changelog.vi.md)
+- [Technical Manual (VI)](https://github.com/acmeai-vn/acme-engine/blob/main/docs/manual.vi.md)
+- [Architecture Overview (VI)](https://github.com/acmeai-vn/acme-engine/blob/main/docs/architecture.vi.md)
+- [Specs (v0–v7 & ILP)](https://github.com/acmeai-vn/acme-engine/tree/main/docs/specs)
+
+## Roadmap
+
+- `v0.10.0`: Native CUDA `sm_75+` backend (`gpu-cuda = []`, `build.rs` `.fatbin` + PTX, `libcuda` + `libcublasLt` FFI, `mmq_dp4a.cu`, `prefill_gemm.cu`, `flash_attn.cu`, `ops.cu`, `eagle_cuda.cu`, CUDA Graphs) mirroring `jepa-rs`.

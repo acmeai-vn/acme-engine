@@ -1,0 +1,79 @@
+#version 450
+
+// Pha 2 GPU Top-K / Argmax: gop ung vien tu n_wg workgroup thanh top_k ket qua cuoi cung.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint vocab;
+    uint top_k;
+    uint n_wg;
+    uint pad0;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer LogitsBuf { float logits[]; };
+layout(set = 0, binding = 1) buffer StageBuf { uint stage_buf[]; };
+layout(set = 0, binding = 2) buffer OutBuf { uint out_buf[]; };
+
+const uint INVALID_IDX = 0xFFFFFFFFu;
+
+shared float smem_val[128];
+shared uint smem_idx[128];
+
+bool is_better(float va, uint ia, float vb, uint ib) {
+    if (ia == INVALID_IDX) {
+        return false;
+    }
+    if (ib == INVALID_IDX) {
+        return true;
+    }
+    if (va > vb) {
+        return true;
+    }
+    if (va == vb && ia < ib) {
+        return true;
+    }
+    return false;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint head = 0u;
+
+    for (uint r = 0u; r < p.top_k; r++) {
+        uint cand_idx = INVALID_IDX;
+        float cand_val = 0.0;
+        if (tid < p.n_wg && head < p.top_k) {
+            uint src = (tid * p.top_k + head) * 2u;
+            cand_idx = stage_buf[src];
+            cand_val = uintBitsToFloat(stage_buf[src + 1u]);
+        }
+
+        smem_val[tid] = cand_val;
+        smem_idx[tid] = cand_idx;
+        barrier();
+
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                float ov = smem_val[tid + s];
+                uint oi = smem_idx[tid + s];
+                if (is_better(ov, oi, smem_val[tid], smem_idx[tid])) {
+                    smem_val[tid] = ov;
+                    smem_idx[tid] = oi;
+                }
+            }
+            barrier();
+        }
+
+        uint win_idx = smem_idx[0];
+        float win_val = smem_val[0];
+        if (tid == 0u) {
+            out_buf[r * 2u] = win_idx;
+            out_buf[r * 2u + 1u] = floatBitsToUint(win_val);
+        }
+        if (win_idx != INVALID_IDX && cand_idx == win_idx) {
+            head++;
+        }
+        barrier();
+    }
+}

@@ -1,0 +1,23 @@
+#version 450
+
+// Cong vector tai cho: dst[dst_off + i] += src[src_off + i].
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint len;
+    uint dst_off;
+    uint src_off;
+    uint pad0;
+} p;
+
+layout(set = 0, binding = 0) buffer DstBuf { float dst[]; };
+layout(set = 0, binding = 1) readonly buffer SrcBuf { float src[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.len) {
+        return;
+    }
+    dst[p.dst_off + i] += src[p.src_off + i];
+}

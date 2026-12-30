@@ -1,0 +1,233 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+// Prefill GEMM Q6_K CoopMat (105 uvec4 / 8 blocks, Wave32 x 4 = 128 luong, BM=128, BN=64, BK=64, 28.0 KB uint-LDS, uvec4 W/X loads, direct coopMatStore).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint in_dim;
+    uint out_dim;
+    uint row_offset;
+    uint batch;
+    uint x_offset;
+    uint y_offset;
+    uint y_stride;
+    uint pad0;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uvec4 w_v4[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { uvec4 x_v4[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y_out[]; };
+
+shared uint smem_a[128 * 36];
+shared uint smem_b[64 * 36];
+shared float smem_c[4 * 256];
+
+uint pick_uvec4(uvec4 v, uint idx) {
+    return (idx == 0u) ? v.x : ((idx == 1u) ? v.y : ((idx == 2u) ? v.z : v.w));
+}
+
+#define LOAD_SMEM_A_64(K_BASE) \
+    do { \
+        for (uint pass = 0u; pass < 4u; pass++) { \
+            uint r_loc = pass * 32u + a_row; \
+            uint sm_a = r_loc * 36u + a_col_u32; \
+            uint gm = bm0 + r_loc; \
+            if (gm < p.batch) { \
+                if (p.pad0 != 0u) { \
+                    uint gxv4 = (((p.x_offset + gm * p.in_dim + (K_BASE)) >> 1u) + a_col_u32) >> 2u; \
+                    uvec4 xv0 = x_v4[gxv4 + 0u]; \
+                    uvec4 xv1 = x_v4[gxv4 + 1u]; \
+                    smem_a[sm_a + 0u] = xv0.x; smem_a[sm_a + 1u] = xv0.y; \
+                    smem_a[sm_a + 2u] = xv0.z; smem_a[sm_a + 3u] = xv0.w; \
+                    smem_a[sm_a + 4u] = xv1.x; smem_a[sm_a + 5u] = xv1.y; \
+                    smem_a[sm_a + 6u] = xv1.z; smem_a[sm_a + 7u] = xv1.w; \
+                } else { \
+                    uint gxv4 = (p.x_offset + gm * p.in_dim + (K_BASE) + a_col) >> 2u; \
+                    uvec4 xf0 = x_v4[gxv4 + 0u]; \
+                    uvec4 xf1 = x_v4[gxv4 + 1u]; \
+                    uvec4 xf2 = x_v4[gxv4 + 2u]; \
+                    uvec4 xf3 = x_v4[gxv4 + 3u]; \
+                    smem_a[sm_a + 0u] = packHalf2x16(clamp(vec2(uintBitsToFloat(xf0.x), uintBitsToFloat(xf0.y)), vec2(-65504.0), vec2(65504.0))); \
+                    smem_a[sm_a + 1u] = packHalf2x16(clamp(vec2(uintBitsToFloat(xf0.z), uintBitsToFloat(xf0.w)), vec2(-65504.0), vec2(65504.0))); \
+                    smem_a[sm_a + 2u] = packHalf2x16(clamp(vec2(uintBitsToFloat(xf1.x), uintBitsToFloat(xf1.y)), vec2(-65504.0), vec2(65504.0))); \
+                    smem_a[sm_a + 3u] = packHalf2x16(clamp(vec2(uintBitsToFloat(xf1.z), uintBitsToFloat(xf1.w)), vec2(-65504.0), vec2(65504.0))); \
+                    smem_a[sm_a + 4u] = packHalf2x16(clamp(vec2(uintBitsToFloat(xf2.x), uintBitsToFloat(xf2.y)), vec2(-65504.0), vec2(65504.0))); \
+                    smem_a[sm_a + 5u] = packHalf2x16(clamp(vec2(uintBitsToFloat(xf2.z), uintBitsToFloat(xf2.w)), vec2(-65504.0), vec2(65504.0))); \
+                    smem_a[sm_a + 6u] = packHalf2x16(clamp(vec2(uintBitsToFloat(xf3.x), uintBitsToFloat(xf3.y)), vec2(-65504.0), vec2(65504.0))); \
+                    smem_a[sm_a + 7u] = packHalf2x16(clamp(vec2(uintBitsToFloat(xf3.z), uintBitsToFloat(xf3.w)), vec2(-65504.0), vec2(65504.0))); \
+                } \
+            } else { \
+                for (uint t = 0u; t < 8u; t++) { \
+                    smem_a[sm_a + t] = 0u; \
+                } \
+            } \
+        } \
+    } while (false)
+
+#define STORE_BOUND(ACC, TM, TN) \
+    do { \
+        coopMatStore((ACC), smem_c, c_base, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        subgroupBarrier(); \
+        for (uint e = lane; e < 256u; e += 32u) { \
+            uint gm = (TM) + (e >> 4u); \
+            uint gn = (TN) + (e & 15u); \
+            if (gm < p.batch && gn < p.out_dim) { \
+                y_out[p.y_offset + gm * p.y_stride + p.row_offset + gn] = smem_c[c_base + e]; \
+            } \
+        } \
+        subgroupBarrier(); \
+    } while (false)
+
+void main() {
+    uint bn0 = gl_WorkGroupID.x * 64u;
+    uint bm0 = gl_WorkGroupID.y * 128u;
+    if (bn0 >= p.out_dim || bm0 >= p.batch) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint nb = p.in_dim >> 8u;
+    uint rem = nb & 7u;
+    uint row_v4 = (nb >> 3u) * 105u + ((rem != 0u) ? (1u + rem * 13u) : 0u);
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc20 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc21 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc30 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc31 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint sg_id = gl_SubgroupID;
+    uint sg_m = (sg_id >> 1u) * 64u;
+    uint sg_n = (sg_id & 1u) * 32u;
+
+    uint a_row = tid >> 2u;
+    uint a_col_u32 = (tid & 3u) << 3u;
+    uint a_col = a_col_u32 << 1u;
+    uint w_row = tid >> 1u;
+    uint w_half = tid & 1u;
+    uint gn = bn0 + w_row;
+    bool valid_gn = gn < p.out_dim;
+    uint w_rbase = gn * row_v4;
+    uint sm_b0 = w_row * 36u + (w_half << 3u);
+    uint sm_b1 = sm_b0 + 16u;
+
+    for (uint sb = 0u; sb < nb; sb++) {
+        uint g_off = (sb >> 3u) * 105u;
+        uint g_sub = sb & 7u;
+        uint sb_off = g_off + 1u + g_sub * 13u;
+        float d = 0.0;
+        uvec4 sc_v = uvec4(0u);
+        if (valid_gn) {
+            vec2 d01 = unpackHalf2x16(pick_uvec4(w_v4[w_rbase + g_off], g_sub >> 1u));
+            d = ((g_sub & 1u) == 0u) ? d01.x : d01.y;
+            sc_v = w_v4[w_rbase + sb_off + 12u];
+        }
+
+        for (uint pair = 0u; pair < 4u; pair++) {
+            uint half128 = pair >> 1u;
+            uint sub0 = pair << 1u;
+            uint sub1 = sub0 + 1u;
+            uint quad0 = sub0 & 3u;
+            uint quad1 = sub1 & 3u;
+            uint ql_hi0 = (quad0 >= 2u) ? 4u : 0u;
+            uint ql_hi1 = (quad1 >= 2u) ? 4u : 0u;
+            uint qh_sh0 = quad0 * 2u;
+            uint qh_sh1 = quad1 * 2u;
+            uint k_base0 = (sb << 8u) + (pair << 6u);
+
+            LOAD_SMEM_A_64(k_base0);
+            if (valid_gn) {
+                uint bbase = w_rbase + sb_off;
+                uvec4 ql0 = w_v4[bbase + half128 * 4u + w_half];
+                uvec4 ql1 = w_v4[bbase + half128 * 4u + 2u + w_half];
+                uvec4 qh  = w_v4[bbase + 8u + half128 * 2u + w_half];
+
+                uint sc_idx0 = (sub0 << 1u) + w_half;
+                uint sc_idx1 = (sub1 << 1u) + w_half;
+                float ds0 = d * float(bitfieldExtract(int(pick_uvec4(sc_v, sc_idx0 >> 2u)), int((sc_idx0 & 3u) * 8u), 8));
+                float ds1 = d * float(bitfieldExtract(int(pick_uvec4(sc_v, sc_idx1 >> 2u)), int((sc_idx1 & 3u) * 8u), 8));
+
+                uint q6_00 = ((ql0.x >> ql_hi0) & 0x0F0F0F0Fu) | (((qh.x >> qh_sh0) & 0x03030303u) << 4u);
+                uint q6_01 = ((ql0.y >> ql_hi0) & 0x0F0F0F0Fu) | (((qh.y >> qh_sh0) & 0x03030303u) << 4u);
+                uint q6_02 = ((ql0.z >> ql_hi0) & 0x0F0F0F0Fu) | (((qh.z >> qh_sh0) & 0x03030303u) << 4u);
+                uint q6_03 = ((ql0.w >> ql_hi0) & 0x0F0F0F0Fu) | (((qh.w >> qh_sh0) & 0x03030303u) << 4u);
+                smem_b[sm_b0 + 0u] = packHalf2x16((vec2(float(q6_00 & 0xFFu), float((q6_00 >> 8u) & 0xFFu)) - 32.0) * ds0);
+                smem_b[sm_b0 + 1u] = packHalf2x16((vec2(float((q6_00 >> 16u) & 0xFFu), float((q6_00 >> 24u) & 0xFFu)) - 32.0) * ds0);
+                smem_b[sm_b0 + 2u] = packHalf2x16((vec2(float(q6_01 & 0xFFu), float((q6_01 >> 8u) & 0xFFu)) - 32.0) * ds0);
+                smem_b[sm_b0 + 3u] = packHalf2x16((vec2(float((q6_01 >> 16u) & 0xFFu), float((q6_01 >> 24u) & 0xFFu)) - 32.0) * ds0);
+                smem_b[sm_b0 + 4u] = packHalf2x16((vec2(float(q6_02 & 0xFFu), float((q6_02 >> 8u) & 0xFFu)) - 32.0) * ds0);
+                smem_b[sm_b0 + 5u] = packHalf2x16((vec2(float((q6_02 >> 16u) & 0xFFu), float((q6_02 >> 24u) & 0xFFu)) - 32.0) * ds0);
+                smem_b[sm_b0 + 6u] = packHalf2x16((vec2(float(q6_03 & 0xFFu), float((q6_03 >> 8u) & 0xFFu)) - 32.0) * ds0);
+                smem_b[sm_b0 + 7u] = packHalf2x16((vec2(float((q6_03 >> 16u) & 0xFFu), float((q6_03 >> 24u) & 0xFFu)) - 32.0) * ds0);
+
+                uint q6_10 = ((ql1.x >> ql_hi1) & 0x0F0F0F0Fu) | (((qh.x >> qh_sh1) & 0x03030303u) << 4u);
+                uint q6_11 = ((ql1.y >> ql_hi1) & 0x0F0F0F0Fu) | (((qh.y >> qh_sh1) & 0x03030303u) << 4u);
+                uint q6_12 = ((ql1.z >> ql_hi1) & 0x0F0F0F0Fu) | (((qh.z >> qh_sh1) & 0x03030303u) << 4u);
+                uint q6_13 = ((ql1.w >> ql_hi1) & 0x0F0F0F0Fu) | (((qh.w >> qh_sh1) & 0x03030303u) << 4u);
+                smem_b[sm_b1 + 0u] = packHalf2x16((vec2(float(q6_10 & 0xFFu), float((q6_10 >> 8u) & 0xFFu)) - 32.0) * ds1);
+                smem_b[sm_b1 + 1u] = packHalf2x16((vec2(float((q6_10 >> 16u) & 0xFFu), float((q6_10 >> 24u) & 0xFFu)) - 32.0) * ds1);
+                smem_b[sm_b1 + 2u] = packHalf2x16((vec2(float(q6_11 & 0xFFu), float((q6_11 >> 8u) & 0xFFu)) - 32.0) * ds1);
+                smem_b[sm_b1 + 3u] = packHalf2x16((vec2(float((q6_11 >> 16u) & 0xFFu), float((q6_11 >> 24u) & 0xFFu)) - 32.0) * ds1);
+                smem_b[sm_b1 + 4u] = packHalf2x16((vec2(float(q6_12 & 0xFFu), float((q6_12 >> 8u) & 0xFFu)) - 32.0) * ds1);
+                smem_b[sm_b1 + 5u] = packHalf2x16((vec2(float((q6_12 >> 16u) & 0xFFu), float((q6_12 >> 24u) & 0xFFu)) - 32.0) * ds1);
+                smem_b[sm_b1 + 6u] = packHalf2x16((vec2(float(q6_13 & 0xFFu), float((q6_13 >> 8u) & 0xFFu)) - 32.0) * ds1);
+                smem_b[sm_b1 + 7u] = packHalf2x16((vec2(float((q6_13 >> 16u) & 0xFFu), float((q6_13 >> 24u) & 0xFFu)) - 32.0) * ds1);
+            } else {
+                for (uint z = 0u; z < 8u; z++) {
+                    smem_b[sm_b0 + z] = 0u;
+                    smem_b[sm_b1 + z] = 0u;
+                }
+            }
+            barrier();
+
+            for (uint k_u32 = 0u; k_u32 < 32u; k_u32 += 8u) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1, a2, a3;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+                coopMatLoad(a0, smem_a, (sg_m + 0u)  * 36u + k_u32, 36u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(a1, smem_a, (sg_m + 16u) * 36u + k_u32, 36u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(a2, smem_a, (sg_m + 32u) * 36u + k_u32, 36u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(a3, smem_a, (sg_m + 48u) * 36u + k_u32, 36u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b0, smem_b, (sg_n + 0u)  * 36u + k_u32, 36u, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(b1, smem_b, (sg_n + 16u) * 36u + k_u32, 36u, gl_CooperativeMatrixLayoutColumnMajor);
+                acc00 = coopMatMulAdd(a0, b0, acc00); acc01 = coopMatMulAdd(a0, b1, acc01);
+                acc10 = coopMatMulAdd(a1, b0, acc10); acc11 = coopMatMulAdd(a1, b1, acc11);
+                acc20 = coopMatMulAdd(a2, b0, acc20); acc21 = coopMatMulAdd(a2, b1, acc21);
+                acc30 = coopMatMulAdd(a3, b0, acc30); acc31 = coopMatMulAdd(a3, b1, acc31);
+            }
+            barrier();
+        }
+    }
+
+    if (bm0 + 128u <= p.batch && bn0 + 64u <= p.out_dim && (p.y_stride & 3u) == 0u && ((p.y_offset + p.row_offset) & 3u) == 0u) {
+        uint out_base = p.y_offset + (bm0 + sg_m) * p.y_stride + p.row_offset + bn0 + sg_n;
+        coopMatStore(acc00, y_out, out_base +  0u * p.y_stride +  0u, p.y_stride, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc01, y_out, out_base +  0u * p.y_stride + 16u, p.y_stride, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc10, y_out, out_base + 16u * p.y_stride +  0u, p.y_stride, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc11, y_out, out_base + 16u * p.y_stride + 16u, p.y_stride, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc20, y_out, out_base + 32u * p.y_stride +  0u, p.y_stride, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc21, y_out, out_base + 32u * p.y_stride + 16u, p.y_stride, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc30, y_out, out_base + 48u * p.y_stride +  0u, p.y_stride, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc31, y_out, out_base + 48u * p.y_stride + 16u, p.y_stride, gl_CooperativeMatrixLayoutRowMajor);
+    } else {
+        uint c_base = sg_id * 256u;
+        uint lane = gl_SubgroupInvocationID;
+        uint m0 = bm0 + sg_m;
+        uint n0 = bn0 + sg_n;
+        STORE_BOUND(acc00, m0 +  0u, n0 +  0u);
+        STORE_BOUND(acc01, m0 +  0u, n0 + 16u);
+        STORE_BOUND(acc10, m0 + 16u, n0 +  0u);
+        STORE_BOUND(acc11, m0 + 16u, n0 + 16u);
+        STORE_BOUND(acc20, m0 + 32u, n0 +  0u);
+        STORE_BOUND(acc21, m0 + 32u, n0 + 16u);
+        STORE_BOUND(acc30, m0 + 48u, n0 +  0u);
+        STORE_BOUND(acc31, m0 + 48u, n0 + 16u);
+    }
+}

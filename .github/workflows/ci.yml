@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-unknown-linux-gnu
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (default CPU)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (gpu-vulkan)
+        run: cargo clippy --features gpu-vulkan --all-targets -- -D warnings
+      - name: Clippy (gpu-wgpu)
+        run: cargo clippy --features gpu-wgpu --all-targets -- -D warnings
+      - name: Clippy (gpu-wgpu,gpu-vulkan)
+        run: cargo clippy --features "gpu-wgpu,gpu-vulkan" --all-targets -- -D warnings
+      - name: Clippy (aarch64-unknown-linux-gnu)
+        run: cargo clippy --target aarch64-unknown-linux-gnu --all-targets -- -D warnings
+      - name: Verify zero proc-macro crates
+        run: |
+          if cargo tree --edges proc-macro 2>/dev/null | grep -q 'proc-macro'; then
+            echo "Found unexpected proc-macro dependency!"
+            cargo tree --edges proc-macro
+            exit 1
+          fi
+      - name: Run tests
+        run: cargo test
+      - name: Run selftest & version
+        run: |
+          cargo run -- version
+          cargo run -- selftest --out /tmp/acme-selftest.gguf
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy (default CPU)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (gpu-vulkan)
+        run: cargo clippy --features gpu-vulkan --all-targets -- -D warnings
+      - name: Clippy (gpu-wgpu)
+        run: cargo clippy --features gpu-wgpu --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test

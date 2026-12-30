@@ -1,0 +1,143 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// KVBits encode (v0.8.2): f16x2 E_kv + song song hoa 8 Wave32/WG, luoi (n_tok, 2, s_words).
+// Moi WG tinh toi da 2 nhom (64 latent) va ghi 1 tu scale f16x2 duy nhat (0 tranh chap).
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint kv_width;
+    uint rank;
+    uint layer;
+    uint n_ctx;
+    uint start_pos;
+    uint k_stride;
+    uint k_base;
+    uint flags; // bit 0: k_in_q, bit 1: v_in_q
+    uint v_stride;
+    uint v_base;
+    uint pad0;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float q_buf[]; };
+layout(set = 0, binding = 1) readonly buffer KBuf { float k_buf[]; };
+layout(set = 0, binding = 2) readonly buffer VBuf { float v_buf[]; };
+layout(set = 0, binding = 3) readonly buffer EKvBuf { uint e_f16[]; }; // f16x2 [2, rank, kw/2]
+layout(set = 0, binding = 4) buffer KvKQ4 { uint kv_k_q4[]; };
+layout(set = 0, binding = 5) buffer KvVQ4 { uint kv_v_q4[]; };
+layout(set = 0, binding = 6) buffer KvKS { uint kv_k_s[]; };
+layout(set = 0, binding = 7) buffer KvVS { uint kv_v_s[]; };
+
+shared float u_smem[64];
+shared float sc_smem[2];
+
+int round_away(float v) {
+    return v >= 0.0 ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint is_v = gl_WorkGroupID.y;
+    uint wg_z = gl_WorkGroupID.z;
+    if (tok >= p.n_tok || p.rank > 256u) {
+        return;
+    }
+
+    uint g0 = wg_z * 2u;
+    uint r_base = wg_z * 64u;
+    if (r_base >= p.rank) {
+        return;
+    }
+    uint r_len = min(64u, p.rank - r_base);
+
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint kw = p.kv_width;
+    uint kw2 = kw >> 1u;
+    bool k_in_q = (p.flags & 1u) != 0u;
+    bool v_in_q = (p.flags & 2u) != 0u;
+    uint src_off = (is_v == 0u)
+        ? (tok * p.k_stride + p.k_base)
+        : (tok * p.v_stride + p.v_base);
+    uint e_base_w = (is_v == 0u) ? 0u : (p.rank * kw2);
+
+    // 1) u = E_f16 @ x (8 Wave32 chia nhau 64 hang, moi lane nhan 1 cap f16x2).
+    for (uint off = ly; off < r_len; off += 8u) {
+        uint ri = r_base + off;
+        uint row_w = e_base_w + ri * kw2;
+        float acc = 0.0;
+        for (uint c2 = lx; c2 < kw2; c2 += 32u) {
+            vec2 ev = unpackHalf2x16(e_f16[row_w + c2]);
+            uint c = c2 << 1u;
+            float x0, x1;
+            if (is_v == 0u) {
+                x0 = k_in_q ? q_buf[src_off + c] : k_buf[src_off + c];
+                x1 = k_in_q ? q_buf[src_off + c + 1u] : k_buf[src_off + c + 1u];
+            } else {
+                x0 = v_in_q ? q_buf[src_off + c] : v_buf[src_off + c];
+                x1 = v_in_q ? q_buf[src_off + c + 1u] : v_buf[src_off + c + 1u];
+            }
+            acc += ev.x * x0 + ev.y * x1;
+        }
+        float val = subgroupAdd(acc);
+        if (lx == 0u) {
+            u_smem[off] = val;
+        }
+    }
+    if (lx == 0u && ly < 2u) {
+        sc_smem[ly] = 0.0;
+    }
+    barrier();
+
+    // 2) Tinh scale f16 cho toi da 2 nhom 32 phan tu & dong goi int4.
+    uint n_grp = p.rank >> 5u;
+    uint pos = p.start_pos + tok;
+    uint q4_words = p.rank >> 3u;
+    uint q4_dst_base = (p.layer * p.n_ctx + pos) * q4_words;
+    uint s_words = (n_grp + 1u) >> 1u;
+    uint s_dst_base = (p.layer * p.n_ctx + pos) * s_words;
+
+    if (ly < 2u && (g0 + ly) < n_grp) {
+        float v = u_smem[ly * 32u + lx];
+        float amax = subgroupMax(abs(v));
+        uint hbits = packHalf2x16(vec2(amax / 7.0, 0.0));
+        float sc = unpackHalf2x16(hbits).x;
+        if (lx == 0u) {
+            sc_smem[ly] = sc;
+        }
+    }
+    barrier();
+
+    if (ly < 2u && (g0 + ly) < n_grp && lx < 4u) {
+        uint g = g0 + ly;
+        float sc = sc_smem[ly];
+        float inv = (sc != 0.0) ? (1.0 / sc) : 0.0;
+        uint j0 = lx * 4u;
+        uint ubase = ly * 32u;
+        uint packed = 0u;
+        for (uint b = 0u; b < 4u; b++) {
+            uint j = j0 + b;
+            uint q0 = (sc != 0.0) ? uint(clamp(round_away(u_smem[ubase + j] * inv), -7, 7) + 8) : 8u;
+            uint q1 = (sc != 0.0) ? uint(clamp(round_away(u_smem[ubase + j + 16u] * inv), -7, 7) + 8) : 8u;
+            packed |= (q0 | (q1 << 4u)) << (b * 8u);
+        }
+        uint dst_idx = q4_dst_base + g * 4u + lx;
+        if (is_v == 0u) {
+            kv_k_q4[dst_idx] = packed;
+        } else {
+            kv_v_q4[dst_idx] = packed;
+        }
+    }
+
+    if (ly == 0u && lx == 0u) {
+        uint sp = packHalf2x16(vec2(sc_smem[0], sc_smem[1]));
+        if (is_v == 0u) {
+            kv_k_s[s_dst_base + wg_z] = sp;
+        } else {
+            kv_v_s[s_dst_base + wg_z] = sp;
+        }
+    }
+}

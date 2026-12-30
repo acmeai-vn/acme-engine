@@ -1,0 +1,59 @@
+#version 450
+
+// Decode GEMV F16 (16 luong/hang x 4 hang/WG = 64 luong).
+
+layout(local_size_x = 16, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint in_dim;
+    uint out_dim;
+    uint row_offset;
+    uint x_offset;
+    uint y_offset;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uint w_raw[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x_buf[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y_out[]; };
+
+shared float s_red[4][16];
+
+void main() {
+    uint wg_row_base = gl_WorkGroupID.x * 4u;
+    if (wg_row_base >= p.out_dim) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint row = wg_row_base + ly;
+    uint row_words = (p.in_dim + 1u) >> 1u;
+
+    float acc = 0.0;
+    if (row < p.out_dim) {
+        uint w_base = row * row_words;
+        for (uint wi = tid; wi < row_words; wi += 16u) {
+            vec2 h = unpackHalf2x16(w_raw[w_base + wi]);
+            uint xi = p.x_offset + (wi << 1u);
+            uint col = wi << 1u;
+            acc += h.x * x_buf[xi];
+            if (col + 1u < p.in_dim) {
+                acc += h.y * x_buf[xi + 1u];
+            }
+        }
+    }
+
+    s_red[ly][tid] = acc;
+    barrier();
+    if (tid < 8u) s_red[ly][tid] += s_red[ly][tid + 8u];
+    barrier();
+    if (tid < 4u) s_red[ly][tid] += s_red[ly][tid + 4u];
+    barrier();
+    if (tid < 2u) s_red[ly][tid] += s_red[ly][tid + 2u];
+    barrier();
+    if (tid == 0u && row < p.out_dim) {
+        y_out[p.y_offset + p.row_offset + row] = s_red[ly][0] + s_red[ly][1];
+    }
+}

@@ -1,0 +1,198 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Fused RMSNorm (tuy chon residual add) + ghi out_buf (tru khi mode & 4 != 0) + luong tu hoa Q8_1 Wave32 subgroup.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint dim;
+    uint mode; // bit 0: res += x, bit 1 (2u): doc res_buf truc tiep (MUL_MAT_ADD), bit 2 (4u): bo ghi out_buf f32
+    float eps;
+    uint row_offset;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { float x_buf[]; };
+layout(set = 0, binding = 1) buffer ResBuf { float res_buf[]; };
+layout(set = 0, binding = 2) readonly buffer WeightBuf { float weight_buf[]; };
+layout(set = 0, binding = 3) buffer OutBuf { float out_buf[]; };
+layout(set = 0, binding = 4) buffer Q8OutBuf { uint q8_out[]; };
+
+shared float s_red[256];
+shared float s_y[8][32];
+shared float s_abs[8][32];
+shared int s_q[8][32];
+
+int round_away(float v) {
+    return v >= 0.0 ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
+}
+
+void main() {
+    uint r = p.row_offset + gl_WorkGroupID.x;
+    if (r >= p.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint dim = p.dim;
+    uint base = r * dim;
+    uint mode_kind = p.mode & 3u;
+    bool write_f32 = (p.mode & 4u) == 0u;
+
+    float ss = 0.0;
+    for (uint i = tid; i < dim; i += 256u) {
+        float v;
+        if (mode_kind == 1u) {
+            v = res_buf[base + i] + x_buf[base + i];
+            res_buf[base + i] = v;
+        } else if (mode_kind == 2u) {
+            v = res_buf[base + i];
+        } else {
+            v = x_buf[base + i];
+        }
+        ss += v * v;
+    }
+
+    float inv_rms;
+    uint n_blocks = dim >> 5u;
+    uint sub = tid >> 5u;
+    uint lane = tid & 31u;
+    uint q8_row_words = n_blocks * 10u;
+    uint q8_row_base = r * q8_row_words;
+
+    if (gl_SubgroupSize == 32u) {
+        float sg_ss = subgroupAdd(ss);
+        if (lane == 0u) {
+            s_red[sub] = sg_ss;
+        }
+        barrier();
+        if (sub == 0u) {
+            float v_ss = (lane < 8u) ? s_red[lane] : 0.0;
+            float tot_ss = subgroupAdd(v_ss);
+            if (lane == 0u) {
+                s_red[0] = tot_ss;
+            }
+        }
+        barrier();
+        float rms_a = s_red[0] / float(dim) + p.eps;
+        inv_rms = inversesqrt(rms_a);
+        inv_rms = inv_rms * (1.5 - 0.5 * rms_a * inv_rms * inv_rms);
+
+        for (uint blk_base = 0u; blk_base < n_blocks; blk_base += 8u) {
+            uint blk = blk_base + sub;
+            float y = 0.0;
+            if (blk < n_blocks) {
+                uint elem = blk * 32u + lane;
+                float v = (mode_kind != 0u) ? res_buf[base + elem] : x_buf[base + elem];
+                y = v * inv_rms * weight_buf[elem];
+                if (write_f32) {
+                    out_buf[base + elem] = y;
+                }
+            }
+            float amax = subgroupMax(abs(y));
+            float d_x = amax / 127.0;
+            float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+            int qv = clamp(round_away(y * inv_d), -127, 127);
+            s_q[sub][lane] = qv;
+            int bsum_lo = subgroupAdd((lane < 16u) ? qv : 0);
+            int bsum_hi = subgroupAdd((lane >= 16u) ? qv : 0);
+            subgroupBarrier();
+
+            if (blk < n_blocks) {
+                uint blk_off = q8_row_base + blk * 10u;
+                if (lane < 8u) {
+                    uint b0 = uint(s_q[sub][lane * 4u + 0u]) & 0xFFu;
+                    uint b1 = uint(s_q[sub][lane * 4u + 1u]) & 0xFFu;
+                    uint b2 = uint(s_q[sub][lane * 4u + 2u]) & 0xFFu;
+                    uint b3 = uint(s_q[sub][lane * 4u + 3u]) & 0xFFu;
+                    q8_out[blk_off + 2u + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+                }
+                if (lane == 0u) {
+                    q8_out[blk_off + 0u] = floatBitsToUint(d_x);
+                    q8_out[blk_off + 1u] = (uint(bsum_lo) & 0xFFFFu) | ((uint(bsum_hi) & 0xFFFFu) << 16u);
+                }
+            }
+            subgroupBarrier();
+        }
+        return;
+    }
+
+    s_red[tid] = ss;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_red[tid] += s_red[tid + s];
+        }
+        barrier();
+    }
+    float rms_a = s_red[0] / float(dim) + p.eps;
+    inv_rms = inversesqrt(rms_a);
+    inv_rms = inv_rms * (1.5 - 0.5 * rms_a * inv_rms * inv_rms);
+
+    for (uint blk_base = 0u; blk_base < n_blocks; blk_base += 8u) {
+        uint blk = blk_base + sub;
+        float y = 0.0;
+        if (blk < n_blocks) {
+            uint elem = blk * 32u + lane;
+            float v = (mode_kind != 0u) ? res_buf[base + elem] : x_buf[base + elem];
+            y = v * inv_rms * weight_buf[elem];
+            if (write_f32) {
+                out_buf[base + elem] = y;
+            }
+        }
+        s_y[sub][lane] = y;
+        s_abs[sub][lane] = abs(y);
+        barrier();
+
+        for (uint s = 16u; s > 0u; s >>= 1u) {
+            if (lane < s) {
+                s_abs[sub][lane] = max(s_abs[sub][lane], s_abs[sub][lane + s]);
+            }
+            barrier();
+        }
+
+        float amax = s_abs[sub][0];
+        float d_x = amax / 127.0;
+        float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+        int qv = clamp(round_away(s_y[sub][lane] * inv_d), -127, 127);
+        s_q[sub][lane] = qv;
+        barrier();
+
+        if (lane < 8u && blk < n_blocks) {
+            uint dst_w = q8_row_base + blk * 10u + 2u + lane;
+            uint b0 = uint(s_q[sub][lane * 4u + 0u]) & 0xFFu;
+            uint b1 = uint(s_q[sub][lane * 4u + 1u]) & 0xFFu;
+            uint b2 = uint(s_q[sub][lane * 4u + 2u]) & 0xFFu;
+            uint b3 = uint(s_q[sub][lane * 4u + 3u]) & 0xFFu;
+            q8_out[dst_w] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+        barrier();
+        if (lane < 8u) {
+            s_q[sub][lane] += s_q[sub][lane + 8u];
+        } else if (lane >= 16u && lane < 24u) {
+            s_q[sub][lane] += s_q[sub][lane + 8u];
+        }
+        barrier();
+        if (lane < 4u) {
+            s_q[sub][lane] += s_q[sub][lane + 4u];
+        } else if (lane >= 16u && lane < 20u) {
+            s_q[sub][lane] += s_q[sub][lane + 4u];
+        }
+        barrier();
+        if (lane < 2u) {
+            s_q[sub][lane] += s_q[sub][lane + 2u];
+        } else if (lane >= 16u && lane < 18u) {
+            s_q[sub][lane] += s_q[sub][lane + 2u];
+        }
+        barrier();
+        if (lane == 0u && blk < n_blocks) {
+            int bsum_lo = s_q[sub][0] + s_q[sub][1];
+            int bsum_hi = s_q[sub][16] + s_q[sub][17];
+            uint blk_off = q8_row_base + blk * 10u;
+            q8_out[blk_off + 0u] = floatBitsToUint(d_x);
+            q8_out[blk_off + 1u] = (uint(bsum_lo) & 0xFFFFu) | ((uint(bsum_hi) & 0xFFFFu) << 16u);
+        }
+        barrier();
+    }
+}

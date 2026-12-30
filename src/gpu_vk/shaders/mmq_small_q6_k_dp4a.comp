@@ -1,0 +1,190 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Small-batch Verify GEMM Q6_K (105 uvec4 / 8 blocks, zero-pad) x Q8_1 (uvec2):
+// Wave32 2-row/subgroup x 4 subgroups = 128 luong (8 rows/WG, B_TILE = 9, 0 shared memory, 0 spill).
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint in_dim;
+    uint out_dim;
+    uint row_offset;
+    uint batch;
+    uint x_offset;   // u32 word offset trong q8_in
+    uint y_offset;   // element offset trong y_out
+    uint y_stride;   // stride giua cac hang token trong y_out
+    uint accum_y;    // != 0: cong don y_out += sg (MUL_MAT_ADD)
+} p;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uvec4 w_v4[]; };
+layout(set = 0, binding = 1) readonly buffer Q8Buf { uvec2 q8_v2[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y_out[]; };
+
+uint pick_uvec4(uvec4 v, uint idx) {
+    return (idx == 0u) ? v.x : ((idx == 1u) ? v.y : ((idx == 2u) ? v.z : v.w));
+}
+
+int dot_q6k_row(
+    uvec4 ql,
+    uvec4 qh,
+    uint qh_sh0,
+    uint qh_sh1,
+    uvec2 qx0_a,
+    uvec2 qx0_b,
+    uvec2 qx1_a,
+    uvec2 qx1_b,
+    out int i1
+) {
+    int i0 = dotPacked4x8EXT(int((ql.x & 0x0F0F0F0Fu) | (((qh.x >> qh_sh0) & 0x03030303u) << 4u)), int(qx0_a.x))
+           + dotPacked4x8EXT(int((ql.y & 0x0F0F0F0Fu) | (((qh.y >> qh_sh0) & 0x03030303u) << 4u)), int(qx0_a.y))
+           + dotPacked4x8EXT(int((ql.z & 0x0F0F0F0Fu) | (((qh.z >> qh_sh0) & 0x03030303u) << 4u)), int(qx0_b.x))
+           + dotPacked4x8EXT(int((ql.w & 0x0F0F0F0Fu) | (((qh.w >> qh_sh0) & 0x03030303u) << 4u)), int(qx0_b.y));
+    i1 = dotPacked4x8EXT(int(((ql.x >> 4u) & 0x0F0F0F0Fu) | (((qh.x >> qh_sh1) & 0x03030303u) << 4u)), int(qx1_a.x))
+       + dotPacked4x8EXT(int(((ql.y >> 4u) & 0x0F0F0F0Fu) | (((qh.y >> qh_sh1) & 0x03030303u) << 4u)), int(qx1_a.y))
+       + dotPacked4x8EXT(int(((ql.z >> 4u) & 0x0F0F0F0Fu) | (((qh.z >> qh_sh1) & 0x03030303u) << 4u)), int(qx1_b.x))
+       + dotPacked4x8EXT(int(((ql.w >> 4u) & 0x0F0F0F0Fu) | (((qh.w >> qh_sh1) & 0x03030303u) << 4u)), int(qx1_b.y));
+    return i0;
+}
+
+void main() {
+    uint wg_row_base = gl_WorkGroupID.x * 8u;
+    uint t0 = gl_WorkGroupID.y * 9u;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint row0 = wg_row_base + ly * 2u;
+    if (row0 >= p.out_dim || t0 >= p.batch) {
+        return;
+    }
+    uint b_cnt = min(9u, p.batch - t0);
+    bool has_r1 = (row0 + 1u) < p.out_dim;
+
+    uint nb = p.in_dim >> 8u;
+    uint rem = nb & 7u;
+    uint row_v4 = (nb >> 3u) * 105u + ((rem != 0u) ? (1u + rem * 13u) : 0u);
+    uint x_tok_v2 = nb * 40u;
+    uint x_base_v2 = (p.x_offset >> 1u) + t0 * x_tok_v2;
+
+    uint sb_team = lx >> 3u;
+    uint tid = lx & 7u;
+    uint half128 = tid >> 2u;
+    uint qpair = (tid >> 1u) & 1u;
+    uint quad0 = qpair;
+    uint quad1 = qpair + 2u;
+    uint sub0 = half128 * 4u + quad0;
+    uint sub1 = half128 * 4u + quad1;
+    uint half16 = tid & 1u;
+    uint k4_pair = half16 * 2u;
+    uint sc_idx0 = sub0 * 2u + half16;
+    uint sc_idx1 = sub1 * 2u + half16;
+    uint sc_sel0 = sc_idx0 >> 2u;
+    uint sc_sel1 = sc_idx1 >> 2u;
+    int sc_sh0 = int((sc_idx0 & 3u) * 8u);
+    int sc_sh1 = int((sc_idx1 & 3u) * 8u);
+    uint qh_sh0 = quad0 * 2u;
+    uint qh_sh1 = quad1 * 2u;
+    uint ql_v4_rel = half128 * 4u + qpair * 2u + half16;
+    uint qh_v4_rel = 8u + half128 * 2u + half16;
+
+    uint max_r = p.out_dim - 1u;
+    uint rb0 = row0 * row_v4;
+    uint rb1 = min(row0 + 1u, max_r) * row_v4;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0, a8 = 0.0;
+    float b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0, b4 = 0.0, b5 = 0.0, b6 = 0.0, b7 = 0.0, b8 = 0.0;
+
+    for (uint sb = sb_team; sb < nb; sb += 4u) {
+        uint g_v4 = (sb >> 3u) * 105u;
+        uint g_sub = sb & 7u;
+        uint d_sel = g_sub >> 1u;
+        bool d_hi = (g_sub & 1u) != 0u;
+        uint body_off = g_v4 + 1u + g_sub * 13u;
+
+        uint wba = rb0 + body_off;
+        uint wbb = rb1 + body_off;
+        uvec4 dha = w_v4[rb0 + g_v4];
+        uvec4 sca = w_v4[wba + 12u];
+        uvec4 qla = w_v4[wba + ql_v4_rel];
+        uvec4 qha = w_v4[wba + qh_v4_rel];
+        uvec4 dhb = w_v4[rb1 + g_v4];
+        uvec4 scb = w_v4[wbb + 12u];
+        uvec4 qlb = w_v4[wbb + ql_v4_rel];
+        uvec4 qhb = w_v4[wbb + qh_v4_rel];
+
+        vec2 da01 = unpackHalf2x16(pick_uvec4(dha, d_sel));
+        vec2 db01 = unpackHalf2x16(pick_uvec4(dhb, d_sel));
+        float da = d_hi ? da01.y : da01.x;
+        float db = d_hi ? db01.y : db01.x;
+        float ds0a = da * float(bitfieldExtract(int(pick_uvec4(sca, sc_sel0)), sc_sh0, 8));
+        float ds1a = da * float(bitfieldExtract(int(pick_uvec4(sca, sc_sel1)), sc_sh1, 8));
+        float ds0b = db * float(bitfieldExtract(int(pick_uvec4(scb, sc_sel0)), sc_sh0, 8));
+        float ds1b = db * float(bitfieldExtract(int(pick_uvec4(scb, sc_sel1)), sc_sh1, 8));
+
+        uint x_sb_off0 = sb * 40u + sub0 * 5u;
+        uint x_sb_off1 = sb * 40u + sub1 * 5u;
+
+        #define STEP_TOK(T, AA, AB) \
+            if ((T) < b_cnt) { \
+                uint xb_tok = x_base_v2 + uint(T) * x_tok_v2; \
+                uint xb0 = xb_tok + x_sb_off0; \
+                uint xb1 = xb_tok + x_sb_off1; \
+                uvec2 xh0 = q8_v2[xb0]; \
+                float d_x0 = uintBitsToFloat(xh0.x); \
+                int bsum0 = bitfieldExtract(int(xh0.y), int(half16 * 16u), 16); \
+                uvec2 qx0_a = q8_v2[xb0 + 1u + k4_pair]; \
+                uvec2 qx0_b = q8_v2[xb0 + 2u + k4_pair]; \
+                uvec2 xh1 = q8_v2[xb1]; \
+                float d_x1 = uintBitsToFloat(xh1.x); \
+                int bsum1 = bitfieldExtract(int(xh1.y), int(half16 * 16u), 16); \
+                uvec2 qx1_a = q8_v2[xb1 + 1u + k4_pair]; \
+                uvec2 qx1_b = q8_v2[xb1 + 2u + k4_pair]; \
+                int i1a, i1b; \
+                int i0a = dot_q6k_row(qla, qha, qh_sh0, qh_sh1, qx0_a, qx0_b, qx1_a, qx1_b, i1a); \
+                int i0b = dot_q6k_row(qlb, qhb, qh_sh0, qh_sh1, qx0_a, qx0_b, qx1_a, qx1_b, i1b); \
+                (AA) += (ds0a * d_x0) * float(i0a - 32 * bsum0) \
+                      + (ds1a * d_x1) * float(i1a - 32 * bsum1); \
+                (AB) += (ds0b * d_x0) * float(i0b - 32 * bsum0) \
+                      + (ds1b * d_x1) * float(i1b - 32 * bsum1); \
+            }
+
+        STEP_TOK(0, a0, b0)
+        STEP_TOK(1, a1, b1)
+        STEP_TOK(2, a2, b2)
+        STEP_TOK(3, a3, b3)
+        STEP_TOK(4, a4, b4)
+        STEP_TOK(5, a5, b5)
+        STEP_TOK(6, a6, b6)
+        STEP_TOK(7, a7, b7)
+        STEP_TOK(8, a8, b8)
+    }
+
+    uint y_row = p.y_offset + p.row_offset + row0;
+
+    #define STORE_TOK(T, AA, AB) \
+        if ((T) < b_cnt) { \
+            float sga = subgroupAdd(AA); \
+            float sgb = subgroupAdd(AB); \
+            if (lx == 0u) { \
+                uint yi = (t0 + uint(T)) * p.y_stride + y_row; \
+                if (p.accum_y != 0u) { \
+                    y_out[yi] += sga; \
+                    if (has_r1) y_out[yi + 1u] += sgb; \
+                } else { \
+                    y_out[yi] = sga; \
+                    if (has_r1) y_out[yi + 1u] = sgb; \
+                } \
+            } \
+        }
+
+    STORE_TOK(0, a0, b0)
+    STORE_TOK(1, a1, b1)
+    STORE_TOK(2, a2, b2)
+    STORE_TOK(3, a3, b3)
+    STORE_TOK(4, a4, b4)
+    STORE_TOK(5, a5, b5)
+    STORE_TOK(6, a6, b6)
+    STORE_TOK(7, a7, b7)
+    STORE_TOK(8, a8, b8)
+}

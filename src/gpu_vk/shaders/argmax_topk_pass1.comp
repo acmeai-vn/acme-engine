@@ -1,0 +1,143 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Pha 1 GPU Top-K / Argmax: duong nhanh Wave32 1-barrier cho greedy (top_k == 1), hoac toi da top_k <= 128.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint vocab;
+    uint top_k;
+    uint n_wg;
+    uint use_mask;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer LogitsBuf { float logits[]; };
+layout(set = 0, binding = 1) buffer StageBuf { uint stage_buf[]; };
+layout(set = 0, binding = 2) buffer OutBuf { uint out_buf[]; };
+layout(set = 0, binding = 3) readonly buffer MaskBuf { uint mask_words[]; };
+
+const uint INVALID_IDX = 0xFFFFFFFFu;
+
+bool is_allowed(uint idx) {
+    if (p.use_mask == 0u) {
+        return true;
+    }
+    return ((mask_words[idx >> 5u] >> (idx & 31u)) & 1u) != 0u;
+}
+
+shared float smem_val[256];
+shared uint smem_idx[256];
+
+bool is_better(float va, uint ia, float vb, uint ib) {
+    if (ia == INVALID_IDX) {
+        return false;
+    }
+    if (ib == INVALID_IDX) {
+        return true;
+    }
+    if (va > vb) {
+        return true;
+    }
+    if (va == vb && ia < ib) {
+        return true;
+    }
+    return false;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint base_idx = wg * 256u + tid;
+    uint stride = p.n_wg * 256u;
+
+    if (gl_SubgroupSize == 32u && p.top_k == 1u) {
+        float best_val = uintBitsToFloat(0xFF800000u);
+        uint best_idx = INVALID_IDX;
+        uint slot = 0u;
+        for (uint idx = base_idx; idx < p.vocab && slot < 32u; idx += stride) {
+            if (is_allowed(idx)) {
+                float v = logits[idx];
+                if (v == v && is_better(v, idx, best_val, best_idx)) {
+                    best_val = v;
+                    best_idx = idx;
+                }
+            }
+            slot++;
+        }
+
+        float sg_max = subgroupMax(best_val);
+        uint tie_idx = (best_idx != INVALID_IDX && best_val == sg_max) ? best_idx : INVALID_IDX;
+        uint sg_idx = subgroupMin(tie_idx);
+        uint sub = tid >> 5u;
+        uint lane = tid & 31u;
+        if (lane == 0u) {
+            smem_val[sub] = (sg_idx == INVALID_IDX) ? uintBitsToFloat(0xFF800000u) : sg_max;
+            smem_idx[sub] = sg_idx;
+        }
+        barrier();
+        if (sub == 0u) {
+            float sv = (lane < 8u) ? smem_val[lane] : uintBitsToFloat(0xFF800000u);
+            uint si = (lane < 8u) ? smem_idx[lane] : INVALID_IDX;
+            float wg_max = subgroupMax(sv);
+            uint wg_tie = (si != INVALID_IDX && sv == wg_max) ? si : INVALID_IDX;
+            uint wg_idx = subgroupMin(wg_tie);
+            if (lane == 0u) {
+                uint dst = wg * 2u;
+                stage_buf[dst] = wg_idx;
+                stage_buf[dst + 1u] = floatBitsToUint((wg_idx == INVALID_IDX) ? 0.0 : wg_max);
+            }
+        }
+        return;
+    }
+
+    uint picked_mask = 0u;
+
+    for (uint r = 0u; r < p.top_k; r++) {
+        float best_val = 0.0;
+        uint best_idx = INVALID_IDX;
+        uint best_slot = 0u;
+
+        uint slot = 0u;
+        for (uint idx = base_idx; idx < p.vocab && slot < 32u; idx += stride) {
+            if ((picked_mask & (1u << slot)) == 0u && is_allowed(idx)) {
+                float v = logits[idx];
+                if (v == v && is_better(v, idx, best_val, best_idx)) {
+                    best_val = v;
+                    best_idx = idx;
+                    best_slot = slot;
+                }
+            }
+            slot++;
+        }
+
+        smem_val[tid] = best_val;
+        smem_idx[tid] = best_idx;
+        barrier();
+
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                float ov = smem_val[tid + s];
+                uint oi = smem_idx[tid + s];
+                if (is_better(ov, oi, smem_val[tid], smem_idx[tid])) {
+                    smem_val[tid] = ov;
+                    smem_idx[tid] = oi;
+                }
+            }
+            barrier();
+        }
+
+        uint win_idx = smem_idx[0];
+        float win_val = smem_val[0];
+        if (tid == 0u) {
+            uint dst = (wg * p.top_k + r) * 2u;
+            stage_buf[dst] = win_idx;
+            stage_buf[dst + 1u] = floatBitsToUint(win_val);
+        }
+        if (win_idx != INVALID_IDX && best_idx == win_idx) {
+            picked_mask |= (1u << best_slot);
+        }
+        barrier();
+    }
+}

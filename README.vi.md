@@ -1,0 +1,109 @@
+<p align="center">
+  <img src="assets/acme-engine-banner.webp" alt="ACME Engine — Engine suy luận GGUF viết bằng Rust thuần + Vulkan 1.3 không phụ thuộc nặng" width="100%" />
+</p>
+
+<h1 align="center">ACME Engine</h1>
+
+<p align="center">
+  <strong>Engine suy luận LLM định dạng GGUF viết bằng Rust thuần + Native Vulkan 1.3 (0 proc-macro)</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/acmeai-vn/acme-engine/actions/workflows/ci.yml"><img src="https://github.com/acmeai-vn/acme-engine/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
+  <img src="https://img.shields.io/badge/Rust-2021%20%7C%201.89%2B-orange?logo=rust" alt="Rust 1.89+" />
+  <img src="https://img.shields.io/badge/Vulkan-1.3%20coopmat%20%7C%20dp4a-00D4FF?logo=vulkan" alt="Vulkan 1.3 coopmat and dp4a" />
+  <img src="https://img.shields.io/badge/Dependencies-0%20proc--macros-blue" alt="Zero proc-macro dependencies" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--only-green" alt="AGPL-3.0-only License" /></a>
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> |
+  <a href="README.vi.md">Tiếng Việt</a> ·
+  <a href="docs/changelog.vi.md">Lịch sử phiên bản</a> ·
+  <a href="docs/manual.vi.md">Sổ tay kỹ thuật</a> ·
+  <a href="docs/architecture.vi.md">Kiến trúc</a> ·
+  <a href="llms.txt">llms.txt</a>
+</p>
+
+**`ACME Engine`** (`acme-engine` `v0.9.3`) là engine suy luận mô hình ngôn ngữ lớn định dạng **GGUF** độc lập, gọn nhẹ, viết bằng Rust thuần với **56 shader Vulkan 1.3 SPIR-V** (`coopmat` / `dp4a` + Small-Batch verify), fallback **`wgpu`** (`35` WGSL shader) và nhân **CPU AVX-512 VNNI / L1D-tiled**. Toàn bộ được đóng gói trong **một file thực thi duy nhất với 0 crate proc-macro**: tích hợp sẵn OpenAI HTTP/SSE server, **EAGLE-3 chạy trên GPU**, đoán trước **N-gram**, **XGrammar JSON Schema**, nén KV **KVBits** và lượng tử hóa **True-Fisher ILP**.
+
+---
+
+## Kết quả Benchmark: ACME Engine `v0.9.3` vs. `llama.cpp b13141`
+
+Đo thực tế trên **AMD Ryzen 7 7840HS + Radeon 780M (Vulkan 1.3)** với model **`Qwen3-0.6B`**:
+
+| Kịch bản đo | ACME Engine `v0.9.3` | `llama.cpp b13141` | Chênh lệch |
+|-------------|----------------------|--------------------|------------|
+| **Vulkan `Q4_K_M`, `kv=q8` (`pp512`)** | **`2448.9 tok/s`** | `2374–2394 tok/s` | **Nhanh hơn `+2.3%..+3.1%`** |
+| **Vulkan `Q4_K_M`, `kv=q8` (`tg128`)** | `79.1–80.7 tok/s` | `79.8–80.8 tok/s` | Ngang ngửa (`~100%`) |
+| **Vulkan `ilp-fast + AquaPIC`, `kv=q8`** (`370 MB`, PPL `96.21`) | **`84.8 tok/s`** | `80.8 tok/s` | **Nhanh hơn `+5.0%`**, nhẹ hơn `31 MB` đĩa / `108 MB` RAM |
+| **Vulkan `Q4_K_M`, `kv=f16` (`pp512 / tg128`)** | `2464.0 / 76.1 tok/s` | `2678.5 / 81.9 tok/s` | Theo dõi tối ưu `float16_t` & đồng bộ KV bench |
+| **Vulkan EAGLE-3 GPU (`Q8_0`, `K=4`, `temp=0`)** | **`120.4–131.1 tok/s`** | `80.76 tok/s` (gốc) | **Nhanh hơn `+49%..+62%`** |
+| **Vulkan `F16` EAGLE-3 GPU (`K=4..8`)** | **`50.2–77.4 tok/s`** | `~26–27 tok/s` (gốc) | **Nhanh hơn `1.9×–2.9×`** |
+| **Vulkan `--draft-ngram 3` (`bench`)** | **`320.7 tok/s`** | `79.1 tok/s` (không draft) | **Nhanh hơn `4.05×`** |
+| **Vulkan `--draft-ngram 3` (W1 lặp nguyên văn)** | **`266.1 tok/s`** | `85.2 tok/s` (không draft) | **Nhanh hơn `3.12×`** |
+| **JSON Schema (`XGrammar` + GPU Top-K)** | **`82.68 tok/s`** | — | Độ trễ mask chỉ `0.007 ms/tok` |
+| **CPU 8T `Q4_K_M`, `kv=q8` (`tg128`)** | **`61.7–63.5 tok/s`** | `33.7–37.0 tok/s` | **Nhanh hơn `+71%..+83%`** |
+| **CPU 8T `Q4_K_M`, `kv=f16` (`pp512 / tg128`)** | `691.6 / 75.4 tok/s` | `1662 / 93.7–100.2 tok/s` | Chưa gộp `vcvtph2ps` & micro-kernel GEMM rộng |
+| **`KVBits r=64` (`ctx=2304`)** | **`4.4 MB` KV**, `1004.8 / 62.0 tok/s` (`pp2048/tg128`) | — | **Nén KV `57.3×`** |
+
+---
+
+## Tính năng nổi bật
+
+- **Siêu nhẹ, 0 proc-macro**: Rust 2021 (`1.89+`), mặc định chỉ dùng `memmap2` + `half`; bật `--features gpu-vulkan` chỉ thêm `ash` (tải động driver Vulkan khi chạy). Không dùng `serde`, `tokio`, `clap`, `anyhow`.
+- **Backend Vulkan 1.3 gốc (`56` SPIR-V shader)**:
+  - Prefill bằng `coopmat`, decode bằng `dp4a` cho `Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `Q5_0`, `IQ4_NL`, `F16`.
+  - **`v0.9.3` Small-Batch `dp4a` Verify (`B_TILE=9`)**: `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a.spv` (0 shared mem, 0 register spill), rút ngắn verify 5 token từ `47.9 → 18.2 ms` (`2.6×`).
+  - **`v0.9.2` GPU EAGLE-3 Draft (`VkEagleDraft`)**: Sidecar 1 tầng `MMEG` v1 chạy hoàn toàn trên GPU (`Q8_0` mặc định, `Q4_0` qua `MM_EAGLE3_GPU_QUANT=q4`), giảm độ trễ nháp từ `10.3 → 1.63 ms/tok` (`6.3×`), kèm GPU batch argmax và tự động bypass `K=0`.
+  - Fallback `wgpu` (`35` WGSL shader) cho DX12 / Metal.
+- **CPU nhanh**: Repack tile `W4`/`W8`, AVX-512 VNNI & L1D-tiled micro-kernel, gộp QKV và Gate+Up.
+- **Lượng tử hóa ILP & nén KV**: Pipeline Python [`tools/ilp_quant/`](tools/ilp_quant/) giải bài toán **True-Fisher ILP hai ràng buộc** + `acme-engine profile-kernels` + `acme-engine quantize --plan plan.json`. Hỗ trợ `Q8_0` KV và `KVBits` (`57.3×` ở `r=64`).
+- **Server OpenAI & XGrammar**: HTTP/1.1 + SSE server, continuous batching, prefix cache, `/metrics` Prometheus, ràng buộc JSON Schema/GBNF và lệnh `parity` đối chiếu số học từng tầng giữa CPU & GPU.
+
+---
+
+## Cài đặt & Sử dụng nhanh
+
+```bash
+# Build CPU mặc định
+cargo build --release
+./target/release/acme-engine selftest
+
+# Build Native Vulkan 1.3 (khuyên dùng cho AMD / NVIDIA / Intel)
+cargo build --release --features gpu-vulkan
+./target/release/acme-engine bench --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type q8
+
+# Chạy chat kèm EAGLE-3 GPU
+acme-engine chat --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type q8 \
+  --eagle3-model qwen3-0.6b.eagle3 --draft-tokens 4
+
+# Chạy server OpenAI-compatible HTTP/SSE
+acme-engine serve --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type q8 \
+  --host 127.0.0.1 --port 8080
+```
+
+---
+
+## Lộ trình `v0.10.0`: Hỗ trợ NVIDIA CUDA (`sm_75+`)
+
+Theo đúng kiến trúc 0-dependency đã kiểm chứng ở [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs): feature `gpu-cuda = []`, biên dịch `.fatbin` + PTX đa kiến trúc qua `build.rs` (`ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`), FFI trực tiếp tới `libcuda` + `libcublasLt` trong `src/gpu_cuda/` với 5 file `.cu` gọn (`mmq_dp4a.cu`, `prefill_gemm.cu`, `flash_attn.cu`, `ops.cu`, `eagle_cuda.cu`), hỗ trợ **`CUDA Graphs` (`cuGraphLaunch`)** và `--gpu-backend auto|cuda|vulkan|wgpu`.
+
+---
+
+## Tài liệu dự án
+
+- [README (English)](README.md)
+- [Lịch sử phiên bản & công nghệ](docs/changelog.vi.md)
+- [Sổ tay kỹ thuật & so sánh llama.cpp](docs/manual.vi.md)
+- [Thiết kế kiến trúc Rust](docs/architecture.vi.md)
+- [Đặc tả v0–v7 & ILP](docs/specs/)
+- [Quy chuẩn code](CODING_STANDARDS.md)
+- [Tóm tắt cho AI (`llms.txt`)](llms.txt)
+
+---
+
+## Giấy phép
+
+Phát hành theo giấy phép **`AGPL-3.0-only`**. Xem [LICENSE](LICENSE) để biết chi tiết.

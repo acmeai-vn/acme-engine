@@ -1,0 +1,132 @@
+#version 450
+
+// Prefill GEMM Q6_K fallback (BM=64, BN=64, BK=32).
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint in_dim;
+    uint out_dim;
+    uint row_offset;
+    uint batch;
+    uint x_offset;
+    uint y_offset;
+    uint y_stride;
+    uint pad0;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uint w_raw[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x_buf[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y_out[]; };
+
+shared float smem_a[64 * 33];
+shared float smem_b[64 * 33];
+
+void main() {
+    uint bn0 = gl_WorkGroupID.x * 64u;
+    uint bm0 = gl_WorkGroupID.y * 64u;
+    if (bn0 >= p.out_dim || bm0 >= p.batch) {
+        return;
+    }
+
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+    uint nb = p.in_dim >> 8u;
+    uint rem = nb & 7u;
+    uint row_words = ((nb >> 3u) * 105u + ((rem != 0u) ? (1u + rem * 13u) : 0u)) * 4u;
+
+    float acc[8][4];
+    for (uint mi = 0u; mi < 8u; mi++) {
+        for (uint ni = 0u; ni < 4u; ni++) {
+            acc[mi][ni] = 0.0;
+        }
+    }
+
+    for (uint sb = 0u; sb < nb; sb++) {
+        uint g_off = (sb >> 3u) * 420u;
+        uint g_sub = sb & 7u;
+        uint sb_off = g_off + 4u + g_sub * 52u;
+        for (uint sub = 0u; sub < 8u; sub++) {
+            uint k_base = (sb << 8u) + (sub << 5u);
+            uint half128 = sub >> 2u;
+            uint quad = sub & 3u;
+            uint ql_hi = (quad >= 2u) ? 4u : 0u;
+            uint qh_shift = quad * 2u;
+
+            for (uint pass = 0u; pass < 4u; pass++) {
+                uint r_loc = pass * 16u + (tid >> 3u);
+                uint k8 = tid & 7u;
+                uint ks = k8 << 2u;
+                uint sm_off = r_loc * 33u + ks;
+                uint gm = bm0 + r_loc;
+
+                if (gm < p.batch) {
+                    uint gx = p.x_offset + gm * p.in_dim + k_base + ks;
+                    smem_a[sm_off + 0u] = x_buf[gx + 0u];
+                    smem_a[sm_off + 1u] = x_buf[gx + 1u];
+                    smem_a[sm_off + 2u] = x_buf[gx + 2u];
+                    smem_a[sm_off + 3u] = x_buf[gx + 3u];
+                } else {
+                    smem_a[sm_off + 0u] = 0.0;
+                    smem_a[sm_off + 1u] = 0.0;
+                    smem_a[sm_off + 2u] = 0.0;
+                    smem_a[sm_off + 3u] = 0.0;
+                }
+
+                uint gn = bn0 + r_loc;
+                if (gn < p.out_dim) {
+                    uint gbase = gn * row_words + g_off;
+                    vec2 d01 = unpackHalf2x16(w_raw[gbase + (g_sub >> 1u)]);
+                    float d = ((g_sub & 1u) == 0u) ? d01.x : d01.y;
+                    uint bbase = gn * row_words + sb_off;
+                    uint ql_w = w_raw[bbase + half128 * 16u + (quad & 1u) * 8u + k8];
+                    uint qh_w = w_raw[bbase + 32u + half128 * 8u + k8];
+                    uint sc_idx = half128 * 8u + quad * 2u + (k8 >> 2u);
+                    float sc = float(bitfieldExtract(int(w_raw[bbase + 48u + (sc_idx >> 2u)]), int((sc_idx & 3u) * 8u), 8));
+                    uint lo4 = (ql_w >> ql_hi) & 0x0F0F0F0Fu;
+                    uint hi2 = ((qh_w >> qh_shift) & 0x03030303u) << 4u;
+                    uint q6 = lo4 | hi2;
+                    float ds = d * sc;
+                    smem_b[sm_off + 0u] = (float(q6 & 0xFFu) - 32.0) * ds;
+                    smem_b[sm_off + 1u] = (float((q6 >> 8u) & 0xFFu) - 32.0) * ds;
+                    smem_b[sm_off + 2u] = (float((q6 >> 16u) & 0xFFu) - 32.0) * ds;
+                    smem_b[sm_off + 3u] = (float((q6 >> 24u) & 0xFFu) - 32.0) * ds;
+                } else {
+                    smem_b[sm_off + 0u] = 0.0;
+                    smem_b[sm_off + 1u] = 0.0;
+                    smem_b[sm_off + 2u] = 0.0;
+                    smem_b[sm_off + 3u] = 0.0;
+                }
+            }
+            barrier();
+
+            for (uint k = 0u; k < 32u; k++) {
+                float a_reg[8];
+                for (uint mi = 0u; mi < 8u; mi++) {
+                    a_reg[mi] = smem_a[(ly + mi * 8u) * 33u + k];
+                }
+                for (uint ni = 0u; ni < 4u; ni++) {
+                    float b_val = smem_b[(lx + ni * 16u) * 33u + k];
+                    for (uint mi = 0u; mi < 8u; mi++) {
+                        acc[mi][ni] += a_reg[mi] * b_val;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    for (uint mi = 0u; mi < 8u; mi++) {
+        uint gm = bm0 + ly + mi * 8u;
+        if (gm < p.batch) {
+            uint row_base = p.y_offset + gm * p.y_stride + p.row_offset;
+            for (uint ni = 0u; ni < 4u; ni++) {
+                uint gn = bn0 + lx + ni * 16u;
+                if (gn < p.out_dim) {
+                    y_out[row_base + gn] = acc[mi][ni];
+                }
+            }
+        }
+    }
+}

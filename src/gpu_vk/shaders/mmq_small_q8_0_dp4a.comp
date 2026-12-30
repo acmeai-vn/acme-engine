@@ -1,0 +1,129 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Small-batch Verify GEMM Q8_0 8-block uvec4-aligned (17 uvec4 / 256) x Q8_1:
+// Wave32 2-row/subgroup x 4 subgroups = 128 luong (8 rows/WG, B_TILE = 9, 0 shared memory, 0 spill).
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint in_dim;
+    uint out_dim;
+    uint row_offset;
+    uint batch;
+    uint x_offset;   // u32 word offset trong q8_in
+    uint y_offset;   // element offset trong y_out
+    uint y_stride;   // stride giua cac hang token trong y_out
+    uint accum_y;    // != 0: cong don y_out += sg (MUL_MAT_ADD)
+} p;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uvec4 w_v4[]; };
+layout(set = 0, binding = 1) readonly buffer Q8Buf { uint q8_in[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y_out[]; };
+
+void main() {
+    uint wg_row_base = gl_WorkGroupID.x * 8u;
+    uint t0 = gl_WorkGroupID.y * 9u;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint row0 = wg_row_base + ly * 2u;
+    if (row0 >= p.out_dim || t0 >= p.batch) {
+        return;
+    }
+    uint b_cnt = min(9u, p.batch - t0);
+    bool has_r1 = (row0 + 1u) < p.out_dim;
+
+    uint n_blocks = p.in_dim >> 5u;
+    uint rem = n_blocks & 7u;
+    uint row_v4 = (n_blocks >> 3u) * 17u + ((rem != 0u) ? (1u + rem * 2u) : 0u);
+    uint x_tok_u32 = n_blocks * 10u;
+    uint x_base_u32 = p.x_offset + t0 * x_tok_u32;
+
+    uint blk_team = lx >> 1u;
+    uint half16 = lx & 1u;
+    uint k_off = half16 * 4u;
+
+    uint max_r = p.out_dim - 1u;
+    uint rb0 = row0 * row_v4;
+    uint rb1 = min(row0 + 1u, max_r) * row_v4;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0, a8 = 0.0;
+    float b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0, b4 = 0.0, b5 = 0.0, b6 = 0.0, b7 = 0.0, b8 = 0.0;
+
+    for (uint blk = blk_team; blk < n_blocks; blk += 16u) {
+        uint grp = blk >> 3u;
+        uint sub = blk & 7u;
+        uint g4 = grp * 17u;
+        uint q4 = g4 + 1u + sub * 2u + half16;
+
+        uvec4 hdra = w_v4[rb0 + g4];
+        uint dw_a = (sub < 4u) ? ((sub < 2u) ? hdra.x : hdra.y) : ((sub < 6u) ? hdra.z : hdra.w);
+        vec2 da01 = unpackHalf2x16(dw_a);
+        float d_wa = ((sub & 1u) == 0u) ? da01.x : da01.y;
+        uvec4 qwa = w_v4[rb0 + q4];
+
+        uvec4 hdrb = w_v4[rb1 + g4];
+        uint dw_b = (sub < 4u) ? ((sub < 2u) ? hdrb.x : hdrb.y) : ((sub < 6u) ? hdrb.z : hdrb.w);
+        vec2 db01 = unpackHalf2x16(dw_b);
+        float d_wb = ((sub & 1u) == 0u) ? db01.x : db01.y;
+        uvec4 qwb = w_v4[rb1 + q4];
+
+        uint x_blk_off = blk * 10u;
+
+        #define STEP_TOK(T, AA, AB) \
+            if ((T) < b_cnt) { \
+                uint xbase = x_base_u32 + uint(T) * x_tok_u32 + x_blk_off; \
+                float d_x = uintBitsToFloat(q8_in[xbase]); \
+                int xq0 = int(q8_in[xbase + 2u + k_off + 0u]); \
+                int xq1 = int(q8_in[xbase + 2u + k_off + 1u]); \
+                int xq2 = int(q8_in[xbase + 2u + k_off + 2u]); \
+                int xq3 = int(q8_in[xbase + 2u + k_off + 3u]); \
+                int ia = dotPacked4x8EXT(int(qwa.x), xq0) + dotPacked4x8EXT(int(qwa.y), xq1) \
+                       + dotPacked4x8EXT(int(qwa.z), xq2) + dotPacked4x8EXT(int(qwa.w), xq3); \
+                int ib = dotPacked4x8EXT(int(qwb.x), xq0) + dotPacked4x8EXT(int(qwb.y), xq1) \
+                       + dotPacked4x8EXT(int(qwb.z), xq2) + dotPacked4x8EXT(int(qwb.w), xq3); \
+                (AA) += (d_wa * d_x) * float(ia); \
+                (AB) += (d_wb * d_x) * float(ib); \
+            }
+
+        STEP_TOK(0, a0, b0)
+        STEP_TOK(1, a1, b1)
+        STEP_TOK(2, a2, b2)
+        STEP_TOK(3, a3, b3)
+        STEP_TOK(4, a4, b4)
+        STEP_TOK(5, a5, b5)
+        STEP_TOK(6, a6, b6)
+        STEP_TOK(7, a7, b7)
+        STEP_TOK(8, a8, b8)
+    }
+
+    uint y_row = p.y_offset + p.row_offset + row0;
+
+    #define STORE_TOK(T, AA, AB) \
+        if ((T) < b_cnt) { \
+            float sga = subgroupAdd(AA); \
+            float sgb = subgroupAdd(AB); \
+            if (lx == 0u) { \
+                uint yi = (t0 + uint(T)) * p.y_stride + y_row; \
+                if (p.accum_y != 0u) { \
+                    y_out[yi] += sga; \
+                    if (has_r1) y_out[yi + 1u] += sgb; \
+                } else { \
+                    y_out[yi] = sga; \
+                    if (has_r1) y_out[yi + 1u] = sgb; \
+                } \
+            } \
+        }
+
+    STORE_TOK(0, a0, b0)
+    STORE_TOK(1, a1, b1)
+    STORE_TOK(2, a2, b2)
+    STORE_TOK(3, a3, b3)
+    STORE_TOK(4, a4, b4)
+    STORE_TOK(5, a5, b5)
+    STORE_TOK(6, a6, b6)
+    STORE_TOK(7, a7, b7)
+    STORE_TOK(8, a8, b8)
+}

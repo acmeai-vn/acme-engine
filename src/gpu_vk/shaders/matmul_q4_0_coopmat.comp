@@ -1,0 +1,167 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+// Prefill GEMM Q4_0 (20B = 5 u32 / 32) dung VK_KHR_cooperative_matrix 16x16x16 (BK=64).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint in_dim;
+    uint out_dim;
+    uint row_offset;
+    uint batch;
+    uint x_offset;
+    uint y_offset;
+    uint y_stride;
+    uint pad0;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uint w_raw[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x_buf[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y_out[]; };
+
+shared float16_t smem_a[64 * 72];
+shared float16_t smem_b[64 * 72];
+shared float smem_c[4 * 256];
+
+void main() {
+    uint bn0 = gl_WorkGroupID.x * 64u;
+    uint bm0 = gl_WorkGroupID.y * 64u;
+    if (bn0 >= p.out_dim || bm0 >= p.batch) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint n_blocks = p.in_dim >> 5u;
+    uint rem = n_blocks & 7u;
+    uint row_words = (n_blocks >> 3u) * 36u + ((rem != 0u) ? (4u + rem * 4u) : 0u);
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint sg_id = gl_SubgroupID;
+    uint sg_m = (sg_id >> 1u) * 32u;
+    uint sg_n = (sg_id & 1u) * 32u;
+    uint row_in_pass = tid >> 3u;
+    uint k8 = tid & 7u;
+    uint ks = k8 << 2u;
+    uint w_off = k8 & 3u;
+
+    for (uint blk = 0u; blk < n_blocks; blk += 2u) {
+        uint k_base = blk << 5u;
+        bool has_b1 = (blk + 1u) < n_blocks;
+
+        for (uint pass = 0u; pass < 4u; pass++) {
+            uint r_loc = pass * 16u + row_in_pass;
+            uint gm = bm0 + r_loc;
+            uint sm_row = r_loc * 72u;
+
+            if (gm < p.batch) {
+                uint gx0 = p.x_offset + gm * p.in_dim + k_base + ks;
+                smem_a[sm_row + ks + 0u] = float16_t(clamp(x_buf[gx0 + 0u], -65504.0, 65504.0));
+                smem_a[sm_row + ks + 1u] = float16_t(clamp(x_buf[gx0 + 1u], -65504.0, 65504.0));
+                smem_a[sm_row + ks + 2u] = float16_t(clamp(x_buf[gx0 + 2u], -65504.0, 65504.0));
+                smem_a[sm_row + ks + 3u] = float16_t(clamp(x_buf[gx0 + 3u], -65504.0, 65504.0));
+                if (has_b1) {
+                    uint gx1 = gx0 + 32u;
+                    smem_a[sm_row + 32u + ks + 0u] = float16_t(clamp(x_buf[gx1 + 0u], -65504.0, 65504.0));
+                    smem_a[sm_row + 32u + ks + 1u] = float16_t(clamp(x_buf[gx1 + 1u], -65504.0, 65504.0));
+                    smem_a[sm_row + 32u + ks + 2u] = float16_t(clamp(x_buf[gx1 + 2u], -65504.0, 65504.0));
+                    smem_a[sm_row + 32u + ks + 3u] = float16_t(clamp(x_buf[gx1 + 3u], -65504.0, 65504.0));
+                } else {
+                    smem_a[sm_row + 32u + ks + 0u] = float16_t(0.0);
+                    smem_a[sm_row + 32u + ks + 1u] = float16_t(0.0);
+                    smem_a[sm_row + 32u + ks + 2u] = float16_t(0.0);
+                    smem_a[sm_row + 32u + ks + 3u] = float16_t(0.0);
+                }
+            } else {
+                smem_a[sm_row + ks + 0u] = float16_t(0.0);
+                smem_a[sm_row + ks + 1u] = float16_t(0.0);
+                smem_a[sm_row + ks + 2u] = float16_t(0.0);
+                smem_a[sm_row + ks + 3u] = float16_t(0.0);
+                smem_a[sm_row + 32u + ks + 0u] = float16_t(0.0);
+                smem_a[sm_row + 32u + ks + 1u] = float16_t(0.0);
+                smem_a[sm_row + 32u + ks + 2u] = float16_t(0.0);
+                smem_a[sm_row + 32u + ks + 3u] = float16_t(0.0);
+            }
+
+            uint gn = bn0 + r_loc;
+            if (gn < p.out_dim) {
+                uint sub0 = blk & 7u;
+                uint gbase0 = gn * row_words + (blk >> 3u) * 36u;
+                vec2 d01 = unpackHalf2x16(w_raw[gbase0 + (sub0 >> 1u)]);
+                float d0 = d01.x;
+                uint qw0 = w_raw[gbase0 + 4u + sub0 * 4u + w_off];
+                uint nibs0 = (k8 < 4u) ? (qw0 & 0x0F0F0F0Fu) : ((qw0 >> 4u) & 0x0F0F0F0Fu);
+                smem_b[sm_row + ks + 0u] = float16_t((float(nibs0 & 0xFFu) - 8.0) * d0);
+                smem_b[sm_row + ks + 1u] = float16_t((float((nibs0 >> 8u) & 0xFFu) - 8.0) * d0);
+                smem_b[sm_row + ks + 2u] = float16_t((float((nibs0 >> 16u) & 0xFFu) - 8.0) * d0);
+                smem_b[sm_row + ks + 3u] = float16_t((float((nibs0 >> 24u) & 0xFFu) - 8.0) * d0);
+
+                if (has_b1) {
+                    float d1 = d01.y;
+                    uint qw1 = w_raw[gbase0 + 4u + (sub0 + 1u) * 4u + w_off];
+                    uint nibs1 = (k8 < 4u) ? (qw1 & 0x0F0F0F0Fu) : ((qw1 >> 4u) & 0x0F0F0F0Fu);
+                    smem_b[sm_row + 32u + ks + 0u] = float16_t((float(nibs1 & 0xFFu) - 8.0) * d1);
+                    smem_b[sm_row + 32u + ks + 1u] = float16_t((float((nibs1 >> 8u) & 0xFFu) - 8.0) * d1);
+                    smem_b[sm_row + 32u + ks + 2u] = float16_t((float((nibs1 >> 16u) & 0xFFu) - 8.0) * d1);
+                    smem_b[sm_row + 32u + ks + 3u] = float16_t((float((nibs1 >> 24u) & 0xFFu) - 8.0) * d1);
+                } else {
+                    smem_b[sm_row + 32u + ks + 0u] = float16_t(0.0);
+                    smem_b[sm_row + 32u + ks + 1u] = float16_t(0.0);
+                    smem_b[sm_row + 32u + ks + 2u] = float16_t(0.0);
+                    smem_b[sm_row + 32u + ks + 3u] = float16_t(0.0);
+                }
+            } else {
+                smem_b[sm_row + ks + 0u] = float16_t(0.0);
+                smem_b[sm_row + ks + 1u] = float16_t(0.0);
+                smem_b[sm_row + ks + 2u] = float16_t(0.0);
+                smem_b[sm_row + ks + 3u] = float16_t(0.0);
+                smem_b[sm_row + 32u + ks + 0u] = float16_t(0.0);
+                smem_b[sm_row + 32u + ks + 1u] = float16_t(0.0);
+                smem_b[sm_row + 32u + ks + 2u] = float16_t(0.0);
+                smem_b[sm_row + 32u + ks + 3u] = float16_t(0.0);
+            }
+        }
+        barrier();
+
+        for (uint k_step = 0u; k_step < 64u; k_step += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+            coopMatLoad(a0, smem_a, (sg_m + 0u) * 72u + k_step, 72u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, smem_a, (sg_m + 16u) * 72u + k_step, 72u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, smem_b, (sg_n + 0u) * 72u + k_step, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, smem_b, (sg_n + 16u) * 72u + k_step, 72u, gl_CooperativeMatrixLayoutColumnMajor);
+            acc00 = coopMatMulAdd(a0, b0, acc00);
+            acc01 = coopMatMulAdd(a0, b1, acc01);
+            acc10 = coopMatMulAdd(a1, b0, acc10);
+            acc11 = coopMatMulAdd(a1, b1, acc11);
+        }
+        barrier();
+    }
+
+    uint c_base = sg_id * 256u;
+    uint lane = gl_SubgroupInvocationID;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> tiles[4] = { acc00, acc01, acc10, acc11 };
+    for (uint t = 0u; t < 4u; t++) {
+        uint tm = bm0 + sg_m + (t >> 1u) * 16u;
+        uint tn = bn0 + sg_n + (t & 1u) * 16u;
+        coopMatStore(tiles[t], smem_c, c_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupBarrier();
+        for (uint e = lane; e < 256u; e += 32u) {
+            uint lm = e >> 4u;
+            uint ln = e & 15u;
+            uint gm = tm + lm;
+            uint gn = tn + ln;
+            if (gm < p.batch && gn < p.out_dim) {
+                y_out[p.y_offset + gm * p.y_stride + p.row_offset + gn] = smem_c[c_base + e];
+            }
+        }
+        subgroupBarrier();
+    }
+}

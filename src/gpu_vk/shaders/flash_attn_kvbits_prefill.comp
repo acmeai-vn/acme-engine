@@ -1,0 +1,239 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Absorbed Latent Flash-Attention KVBits Prefill (v0.8.2):
+// 4 query tok / WG chia se cung kvh + coalesced f16x2 d_k_t/d_v_t + uvec4 KV + dp4a.
+// Luoi: (div_ceil(batch, 4), n_kv_heads, 1), local_size = (32, 4, 1).
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint layer;
+    uint start_pos;
+    uint batch;
+    uint n_ctx;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint rank;
+    uint scale_bits;
+    uint q_stride;
+    uint flags; // bit 0: ghi f16x2 vao out_u32 (cho Wo CoopMat)
+    uint pad0;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float q_buf[]; };
+layout(set = 0, binding = 1) readonly buffer DKT { uint d_k_t[]; }; // f16x2 [H_kv, r, hd/2]
+layout(set = 0, binding = 2) readonly buffer DVT { uint d_v_t[]; }; // f16x2 [H_kv, r, hd/2]
+layout(set = 0, binding = 3) readonly buffer KvKQ4 { uvec4 kv_k_q4_v4[]; };
+layout(set = 0, binding = 4) readonly buffer KvVQ4 { uvec4 kv_v_q4_v4[]; };
+layout(set = 0, binding = 5) readonly buffer KvKS { uint kv_k_s[]; };
+layout(set = 0, binding = 6) readonly buffer KvVS { uint kv_v_s[]; };
+layout(set = 0, binding = 7) buffer OutBuf { uint out_u32[]; };
+
+// Per-wave LDS (< 14 KB total) xu ly 2 Q-head/dot -> quet KV 1 lan cho GQA=2.
+shared float s_qlat[4][256];
+shared uint s_q_i8[4][2][64];
+shared int s_q_bsum4[4][2][64];
+shared float s_q_dq[4][2][8];
+shared float s_out[4][256];
+
+int round_away(float v) {
+    return v >= 0.0 ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
+}
+
+uint pick_uvec4(uvec4 v, uint idx) {
+    return (idx == 0u) ? v.x : ((idx == 1u) ? v.y : ((idx == 2u) ? v.z : v.w));
+}
+
+float decode_v_from_uvec4(uvec4 vw, float sc, uint lane) {
+    uint j = lane & 15u;
+    bool hi = lane >= 16u;
+    uint w = pick_uvec4(vw, j >> 2u);
+    uint byte_val = (w >> ((j & 3u) * 8u)) & 0xFFu;
+    int q = int(hi ? (byte_val >> 4u) : (byte_val & 0x0Fu)) - 8;
+    return float(q) * sc;
+}
+
+void project_and_store_out(uint sg, uint lx, uint tok, uint qh, uint qw, uint hd, uint r, uint dv_base_w) {
+    uint hd2 = hd >> 1u;
+    uint out_base = tok * qw + qh * hd;
+    if ((p.flags & 1u) != 0u) {
+        for (uint d2 = lx; d2 < hd2; d2 += 32u) {
+            float a0 = 0.0;
+            float a1 = 0.0;
+            for (uint ri = 0u; ri < r; ri++) {
+                float ov = s_qlat[sg][ri];
+                vec2 dv = unpackHalf2x16(d_v_t[dv_base_w + ri * hd2 + d2]);
+                a0 += dv.x * ov;
+                a1 += dv.y * ov;
+            }
+            vec2 pr = clamp(vec2(a0, a1), vec2(-65504.0), vec2(65504.0));
+            out_u32[(out_base >> 1u) + d2] = packHalf2x16(pr);
+        }
+    } else {
+        for (uint d2 = lx; d2 < hd2; d2 += 32u) {
+            float a0 = 0.0;
+            float a1 = 0.0;
+            for (uint ri = 0u; ri < r; ri++) {
+                float ov = s_qlat[sg][ri];
+                vec2 dv = unpackHalf2x16(d_v_t[dv_base_w + ri * hd2 + d2]);
+                a0 += dv.x * ov;
+                a1 += dv.y * ov;
+            }
+            uint d = d2 << 1u;
+            out_u32[out_base + d] = floatBitsToUint(a0);
+            out_u32[out_base + d + 1u] = floatBitsToUint(a1);
+        }
+    }
+}
+
+void main() {
+    uint sg = gl_LocalInvocationID.y;
+    uint lx = gl_LocalInvocationID.x;
+    uint tok = gl_WorkGroupID.x * 4u + sg;
+    uint kvh = gl_WorkGroupID.y;
+    uint r = p.rank;
+    uint hd = p.head_dim;
+    uint group_sz = p.n_heads / max(p.n_kv_heads, 1u);
+    if (tok >= p.batch || kvh >= p.n_kv_heads || r > 256u) {
+        return;
+    }
+
+    uint qw = p.n_heads * hd;
+    uint q_stride = (p.q_stride != 0u) ? p.q_stride : qw;
+    uint hd2 = hd >> 1u;
+    uint dk_base_w = kvh * r * hd2;
+    uint qh_base = kvh * group_sz;
+    float attn_scale = uintBitsToFloat(p.scale_bits);
+    uint n_kv = p.start_pos + tok + 1u;
+
+    uint n_grp = r >> 5u;
+    uint n_words_q = n_grp * 8u;
+    uint s_words = (n_grp + 1u) >> 1u;
+    uint layer_v4_base = p.layer * p.n_ctx * n_grp;
+    uint layer_s_base = p.layer * p.n_ctx * s_words;
+    uint n_steps = n_grp;
+
+    for (uint g_base = 0u; g_base < group_sz; g_base += 2u) {
+        uint g_cnt = min(2u, group_sz - g_base);
+        // 1) Chieu q_lat & luong tu hoa int8 cho g_cnt head (1 hoac 2)
+        for (uint gi = 0u; gi < g_cnt; gi++) {
+            uint q_base = tok * q_stride + (qh_base + g_base + gi) * hd;
+            for (uint ri = 0u; ri < r; ri++) {
+                uint row_w = dk_base_w + ri * hd2;
+                float acc = 0.0;
+                for (uint d2 = lx; d2 < hd2; d2 += 32u) {
+                    vec2 dv = unpackHalf2x16(d_k_t[row_w + d2]);
+                    uint d = d2 << 1u;
+                    acc += dv.x * q_buf[q_base + d] + dv.y * q_buf[q_base + d + 1u];
+                }
+                float val = subgroupAdd(acc);
+                if (lx == 0u) {
+                    s_qlat[sg][ri] = val * attn_scale;
+                }
+            }
+            subgroupBarrier();
+            for (uint grp = 0u; grp < n_grp; grp++) {
+                float v = s_qlat[sg][grp * 32u + lx];
+                float amax = subgroupMax(abs(v));
+                float d_q = amax / 127.0;
+                float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+                int qv = (amax > 0.0) ? clamp(round_away(v * inv_d), -127, 127) : 0;
+                s_out[sg][grp * 32u + lx] = float(qv);
+                if (lx == 0u) {
+                    s_q_dq[sg][gi][grp] = d_q;
+                }
+                subgroupBarrier();
+                if (lx < 8u) {
+                    uint hi = lx >> 2u;
+                    uint w = lx & 3u;
+                    uint bi = grp * 32u + hi * 16u + w * 4u;
+                    int q0 = int(s_out[sg][bi + 0u]);
+                    int q1 = int(s_out[sg][bi + 1u]);
+                    int q2 = int(s_out[sg][bi + 2u]);
+                    int q3 = int(s_out[sg][bi + 3u]);
+                    uint packed = (uint(q0) & 0xFFu)
+                                | ((uint(q1) & 0xFFu) << 8u)
+                                | ((uint(q2) & 0xFFu) << 16u)
+                                | ((uint(q3) & 0xFFu) << 24u);
+                    uint k_idx = grp * 8u + lx;
+                    s_q_i8[sg][gi][k_idx] = packed;
+                    s_q_bsum4[sg][gi][k_idx] = q0 + q1 + q2 + q3;
+                }
+                subgroupBarrier();
+            }
+        }
+
+        // 2) Quet KV 1 lan cho cap head (g_cnt == 1 hoac 2)
+        float o0[8]; float o1[8];
+        for (uint s = 0u; s < n_steps; s++) { o0[s] = 0.0; o1[s] = 0.0; }
+        float m0 = -3.402823466e+38; float m1 = -3.402823466e+38;
+        float l0 = 0.0; float l1 = 0.0;
+
+        for (uint t = 0u; t < n_kv; t++) {
+            uint tok_v4 = layer_v4_base + t * n_grp;
+            uint s_off = layer_s_base + t * s_words;
+            float d0 = 0.0; float d1 = 0.0;
+            for (uint k_idx = lx; k_idx < n_words_q; k_idx += 32u) {
+                uint grp = k_idx >> 3u;
+                uint hi = (k_idx >> 2u) & 1u;
+                uint w = k_idx & 3u;
+                uint kw = pick_uvec4(kv_k_q4_v4[tok_v4 + grp], w);
+                int knib = int((kw >> (hi * 4u)) & 0x0F0F0F0Fu);
+                vec2 sk = unpackHalf2x16(kv_k_s[s_off + (grp >> 1u)]);
+                float sc_k = ((grp & 1u) == 0u) ? sk.x : sk.y;
+                d0 += (s_q_dq[sg][0][grp] * sc_k) * float(dotPacked4x8EXT(knib, int(s_q_i8[sg][0][k_idx])) - 8 * s_q_bsum4[sg][0][k_idx]);
+                if (g_cnt > 1u) {
+                    d1 += (s_q_dq[sg][1][grp] * sc_k) * float(dotPacked4x8EXT(knib, int(s_q_i8[sg][1][k_idx])) - 8 * s_q_bsum4[sg][1][k_idx]);
+                }
+            }
+            float sc0 = subgroupAdd(d0);
+            float mn0 = max(m0, sc0);
+            float al0 = (l0 == 0.0) ? 0.0 : exp(m0 - mn0);
+            float pr0 = exp(sc0 - mn0);
+            m0 = mn0; l0 = l0 * al0 + pr0;
+
+            float al1 = 0.0; float pr1 = 0.0;
+            if (g_cnt > 1u) {
+                float sc1 = subgroupAdd(d1);
+                float mn1 = max(m1, sc1);
+                al1 = (l1 == 0.0) ? 0.0 : exp(m1 - mn1);
+                pr1 = exp(sc1 - mn1);
+                m1 = mn1; l1 = l1 * al1 + pr1;
+            }
+
+            for (uint s = 0u; s < n_steps; s++) {
+                uvec4 vw = kv_v_q4_v4[tok_v4 + s];
+                vec2 sv = unpackHalf2x16(kv_v_s[s_off + (s >> 1u)]);
+                float sc_v = ((s & 1u) == 0u) ? sv.x : sv.y;
+                float vv = decode_v_from_uvec4(vw, sc_v, lx);
+                o0[s] = o0[s] * al0 + pr0 * vv;
+                if (g_cnt > 1u) {
+                    o1[s] = o1[s] * al1 + pr1 * vv;
+                }
+            }
+        }
+
+        // 3) Chieu coalesced d_v_t -> out_u32
+        float inv0 = (l0 > 0.0) ? (1.0 / l0) : 0.0;
+        for (uint s = 0u; s < n_steps; s++) {
+            s_qlat[sg][s * 32u + lx] = o0[s] * inv0;
+        }
+        subgroupBarrier();
+        project_and_store_out(sg, lx, tok, qh_base + g_base, qw, hd, r, dk_base_w);
+        subgroupBarrier();
+
+        if (g_cnt > 1u) {
+            float inv1 = (l1 > 0.0) ? (1.0 / l1) : 0.0;
+            for (uint s = 0u; s < n_steps; s++) {
+                s_qlat[sg][s * 32u + lx] = o1[s] * inv1;
+            }
+            subgroupBarrier();
+            project_and_store_out(sg, lx, tok, qh_base + g_base + 1u, qw, hd, r, dk_base_w);
+            subgroupBarrier();
+        }
+    }
+}

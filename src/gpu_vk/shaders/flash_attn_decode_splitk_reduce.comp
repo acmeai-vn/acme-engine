@@ -1,0 +1,171 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Split-K Flash-Attention Decode pha 2 (Wave32, ho tro ghi thang Q8_1 neu pad2 & 2 != 0): luoi (n_heads, 1, 1).
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint layer;
+    uint start_pos;
+    uint n_tok;
+    uint n_ctx;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint kv_type;
+    float scale;
+    uint pad0;
+    uint pad1; // split_count
+    uint pad2; // bit 1 (2u): xuat Q8_1 truc tiep vao q8_out
+} p;
+
+layout(set = 0, binding = 0) buffer Q8OutBuf { uint q8_out[]; };
+layout(set = 0, binding = 1) readonly buffer KvK { uint kv_k[]; };
+layout(set = 0, binding = 2) readonly buffer KvV { uint kv_v[]; };
+layout(set = 0, binding = 3) readonly buffer KvKs { float kv_ks[]; };
+layout(set = 0, binding = 4) readonly buffer KvVs { float kv_vs[]; };
+layout(set = 0, binding = 5) readonly buffer SplitMeta { float split_meta[]; };
+layout(set = 0, binding = 6) readonly buffer SplitOut { float split_out[]; };
+layout(set = 0, binding = 7) buffer OutBuf { float out_buf[]; };
+
+shared float s_val[32];
+shared int s_q[32];
+
+int round_away(float v) {
+    return v >= 0.0 ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
+}
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint split_count = p.pad1;
+    if (head >= p.n_heads) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+
+    float m_s[8];
+    float l_s[8];
+    float m_global = -1e30;
+    for (uint s = 0u; s < split_count; s++) {
+        uint mb = (head * 8u + s) * 2u;
+        float ms = split_meta[mb];
+        float ls = split_meta[mb + 1u];
+        m_s[s] = ms;
+        l_s[s] = ls;
+        if (ls > 0.0) {
+            m_global = max(m_global, ms);
+        }
+    }
+
+    float w_s[8];
+    float l_global = 0.0;
+    for (uint s = 0u; s < split_count; s++) {
+        if (l_s[s] > 0.0) {
+            float w = exp(m_s[s] - m_global);
+            w_s[s] = w;
+            l_global += l_s[s] * w;
+        } else {
+            w_s[s] = 0.0;
+        }
+    }
+    float inv_l = (l_global > 0.0) ? (1.0 / l_global) : 0.0;
+
+    bool write_q8 = (p.pad2 & 2u) != 0u && (p.head_dim & 31u) == 0u;
+    if (write_q8 && gl_SubgroupSize == 32u) {
+        for (uint d_base = 0u; d_base < p.head_dim; d_base += 32u) {
+            uint d = d_base + tid;
+            float sum_d = 0.0;
+            for (uint s = 0u; s < split_count; s++) {
+                if (w_s[s] > 0.0) {
+                    sum_d += w_s[s] * split_out[(head * 8u + s) * p.head_dim + d];
+                }
+            }
+            float val = sum_d * inv_l;
+            float amax = subgroupMax(abs(val));
+            float d_x = amax / 127.0;
+            float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+            int qv = clamp(round_away(val * inv_d), -127, 127);
+            s_q[tid] = qv;
+            int bsum_lo = subgroupAdd((tid < 16u) ? qv : 0);
+            int bsum_hi = subgroupAdd((tid >= 16u) ? qv : 0);
+            subgroupBarrier();
+
+            uint blk_off = ((head * p.head_dim + d_base) >> 5u) * 10u;
+            if (tid < 8u) {
+                uint b0 = uint(s_q[tid * 4u + 0u]) & 0xFFu;
+                uint b1 = uint(s_q[tid * 4u + 1u]) & 0xFFu;
+                uint b2 = uint(s_q[tid * 4u + 2u]) & 0xFFu;
+                uint b3 = uint(s_q[tid * 4u + 3u]) & 0xFFu;
+                q8_out[blk_off + 2u + tid] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+            }
+            if (tid == 0u) {
+                q8_out[blk_off + 0u] = floatBitsToUint(d_x);
+                q8_out[blk_off + 1u] = (uint(bsum_lo) & 0xFFFFu) | ((uint(bsum_hi) & 0xFFFFu) << 16u);
+            }
+            subgroupBarrier();
+        }
+        return;
+    }
+
+    if (write_q8) {
+        for (uint d_base = 0u; d_base < p.head_dim; d_base += 32u) {
+            uint d = d_base + tid;
+            float sum_d = 0.0;
+            for (uint s = 0u; s < split_count; s++) {
+                if (w_s[s] > 0.0) {
+                    sum_d += w_s[s] * split_out[(head * 8u + s) * p.head_dim + d];
+                }
+            }
+            float val = sum_d * inv_l;
+            s_val[tid] = abs(val);
+            barrier();
+            for (uint st = 16u; st > 0u; st >>= 1u) {
+                if (tid < st) s_val[tid] = max(s_val[tid], s_val[tid + st]);
+                barrier();
+            }
+            float amax = s_val[0];
+            float d_x = amax / 127.0;
+            float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+            s_q[tid] = clamp(round_away(val * inv_d), -127, 127);
+            barrier();
+            uint blk_off = ((head * p.head_dim + d_base) >> 5u) * 10u;
+            if (tid < 8u) {
+                uint b0 = uint(s_q[tid * 4u + 0u]) & 0xFFu;
+                uint b1 = uint(s_q[tid * 4u + 1u]) & 0xFFu;
+                uint b2 = uint(s_q[tid * 4u + 2u]) & 0xFFu;
+                uint b3 = uint(s_q[tid * 4u + 3u]) & 0xFFu;
+                q8_out[blk_off + 2u + tid] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+            }
+            barrier();
+            if (tid < 8u) s_q[tid] += s_q[tid + 8u];
+            else if (tid >= 16u && tid < 24u) s_q[tid] += s_q[tid + 8u];
+            barrier();
+            if (tid < 4u) s_q[tid] += s_q[tid + 4u];
+            else if (tid >= 16u && tid < 20u) s_q[tid] += s_q[tid + 4u];
+            barrier();
+            if (tid < 2u) s_q[tid] += s_q[tid + 2u];
+            else if (tid >= 16u && tid < 18u) s_q[tid] += s_q[tid + 2u];
+            barrier();
+            if (tid == 0u) {
+                int bsum_lo = s_q[0] + s_q[1];
+                int bsum_hi = s_q[16] + s_q[17];
+                q8_out[blk_off + 0u] = floatBitsToUint(d_x);
+                q8_out[blk_off + 1u] = (uint(bsum_lo) & 0xFFFFu) | ((uint(bsum_hi) & 0xFFFFu) << 16u);
+            }
+            barrier();
+        }
+        return;
+    }
+
+    for (uint d = tid; d < p.head_dim; d += 32u) {
+        float sum_d = 0.0;
+        for (uint s = 0u; s < split_count; s++) {
+            if (w_s[s] > 0.0) {
+                sum_d += w_s[s] * split_out[(head * 8u + s) * p.head_dim + d];
+            }
+        }
+        out_buf[head * p.head_dim + d] = sum_d * inv_l;
+    }
+}

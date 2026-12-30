@@ -1,0 +1,125 @@
+#version 450
+
+// Ghi lo K, V vao VkKvCache o dinh dang F32 (0), F16 (1), hoac sub-group Q8_G (2).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint layer;
+    uint start_pos;
+    uint n_tok;
+    uint n_ctx;
+    uint n_kv_heads;
+    uint head_dim;
+    uint kv_type;
+    uint pad;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer KIn { float k_in[]; };
+layout(set = 0, binding = 1) readonly buffer VIn { float v_in[]; };
+layout(set = 0, binding = 2) buffer KvK { uint kv_k[]; };
+layout(set = 0, binding = 3) buffer KvV { uint kv_v[]; };
+layout(set = 0, binding = 4) buffer KvKs { float kv_ks[]; };
+layout(set = 0, binding = 5) buffer KvVs { float kv_vs[]; };
+
+shared float inv_k_arr[16];
+shared float inv_v_arr[16];
+
+int round_away(float v) {
+    return v >= 0.0 ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
+}
+
+uint q8_group_size(uint hd) {
+    if (hd >= 32u && (hd & 31u) == 0u) {
+        return 32u;
+    }
+    if (hd >= 16u && (hd & 15u) == 0u) {
+        return 16u;
+    }
+    return max(hd, 1u);
+}
+
+void main() {
+    uint pair = gl_WorkGroupID.x;
+    if (pair >= p.n_tok * p.n_kv_heads) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint tok = pair / p.n_kv_heads;
+    uint h = pair % p.n_kv_heads;
+    uint pos = p.start_pos + tok;
+
+    uint kv_width = p.n_kv_heads * p.head_dim;
+    uint kv_ty = p.kv_type & 3u;
+    bool v_fused = (p.kv_type & 4u) != 0u;
+    uint k_in_base = tok * kv_width + h * p.head_dim;
+    uint v_in_base = k_in_base;
+    if (p.pad > 0u) {
+        uint k_stride = p.pad & 0xFFFFu;
+        uint k_off = p.pad >> 16u;
+        k_in_base = tok * k_stride + k_off + h * p.head_dim;
+        if (v_fused) {
+            v_in_base = tok * k_stride + k_off + kv_width + h * p.head_dim;
+        }
+    }
+    uint dst_elem = (p.layer * p.n_ctx + pos) * kv_width + h * p.head_dim;
+
+    if (kv_ty == 0u) {
+        for (uint i = tid; i < p.head_dim; i += 64u) {
+            kv_k[dst_elem + i] = floatBitsToUint(k_in[k_in_base + i]);
+            kv_v[dst_elem + i] = floatBitsToUint(v_in[v_in_base + i]);
+        }
+    } else if (kv_ty == 1u) {
+        uint half_hd = p.head_dim >> 1u;
+        uint dst_w = dst_elem >> 1u;
+        for (uint w = tid; w < half_hd; w += 64u) {
+            uint ko = k_in_base + (w << 1u);
+            uint vo = v_in_base + (w << 1u);
+            kv_k[dst_w + w] = packHalf2x16(clamp(vec2(k_in[ko], k_in[ko + 1u]), vec2(-65504.0), vec2(65504.0)));
+            kv_v[dst_w + w] = packHalf2x16(clamp(vec2(v_in[vo], v_in[vo + 1u]), vec2(-65504.0), vec2(65504.0)));
+        }
+    } else {
+        uint gs = q8_group_size(p.head_dim);
+        uint n_grp = p.head_dim / gs;
+        uint g_count = min(n_grp, 16u);
+        if (tid < g_count) {
+            uint kg_off = k_in_base + tid * gs;
+            uint vg_off = v_in_base + tid * gs;
+            float amax_k = 0.0;
+            float amax_v = 0.0;
+            for (uint i = 0u; i < gs; i++) {
+                amax_k = max(amax_k, abs(k_in[kg_off + i]));
+                amax_v = max(amax_v, abs(v_in[vg_off + i]));
+            }
+            float sc_k = amax_k / 127.0;
+            float sc_v = amax_v / 127.0;
+            uint s_idx = ((p.layer * p.n_ctx + pos) * p.n_kv_heads + h) * g_count + tid;
+            kv_ks[s_idx] = sc_k;
+            kv_vs[s_idx] = sc_v;
+            inv_k_arr[tid] = (sc_k != 0.0) ? (1.0 / sc_k) : 0.0;
+            inv_v_arr[tid] = (sc_v != 0.0) ? (1.0 / sc_v) : 0.0;
+        }
+        barrier();
+
+        uint q_words = p.head_dim >> 2u;
+        uint dst_w = dst_elem >> 2u;
+        for (uint w = tid; w < q_words; w += 64u) {
+            uint elem_off = w << 2u;
+            uint grp = min(elem_off / gs, g_count - 1u);
+            float inv_k = inv_k_arr[grp];
+            float inv_v = inv_v_arr[grp];
+            uint ko = k_in_base + elem_off;
+            uint vo = v_in_base + elem_off;
+            uint pk = 0u;
+            uint pv = 0u;
+            for (uint b = 0u; b < 4u; b++) {
+                int qk = clamp(round_away(k_in[ko + b] * inv_k), -127, 127);
+                int qv = clamp(round_away(v_in[vo + b] * inv_v), -127, 127);
+                pk |= (uint(qk) & 0xFFu) << (b * 8u);
+                pv |= (uint(qv) & 0xFFu) << (b * 8u);
+            }
+            kv_k[dst_w + w] = pk;
+            kv_v[dst_w + w] = pv;
+        }
+    }
+}

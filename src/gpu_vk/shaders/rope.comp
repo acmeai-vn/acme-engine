@@ -1,0 +1,45 @@
+#version 450
+
+// RoPE doc lap (NEOX half-split hoac interleaved) cho vector Q/K.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint n_heads;
+    uint head_dim;
+    uint rope_dim;
+    uint stride;
+    uint base_off;
+    uint layout_kind;
+    int start_pos;
+    float rope_theta;
+} p;
+
+layout(set = 0, binding = 0) buffer Buf { float buf[]; };
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= p.n_tok * p.n_heads) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint tok = r / p.n_heads;
+    uint h = r % p.n_heads;
+    uint head_base = tok * p.stride + p.base_off + h * p.head_dim;
+    uint half_rope = p.rope_dim >> 1u;
+    int pos = p.start_pos + int(tok);
+
+    for (uint pair_idx = tid; pair_idx < half_rope; pair_idx += 64u) {
+        float freq_exp = -2.0 * float(pair_idx) / float(p.rope_dim);
+        float angle = float(pos) * exp(freq_exp * log(p.rope_theta));
+        float c = cos(angle);
+        float s = sin(angle);
+        uint i0 = (p.layout_kind != 0u) ? (pair_idx << 1u) : pair_idx;
+        uint i1 = (p.layout_kind != 0u) ? (i0 + 1u) : (pair_idx + half_rope);
+        float x0 = buf[head_base + i0];
+        float x1 = buf[head_base + i1];
+        buf[head_base + i0] = x0 * c - x1 * s;
+        buf[head_base + i1] = x0 * s + x1 * c;
+    }
+}

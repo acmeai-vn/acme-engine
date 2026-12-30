@@ -1,0 +1,144 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Absorbed Latent Flash-Attention KVBits Decode Pass 2 (v0.8.2):
+// Gop Split-K -> chieu coalesced d_v_t (f16x2) -> xuat truc tiep Q8_1 neu (pad0 & 2) != 0.
+// Luoi: (n_heads, 1, 1), local_size = (32, 1, 1).
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint layer;
+    uint start_pos;
+    uint batch;
+    uint n_ctx;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint rank;
+    uint scale_bits;
+    uint q_stride;
+    uint flags; // split_count
+    uint pad0;  // bit 1 (2u): xuat truc tiep Q8_1 vao q8_out
+} p;
+
+layout(set = 0, binding = 0) buffer Q8OutBuf { uint q8_out[]; };
+layout(set = 0, binding = 1) readonly buffer DVT { uint d_v_t[]; }; // f16x2 [H_kv, r, hd/2]
+layout(set = 0, binding = 5) readonly buffer SplitMeta { float split_meta[]; };
+layout(set = 0, binding = 6) readonly buffer SplitOut { float split_out[]; };
+layout(set = 0, binding = 7) buffer OutBuf { uint out_u32[]; };
+
+shared float s_olat[256];
+shared float s_out[256];
+shared int s_q[32];
+
+int round_away(float v) {
+    return v >= 0.0 ? int(floor(v + 0.5)) : -int(floor(-v + 0.5));
+}
+
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    uint split_count = max(p.flags, 1u);
+    uint r = p.rank;
+    uint hd = p.head_dim;
+    if (qh >= p.n_heads || r > 256u || hd > 256u) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    float m_s[8];
+    float l_s[8];
+    float m_global = -3.402823466e+38;
+    for (uint s = 0u; s < split_count; s++) {
+        uint mb = (qh * 8u + s) * 2u;
+        float ms = split_meta[mb];
+        float ls = split_meta[mb + 1u];
+        m_s[s] = ms;
+        l_s[s] = ls;
+        if (ls > 0.0) {
+            m_global = max(m_global, ms);
+        }
+    }
+
+    float w_s[8];
+    float l_global = 0.0;
+    for (uint s = 0u; s < split_count; s++) {
+        if (l_s[s] > 0.0) {
+            float w = exp(m_s[s] - m_global);
+            w_s[s] = w;
+            l_global += l_s[s] * w;
+        } else {
+            w_s[s] = 0.0;
+        }
+    }
+    float inv_l = (l_global > 0.0) ? (1.0 / l_global) : 0.0;
+
+    for (uint ri = tid; ri < r; ri += 32u) {
+        float acc = 0.0;
+        for (uint s = 0u; s < split_count; s++) {
+            if (w_s[s] > 0.0) {
+                acc += w_s[s] * split_out[(qh * 8u + s) * r + ri];
+            }
+        }
+        s_olat[ri] = acc * inv_l;
+    }
+    barrier();
+
+    // Chieu coalesced d_v_t (f16x2): 32 lane doc lien ke theo chieu head_dim.
+    uint gqa_group = p.n_heads / max(p.n_kv_heads, 1u);
+    uint kvh = qh / gqa_group;
+    uint hd2 = hd >> 1u;
+    uint dv_base_w = kvh * r * hd2;
+    bool write_q8 = (p.pad0 & 2u) != 0u && (hd & 31u) == 0u;
+
+    for (uint d2 = tid; d2 < hd2; d2 += 32u) {
+        float a0 = 0.0;
+        float a1 = 0.0;
+        for (uint ri = 0u; ri < r; ri++) {
+            float ov = s_olat[ri];
+            vec2 dv = unpackHalf2x16(d_v_t[dv_base_w + ri * hd2 + d2]);
+            a0 += dv.x * ov;
+            a1 += dv.y * ov;
+        }
+        uint d = d2 << 1u;
+        if (write_q8) {
+            s_out[d] = a0;
+            s_out[d + 1u] = a1;
+        } else {
+            out_u32[qh * hd + d] = floatBitsToUint(a0);
+            out_u32[qh * hd + d + 1u] = floatBitsToUint(a1);
+        }
+    }
+
+    if (!write_q8) {
+        return;
+    }
+    barrier();
+
+    for (uint d_base = 0u; d_base < hd; d_base += 32u) {
+        float val = s_out[d_base + tid];
+        float amax = subgroupMax(abs(val));
+        float d_x = amax / 127.0;
+        float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+        int qv = clamp(round_away(val * inv_d), -127, 127);
+        s_q[tid] = qv;
+        int bsum_lo = subgroupAdd((tid < 16u) ? qv : 0);
+        int bsum_hi = subgroupAdd((tid >= 16u) ? qv : 0);
+        subgroupBarrier();
+
+        uint blk_off = ((qh * hd + d_base) >> 5u) * 10u;
+        if (tid < 8u) {
+            uint b0 = uint(s_q[tid * 4u + 0u]) & 0xFFu;
+            uint b1 = uint(s_q[tid * 4u + 1u]) & 0xFFu;
+            uint b2 = uint(s_q[tid * 4u + 2u]) & 0xFFu;
+            uint b3 = uint(s_q[tid * 4u + 3u]) & 0xFFu;
+            q8_out[blk_off + 2u + tid] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+        if (tid == 0u) {
+            q8_out[blk_off + 0u] = floatBitsToUint(d_x);
+            q8_out[blk_off + 1u] = (uint(bsum_lo) & 0xFFFFu) | ((uint(bsum_hi) & 0xFFFFu) << 16u);
+        }
+        subgroupBarrier();
+    }
+}

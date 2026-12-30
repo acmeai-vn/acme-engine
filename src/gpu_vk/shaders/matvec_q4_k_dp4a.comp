@@ -1,0 +1,144 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Decode GEMV Q4_K (9 uvec4 / 256) x Q8_1 (uvec2):
+// Wave32 4-row/subgroup x 4 subgroups = 128 luong (16 rows/WG, ho tro pad0=1 MUL_MAT_ADD, branchless scale/min + pair-interleaved loads).
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint in_dim;
+    uint out_dim;
+    uint row_offset;
+    uint x_offset;
+    uint y_offset;
+    uint pad0; // != 0: cong don y_out += sg (MUL_MAT_ADD)
+    uint pad1;
+    uint pad2;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uvec4 w_v4[]; };
+layout(set = 0, binding = 1) readonly buffer Q8Buf { uvec2 q8_v2[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y_out[]; };
+
+int dot_q4k_row(uvec4 qw, uvec2 qx0_a, uvec2 qx0_b, uvec2 qx1_a, uvec2 qx1_b, out int i1) {
+    int i0 = dotPacked4x8EXT(int(qw.x & 0x0F0F0F0Fu), int(qx0_a.x))
+           + dotPacked4x8EXT(int(qw.y & 0x0F0F0F0Fu), int(qx0_a.y))
+           + dotPacked4x8EXT(int(qw.z & 0x0F0F0F0Fu), int(qx0_b.x))
+           + dotPacked4x8EXT(int(qw.w & 0x0F0F0F0Fu), int(qx0_b.y));
+    i1 = dotPacked4x8EXT(int((qw.x >> 4u) & 0x0F0F0F0Fu), int(qx1_a.x))
+       + dotPacked4x8EXT(int((qw.y >> 4u) & 0x0F0F0F0Fu), int(qx1_a.y))
+       + dotPacked4x8EXT(int((qw.z >> 4u) & 0x0F0F0F0Fu), int(qx1_b.x))
+       + dotPacked4x8EXT(int((qw.w >> 4u) & 0x0F0F0F0Fu), int(qx1_b.y));
+    return i0;
+}
+
+void main() {
+    uint wg_row_base = gl_WorkGroupID.x * 16u;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint row0 = wg_row_base + ly * 4u;
+    if (row0 >= p.out_dim) {
+        return;
+    }
+
+    uint nb = p.in_dim >> 8u;
+    uint row_v4 = nb * 9u;
+    uint sb_team = lx >> 3u;
+    uint tid = lx & 7u;
+    uint pair = tid >> 1u;
+    uint half16 = tid & 1u;
+    uint k4_pair = half16 * 2u;
+    uint sub0 = pair << 1u;
+    uint sub1 = sub0 + 1u;
+    bool high_pair = pair >= 2u;
+    uint sh0 = (sub0 & 3u) * 8u;
+    uint sh1 = (sub1 & 3u) * 8u;
+    uint q_v4_rel = 1u + pair * 2u + half16;
+
+    uint max_r = p.out_dim - 1u;
+    uint rb0 = min(row0 + 0u, max_r) * row_v4;
+    uint rb1 = min(row0 + 1u, max_r) * row_v4;
+    uint rb2 = min(row0 + 2u, max_r) * row_v4;
+    uint rb3 = min(row0 + 3u, max_r) * row_v4;
+    float acc0 = 0.0; float acc1 = 0.0; float acc2 = 0.0; float acc3 = 0.0;
+
+    for (uint sb = sb_team; sb < nb; sb += 4u) {
+        uint xbase0 = (p.x_offset >> 1u) + sb * 40u + sub0 * 5u;
+        uint xbase1 = xbase0 + 5u;
+        uvec2 xh0 = q8_v2[xbase0];
+        float d_x0 = uintBitsToFloat(xh0.x);
+        float bsum0 = float(bitfieldExtract(int(xh0.y), int(half16 * 16u), 16));
+        uvec2 qx0_a = q8_v2[xbase0 + 1u + k4_pair];
+        uvec2 qx0_b = q8_v2[xbase0 + 2u + k4_pair];
+
+        uvec2 xh1 = q8_v2[xbase1];
+        float d_x1 = uintBitsToFloat(xh1.x);
+        float bsum1 = float(bitfieldExtract(int(xh1.y), int(half16 * 16u), 16));
+        uvec2 qx1_a = q8_v2[xbase1 + 1u + k4_pair];
+        uvec2 qx1_b = q8_v2[xbase1 + 2u + k4_pair];
+
+        uint sb_v4 = sb * 9u;
+
+        #define ACCUM_PAIR(RB_A, RB_B, ACC_A, ACC_B) \
+            { \
+                uint wba = (RB_A) + sb_v4; \
+                uint wbb = (RB_B) + sb_v4; \
+                uvec4 ha = w_v4[wba]; \
+                uvec4 qwa = w_v4[wba + q_v4_rel]; \
+                uvec4 hb = w_v4[wbb]; \
+                uvec4 qwb = w_v4[wbb + q_v4_rel]; \
+                vec2 dma = unpackHalf2x16(ha.x); \
+                vec2 dmb = unpackHalf2x16(hb.x); \
+                uint s0a, m0a, s1a, m1a, s0b, m0b, s1b, m1b; \
+                if (!high_pair) { \
+                    s0a = (ha.y >> sh0) & 63u; m0a = (ha.z >> sh0) & 63u; \
+                    s1a = (ha.y >> sh1) & 63u; m1a = (ha.z >> sh1) & 63u; \
+                    s0b = (hb.y >> sh0) & 63u; m0b = (hb.z >> sh0) & 63u; \
+                    s1b = (hb.y >> sh1) & 63u; m1b = (hb.z >> sh1) & 63u; \
+                } else { \
+                    uint la0 = (ha.w >> sh0) & 0xFFu; uint la1 = (ha.w >> sh1) & 0xFFu; \
+                    s0a = (la0 & 0x0Fu) | (((ha.y >> (sh0 + 6u)) & 3u) << 4u); \
+                    m0a = (la0 >> 4u)   | (((ha.z >> (sh0 + 6u)) & 3u) << 4u); \
+                    s1a = (la1 & 0x0Fu) | (((ha.y >> (sh1 + 6u)) & 3u) << 4u); \
+                    m1a = (la1 >> 4u)   | (((ha.z >> (sh1 + 6u)) & 3u) << 4u); \
+                    uint lb0 = (hb.w >> sh0) & 0xFFu; uint lb1 = (hb.w >> sh1) & 0xFFu; \
+                    s0b = (lb0 & 0x0Fu) | (((hb.y >> (sh0 + 6u)) & 3u) << 4u); \
+                    m0b = (lb0 >> 4u)   | (((hb.z >> (sh0 + 6u)) & 3u) << 4u); \
+                    s1b = (lb1 & 0x0Fu) | (((hb.y >> (sh1 + 6u)) & 3u) << 4u); \
+                    m1b = (lb1 >> 4u)   | (((hb.z >> (sh1 + 6u)) & 3u) << 4u); \
+                } \
+                int i1a, i1b; \
+                int i0a = dot_q4k_row(qwa, qx0_a, qx0_b, qx1_a, qx1_b, i1a); \
+                int i0b = dot_q4k_row(qwb, qx0_a, qx0_b, qx1_a, qx1_b, i1b); \
+                (ACC_A) += d_x0 * (dma.x * float(s0a) * float(i0a) - dma.y * float(m0a) * bsum0) \
+                         + d_x1 * (dma.x * float(s1a) * float(i1a) - dma.y * float(m1a) * bsum1); \
+                (ACC_B) += d_x0 * (dmb.x * float(s0b) * float(i0b) - dmb.y * float(m0b) * bsum0) \
+                         + d_x1 * (dmb.x * float(s1b) * float(i1b) - dmb.y * float(m1b) * bsum1); \
+            }
+
+        ACCUM_PAIR(rb0, rb1, acc0, acc1);
+        ACCUM_PAIR(rb2, rb3, acc2, acc3);
+    }
+
+    float sg0 = subgroupAdd(acc0);
+    float sg1 = subgroupAdd(acc1);
+    float sg2 = subgroupAdd(acc2);
+    float sg3 = subgroupAdd(acc3);
+    if (lx == 0u) {
+        uint ybase = p.y_offset + p.row_offset + row0;
+        if (p.pad0 != 0u) {
+            y_out[ybase + 0u] += sg0;
+            if (row0 + 1u < p.out_dim) y_out[ybase + 1u] += sg1;
+            if (row0 + 2u < p.out_dim) y_out[ybase + 2u] += sg2;
+            if (row0 + 3u < p.out_dim) y_out[ybase + 3u] += sg3;
+        } else {
+            y_out[ybase + 0u] = sg0;
+            if (row0 + 1u < p.out_dim) y_out[ybase + 1u] = sg1;
+            if (row0 + 2u < p.out_dim) y_out[ybase + 2u] = sg2;
+            if (row0 + 3u < p.out_dim) y_out[ybase + 3u] = sg3;
+        }
+    }
+}

@@ -1,0 +1,189 @@
+#version 450
+
+// Giai ma truc tiep token embedding tu buffer trong so VRAM (`F32`, `F16`, `Q8_0_pair`, `Q4_0_pair`, `Q4_K`, `Q6_K`).
+// Luoi: (n_tok, 1, 1), moi workgroup 256 luong.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint dim;
+    uint vocab;
+    uint weight_type;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer TokIds { uint tok_ids[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint w_raw[]; };
+layout(set = 0, binding = 2) buffer OutX { float x_out[]; };
+
+const float IQ4_LUT[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+    1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0
+);
+
+uint byte_at(uint w, uint b) {
+    return (w >> (b * 8u)) & 0xFFu;
+}
+
+vec2 q4_k_scale_min(uint s0, uint s1, uint s2, uint j) {
+    uint sc;
+    uint mn;
+    if (j < 4u) {
+        sc = byte_at(s0, j) & 63u;
+        mn = byte_at(s1, j) & 63u;
+    } else {
+        uint lo_byte = byte_at(s2, j - 4u);
+        uint hi_sc = byte_at(s0, j - 4u) >> 6u;
+        uint hi_mn = byte_at(s1, j - 4u) >> 6u;
+        sc = (lo_byte & 0x0Fu) | (hi_sc << 4u);
+        mn = (lo_byte >> 4u) | (hi_mn << 4u);
+    }
+    return vec2(float(sc), float(mn));
+}
+
+void main() {
+    uint tok_i = gl_WorkGroupID.x;
+    if (tok_i >= p.n_tok) {
+        return;
+    }
+    uint row = tok_ids[tok_i];
+    uint tid = gl_LocalInvocationID.x;
+    uint dst_base = tok_i * p.dim;
+    if (row >= p.vocab) {
+        for (uint col = tid; col < p.dim; col += 256u) {
+            x_out[dst_base + col] = 0.0;
+        }
+        return;
+    }
+
+    if (p.weight_type == 0u) {
+        uint src_base = row * p.dim;
+        for (uint col = tid; col < p.dim; col += 256u) {
+            x_out[dst_base + col] = uintBitsToFloat(w_raw[src_base + col]);
+        }
+    } else if (p.weight_type == 1u) {
+        uint row_words = (p.dim + 1u) >> 1u;
+        uint src_base = row * row_words;
+        for (uint col = tid; col < p.dim; col += 256u) {
+            vec2 h = unpackHalf2x16(w_raw[src_base + (col >> 1u)]);
+            x_out[dst_base + col] = ((col & 1u) == 0u) ? h.x : h.y;
+        }
+    } else if (p.weight_type == 2u) {
+        uint n_blocks = p.dim >> 5u;
+        uint rem = n_blocks & 7u;
+        uint row_words = (n_blocks >> 3u) * 68u + ((rem != 0u) ? (4u + rem * 8u) : 0u);
+        uint rbase = row * row_words;
+        for (uint col = tid; col < p.dim; col += 256u) {
+            uint blk = col >> 5u;
+            uint pos = col & 31u;
+            uint sub = blk & 7u;
+            uint gbase = rbase + (blk >> 3u) * 68u;
+            vec2 d01 = unpackHalf2x16(w_raw[gbase + (sub >> 1u)]);
+            float d = ((sub & 1u) == 0u) ? d01.x : d01.y;
+            uint w = w_raw[gbase + 4u + sub * 8u + (pos >> 2u)];
+            int q = bitfieldExtract(int(w), int((pos & 3u) * 8u), 8);
+            x_out[dst_base + col] = float(q) * d;
+        }
+    } else if (p.weight_type == 3u) {
+        uint n_blocks = p.dim >> 5u;
+        uint rem = n_blocks & 7u;
+        uint row_words = (n_blocks >> 3u) * 36u + ((rem != 0u) ? (4u + rem * 4u) : 0u);
+        uint rbase = row * row_words;
+        for (uint col = tid; col < p.dim; col += 256u) {
+            uint blk = col >> 5u;
+            uint pos = col & 31u;
+            uint sub = blk & 7u;
+            uint gbase = rbase + (blk >> 3u) * 36u;
+            vec2 d01 = unpackHalf2x16(w_raw[gbase + (sub >> 1u)]);
+            float d = ((sub & 1u) == 0u) ? d01.x : d01.y;
+            uint pos16 = pos & 15u;
+            uint qw = w_raw[gbase + 4u + sub * 4u + (pos16 >> 2u)];
+            uint b = byte_at(qw, pos16 & 3u);
+            uint nib = (pos < 16u) ? (b & 0x0Fu) : (b >> 4u);
+            x_out[dst_base + col] = (float(nib) - 8.0) * d;
+        }
+    } else if (p.weight_type == 6u) {
+        uint n_blocks = p.dim >> 5u;
+        uint rem = n_blocks & 7u;
+        uint row_words = (n_blocks >> 3u) * 44u + ((rem != 0u) ? (12u + rem * 4u) : 0u);
+        uint rbase = row * row_words;
+        for (uint col = tid; col < p.dim; col += 256u) {
+            uint blk = col >> 5u;
+            uint pos = col & 31u;
+            uint sub = blk & 7u;
+            uint gbase = rbase + (blk >> 3u) * 44u;
+            vec2 d01 = unpackHalf2x16(w_raw[gbase + (sub >> 1u)]);
+            float d = ((sub & 1u) == 0u) ? d01.x : d01.y;
+            uint qh = w_raw[gbase + 4u + sub];
+            uint hb = ((qh >> pos) & 1u) << 4u;
+            uint pos16 = pos & 15u;
+            uint qw = w_raw[gbase + 12u + sub * 4u + (pos16 >> 2u)];
+            uint b = byte_at(qw, pos16 & 3u);
+            uint nib = (pos < 16u) ? (b & 0x0Fu) : (b >> 4u);
+            x_out[dst_base + col] = (float(nib | hb) - 16.0) * d;
+        }
+    } else if (p.weight_type == 7u) {
+        uint n_blocks = p.dim >> 5u;
+        uint rem = n_blocks & 7u;
+        uint row_words = (n_blocks >> 3u) * 36u + ((rem != 0u) ? (4u + rem * 4u) : 0u);
+        uint rbase = row * row_words;
+        for (uint col = tid; col < p.dim; col += 256u) {
+            uint blk = col >> 5u;
+            uint pos = col & 31u;
+            uint sub = blk & 7u;
+            uint gbase = rbase + (blk >> 3u) * 36u;
+            vec2 d01 = unpackHalf2x16(w_raw[gbase + (sub >> 1u)]);
+            float d = ((sub & 1u) == 0u) ? d01.x : d01.y;
+            uint pos16 = pos & 15u;
+            uint qw = w_raw[gbase + 4u + sub * 4u + (pos16 >> 2u)];
+            uint b = byte_at(qw, pos16 & 3u);
+            uint nib = (pos < 16u) ? (b & 0x0Fu) : (b >> 4u);
+            x_out[dst_base + col] = IQ4_LUT[nib] * d;
+        }
+    } else if (p.weight_type == 4u) {
+        uint nb = p.dim >> 8u;
+        uint row_words = nb * 36u;
+        uint rbase = row * row_words;
+        for (uint col = tid; col < p.dim; col += 256u) {
+            uint sb = col >> 8u;
+            uint in_sb = col & 255u;
+            uint pair = in_sb >> 6u;
+            uint in_pair = in_sb & 63u;
+            uint sub = (pair << 1u) + (in_pair >> 5u);
+            uint in_sub = in_pair & 31u;
+            uint bbase = rbase + sb * 36u;
+            vec2 dm = unpackHalf2x16(w_raw[bbase]);
+            vec2 sm = q4_k_scale_min(w_raw[bbase + 1u], w_raw[bbase + 2u], w_raw[bbase + 3u], sub);
+            uint qw = w_raw[bbase + 4u + (pair << 3u) + (in_sub >> 2u)];
+            uint b = byte_at(qw, in_sub & 3u);
+            uint nib = (in_pair < 32u) ? (b & 0x0Fu) : (b >> 4u);
+            x_out[dst_base + col] = dm.x * sm.x * float(nib) - dm.y * sm.y;
+        }
+    } else {
+        uint nb = p.dim >> 8u;
+        uint rem = nb & 7u;
+        uint row_words = ((nb >> 3u) * 105u + ((rem != 0u) ? (1u + rem * 13u) : 0u)) * 4u;
+        uint rbase = row * row_words;
+        for (uint col = tid; col < p.dim; col += 256u) {
+            uint sb = col >> 8u;
+            uint in_sb = col & 255u;
+            uint half128 = in_sb >> 7u;
+            uint in_h = in_sb & 127u;
+            uint quad = in_h >> 5u;
+            uint l = in_h & 31u;
+            uint g_sub = sb & 7u;
+            uint gbase = rbase + (sb >> 3u) * 420u;
+            vec2 d01 = unpackHalf2x16(w_raw[gbase + (g_sub >> 1u)]);
+            float d = ((g_sub & 1u) == 0u) ? d01.x : d01.y;
+            uint bbase = gbase + 4u + g_sub * 52u;
+            uint sub = (half128 << 2u) + quad;
+            uint sc_idx = (sub << 1u) + (l >> 4u);
+            float sc = float(bitfieldExtract(int(w_raw[bbase + 48u + (sc_idx >> 2u)]), int((sc_idx & 3u) * 8u), 8));
+            uint ql_w = w_raw[bbase + half128 * 16u + (quad & 1u) * 8u + (l >> 2u)];
+            uint qh_w = w_raw[bbase + 32u + half128 * 8u + (l >> 2u)];
+            uint lo4 = (byte_at(ql_w, l & 3u) >> ((quad >= 2u) ? 4u : 0u)) & 0x0Fu;
+            uint hi2 = ((byte_at(qh_w, l & 3u) >> (quad * 2u)) & 0x03u) << 4u;
+            x_out[dst_base + col] = d * sc * (float(lo4 | hi2) - 32.0);
+        }
+    }
+}

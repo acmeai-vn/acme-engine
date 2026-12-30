@@ -1,0 +1,125 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+// RMSNorm, fused residual+RMSNorm, va QK-norm tren Vulkan (Wave32 subgroupAdd + tuy chon out_f16 packed f16x2).
+// mode & 3 == 0: out[r,:] = rmsnorm(x[r,:], weight, eps)
+// mode & 3 == 1: res[r,:] += x[r,:]; out[r,:] = rmsnorm(res[r,:], weight, eps)
+// mode & 3 == 2: out[r,:] = rmsnorm(out[r,:], weight, eps)
+// mode & 3 == 3: out[r,:] = rmsnorm(res[r,:], weight, eps) (khi MUL_MAT_ADD da cong san vao res)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint dim;
+    uint mode;
+    float eps;
+    uint out_f16;
+    uint row_offset;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { float x_buf[]; };
+layout(set = 0, binding = 1) buffer ResBuf { float res_buf[]; };
+layout(set = 0, binding = 2) readonly buffer WeightBuf { float weight_buf[]; };
+layout(set = 0, binding = 3) buffer OutBuf { uint out_u32[]; };
+
+shared float smem[256];
+
+void main() {
+    uint r = p.row_offset + gl_WorkGroupID.x;
+    if (r >= p.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint mode_kind = p.mode & 3u;
+    uint packed_heads = p.mode >> 2u;
+
+    uint dim = p.dim;
+    uint base = r * dim;
+    if (packed_heads > 0u) {
+        uint heads_per_tok = packed_heads & 0x3FFFu;
+        uint base_off = p.mode >> 16u;
+        dim = p.dim & 0xFFFFu;
+        uint tok_stride = p.dim >> 16u;
+        uint tok = r / heads_per_tok;
+        uint h = r % heads_per_tok;
+        base = tok * tok_stride + base_off + h * dim;
+    }
+
+    float ss = 0.0;
+    for (uint i = tid; i < dim; i += 256u) {
+        float v;
+        if (mode_kind == 1u) {
+            v = res_buf[base + i] + x_buf[base + i];
+            res_buf[base + i] = v;
+        } else if (mode_kind == 2u) {
+            v = uintBitsToFloat(out_u32[base + i]);
+        } else if (mode_kind == 3u) {
+            v = res_buf[base + i];
+        } else {
+            v = x_buf[base + i];
+        }
+        ss += v * v;
+    }
+
+    float tot_ss;
+    if (gl_SubgroupSize == 32u) {
+        uint sub = tid >> 5u;
+        uint lane = tid & 31u;
+        float sg_ss = subgroupAdd(ss);
+        if (lane == 0u) {
+            smem[sub] = sg_ss;
+        }
+        barrier();
+        if (sub == 0u) {
+            float v_ss = (lane < 8u) ? smem[lane] : 0.0;
+            float t = subgroupAdd(v_ss);
+            if (lane == 0u) {
+                smem[0] = t;
+            }
+        }
+        barrier();
+        tot_ss = smem[0];
+    } else {
+        smem[tid] = ss;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                smem[tid] += smem[tid + s];
+            }
+            barrier();
+        }
+        tot_ss = smem[0];
+    }
+
+    float rms_a = tot_ss / float(dim) + p.eps;
+    float inv_rms = inversesqrt(rms_a);
+    inv_rms = inv_rms * (1.5 - 0.5 * rms_a * inv_rms * inv_rms);
+
+    if (p.out_f16 != 0u && (dim & 1u) == 0u && (base & 1u) == 0u && mode_kind != 2u) {
+        uint half_dim = dim >> 1u;
+        uint dst_base = base >> 1u;
+        for (uint i2 = tid; i2 < half_dim; i2 += 256u) {
+            uint e = i2 << 1u;
+            float v0 = (mode_kind == 1u || mode_kind == 3u) ? res_buf[base + e + 0u] : x_buf[base + e + 0u];
+            float v1 = (mode_kind == 1u || mode_kind == 3u) ? res_buf[base + e + 1u] : x_buf[base + e + 1u];
+            vec2 y2 = vec2(v0 * inv_rms * weight_buf[e + 0u], v1 * inv_rms * weight_buf[e + 1u]);
+            out_u32[dst_base + i2] = packHalf2x16(clamp(y2, vec2(-65504.0), vec2(65504.0)));
+        }
+        return;
+    }
+
+    for (uint i = tid; i < dim; i += 256u) {
+        float v;
+        if (mode_kind == 1u || mode_kind == 3u) {
+            v = res_buf[base + i];
+        } else if (mode_kind == 2u) {
+            v = uintBitsToFloat(out_u32[base + i]);
+        } else {
+            v = x_buf[base + i];
+        }
+        out_u32[base + i] = floatBitsToUint(v * inv_rms * weight_buf[i]);
+    }
+}

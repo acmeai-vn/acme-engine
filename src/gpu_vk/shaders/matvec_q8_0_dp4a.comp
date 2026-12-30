@@ -1,0 +1,135 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Decode GEMV Q8_0 8-block uvec4-aligned (17 uvec4 / 256) x Q8_1: Wave32 4-row/subgroup x 4 (16 rows/WG, ho tro pad0=1 MUL_MAT_ADD).
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint in_dim;
+    uint out_dim;
+    uint row_offset;
+    uint x_offset;
+    uint y_offset;
+    uint pad0; // != 0: cong don y_out += sg (MUL_MAT_ADD)
+    uint pad1;
+    uint pad2;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uvec4 w_v4[]; };
+layout(set = 0, binding = 1) readonly buffer Q8Buf { uint q8_in[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y_out[]; };
+
+void main() {
+    uint wg_row_base = gl_WorkGroupID.x * 16u;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint row0 = wg_row_base + ly * 4u;
+    if (row0 >= p.out_dim) {
+        return;
+    }
+
+    uint n_blocks = p.in_dim >> 5u;
+    uint rem = n_blocks & 7u;
+    uint row_v4 = (n_blocks >> 3u) * 17u + ((rem != 0u) ? (1u + rem * 2u) : 0u);
+    uint blk_team = lx >> 1u;
+    uint half16 = lx & 1u;
+    uint k_off = half16 * 4u;
+
+    uint r0 = row0;
+    uint r1 = min(row0 + 1u, p.out_dim - 1u);
+    uint r2 = min(row0 + 2u, p.out_dim - 1u);
+    uint r3 = min(row0 + 3u, p.out_dim - 1u);
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    float acc2 = 0.0;
+    float acc3 = 0.0;
+
+    for (uint blk = blk_team; blk < n_blocks; blk += 16u) {
+        uint xbase = p.x_offset + blk * 10u;
+        float d_x = uintBitsToFloat(q8_in[xbase]);
+        int xq0 = int(q8_in[xbase + 2u + k_off + 0u]);
+        int xq1 = int(q8_in[xbase + 2u + k_off + 1u]);
+        int xq2 = int(q8_in[xbase + 2u + k_off + 2u]);
+        int xq3 = int(q8_in[xbase + 2u + k_off + 3u]);
+
+        uint grp = blk >> 3u;
+        uint sub = blk & 7u;
+        uint g4 = grp * 17u;
+        uint q4 = g4 + 1u + sub * 2u + half16;
+
+        {
+            uint rb = r0 * row_v4;
+            uvec4 hdr = w_v4[rb + g4];
+            uint d_w_word = (sub < 4u) ? ((sub < 2u) ? hdr.x : hdr.y) : ((sub < 6u) ? hdr.z : hdr.w);
+            vec2 d01 = unpackHalf2x16(d_w_word);
+            float d_w = ((sub & 1u) == 0u) ? d01.x : d01.y;
+            uvec4 qw = w_v4[rb + q4];
+            int isum = dotPacked4x8EXT(int(qw.x), xq0)
+                     + dotPacked4x8EXT(int(qw.y), xq1)
+                     + dotPacked4x8EXT(int(qw.z), xq2)
+                     + dotPacked4x8EXT(int(qw.w), xq3);
+            acc0 += (d_w * d_x) * float(isum);
+        }
+        {
+            uint rb = r1 * row_v4;
+            uvec4 hdr = w_v4[rb + g4];
+            uint d_w_word = (sub < 4u) ? ((sub < 2u) ? hdr.x : hdr.y) : ((sub < 6u) ? hdr.z : hdr.w);
+            vec2 d01 = unpackHalf2x16(d_w_word);
+            float d_w = ((sub & 1u) == 0u) ? d01.x : d01.y;
+            uvec4 qw = w_v4[rb + q4];
+            int isum = dotPacked4x8EXT(int(qw.x), xq0)
+                     + dotPacked4x8EXT(int(qw.y), xq1)
+                     + dotPacked4x8EXT(int(qw.z), xq2)
+                     + dotPacked4x8EXT(int(qw.w), xq3);
+            acc1 += (d_w * d_x) * float(isum);
+        }
+        {
+            uint rb = r2 * row_v4;
+            uvec4 hdr = w_v4[rb + g4];
+            uint d_w_word = (sub < 4u) ? ((sub < 2u) ? hdr.x : hdr.y) : ((sub < 6u) ? hdr.z : hdr.w);
+            vec2 d01 = unpackHalf2x16(d_w_word);
+            float d_w = ((sub & 1u) == 0u) ? d01.x : d01.y;
+            uvec4 qw = w_v4[rb + q4];
+            int isum = dotPacked4x8EXT(int(qw.x), xq0)
+                     + dotPacked4x8EXT(int(qw.y), xq1)
+                     + dotPacked4x8EXT(int(qw.z), xq2)
+                     + dotPacked4x8EXT(int(qw.w), xq3);
+            acc2 += (d_w * d_x) * float(isum);
+        }
+        {
+            uint rb = r3 * row_v4;
+            uvec4 hdr = w_v4[rb + g4];
+            uint d_w_word = (sub < 4u) ? ((sub < 2u) ? hdr.x : hdr.y) : ((sub < 6u) ? hdr.z : hdr.w);
+            vec2 d01 = unpackHalf2x16(d_w_word);
+            float d_w = ((sub & 1u) == 0u) ? d01.x : d01.y;
+            uvec4 qw = w_v4[rb + q4];
+            int isum = dotPacked4x8EXT(int(qw.x), xq0)
+                     + dotPacked4x8EXT(int(qw.y), xq1)
+                     + dotPacked4x8EXT(int(qw.z), xq2)
+                     + dotPacked4x8EXT(int(qw.w), xq3);
+            acc3 += (d_w * d_x) * float(isum);
+        }
+    }
+
+    float sg0 = subgroupAdd(acc0);
+    float sg1 = subgroupAdd(acc1);
+    float sg2 = subgroupAdd(acc2);
+    float sg3 = subgroupAdd(acc3);
+    if (lx == 0u) {
+        uint ybase = p.y_offset + p.row_offset + row0;
+        if (p.pad0 != 0u) {
+            y_out[ybase + 0u] += sg0;
+            if (row0 + 1u < p.out_dim) y_out[ybase + 1u] += sg1;
+            if (row0 + 2u < p.out_dim) y_out[ybase + 2u] += sg2;
+            if (row0 + 3u < p.out_dim) y_out[ybase + 3u] += sg3;
+        } else {
+            y_out[ybase + 0u] = sg0;
+            if (row0 + 1u < p.out_dim) y_out[ybase + 1u] = sg1;
+            if (row0 + 2u < p.out_dim) y_out[ybase + 2u] = sg2;
+            if (row0 + 3u < p.out_dim) y_out[ybase + 3u] = sg3;
+        }
+    }
+}
