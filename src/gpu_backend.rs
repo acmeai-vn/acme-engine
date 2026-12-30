@@ -285,7 +285,7 @@ impl BackendSession {
         if try_cuda {
             #[cfg(feature = "gpu-cuda")]
             {
-                match crate::gpu_cuda::CudaSession::from_model(
+                match crate::gpu_cuda::CudaSession::from_model_with_kvbits(
                     model,
                     n_gpu_layers,
                     upload_output,
@@ -295,6 +295,7 @@ impl BackendSession {
                     max_batch,
                     opts.rope_layout,
                     opts.gpu_adapter.as_deref(),
+                    opts.kvbits.as_deref(),
                 ) {
                     Ok(sess) => return Ok(Self::Cuda(Box::new(sess))),
                     Err(e) => {

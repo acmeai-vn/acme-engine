@@ -1,4 +1,4 @@
-//! Pre-allocated KV cache on CUDA VRAM (`F32` / `F16` / `Q8_G`) with bidirectional GPU↔CPU sync.
+//! Pre-allocated KV cache on CUDA VRAM (`F32` / `F16` / `Q8_G` / `KVBits`) with bidirectional GPU↔CPU sync.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -15,9 +15,7 @@ pub fn kv_type_code(ty: KvType) -> Result<u32> {
         KvType::F32 => Ok(0),
         KvType::F16 => Ok(1),
         KvType::Q8 => Ok(2),
-        KvType::KvBits => Err(AppError::Gpu(
-            "backend CUDA v0.10.0 chưa hỗ trợ KVBits (dùng `--gpu-backend vulkan` hoặc CPU)".into(),
-        )),
+        KvType::KvBits => Ok(3),
     }
 }
 
@@ -33,6 +31,7 @@ pub struct CudaKvCache {
     pub kv_width: usize,
     pub q8_groups_per_head: usize,
     pub q8_group_size: usize,
+    pub kvbits_rank: usize,
     pub kv_type: KvType,
     pub kv_mode: KvMode,
     pub kv_len: usize,
@@ -49,6 +48,20 @@ impl CudaKvCache {
         kv_type: KvType,
         kv_mode: KvMode,
     ) -> Result<Self> {
+        Self::new_with_kvbits(ctx, stream, cfg, n_layers, n_ctx, kv_type, kv_mode, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_kvbits(
+        ctx: Arc<CudaContext>,
+        stream: &CudaStream,
+        cfg: &ModelConfig,
+        n_layers: usize,
+        n_ctx: usize,
+        kv_type: KvType,
+        kv_mode: KvMode,
+        kvbits_rank: usize,
+    ) -> Result<Self> {
         let _ = kv_type_code(kv_type)?;
         if n_ctx == 0 || n_layers == 0 {
             return Err(AppError::InvalidInput(
@@ -61,30 +74,55 @@ impl CudaKvCache {
                 cfg.head_dim
             )));
         }
+        if kv_type == KvType::KvBits {
+            if !(32..=256).contains(&kvbits_rank) || !kvbits_rank.is_multiple_of(32) {
+                return Err(AppError::InvalidInput(format!(
+                    "CudaKvCache KvBits yêu cầu rank bội số 32 trong 32..=256 (nhận {kvbits_rank})"
+                )));
+            }
+            if matches!(kv_mode, KvMode::Shift { .. }) {
+                return Err(AppError::Gpu(
+                    "KVBits trên CUDA chưa hỗ trợ --kv-mode shift (dùng --kv-mode strict)".into(),
+                ));
+            }
+        }
         let kv_width = cfg.kv_width();
-        let elems = n_layers * n_ctx * kv_width;
-        let elem_bytes = match kv_type {
-            KvType::F32 => 4,
-            KvType::F16 => 2,
-            KvType::Q8 => 1,
-            KvType::KvBits => unreachable!(),
-        };
-        let buf_bytes = elems * elem_bytes;
-        let q8_groups_per_head = if kv_type == KvType::Q8 {
-            kv_q8_groups_per_head(cfg.head_dim)
-        } else {
-            1
-        };
-        let q8_group_size = if kv_type == KvType::Q8 {
-            kv_q8_group_size(cfg.head_dim)
-        } else {
-            cfg.head_dim
-        };
-        let scale_bytes = if kv_type == KvType::Q8 {
-            n_layers * n_ctx * cfg.n_kv_heads * q8_groups_per_head * 4
-        } else {
-            16
-        };
+        let (buf_bytes, scale_bytes, q8_groups_per_head, q8_group_size) =
+            if kv_type == KvType::KvBits {
+                let q_bytes_per_tok = kvbits_rank / 2;
+                let n_grp = kvbits_rank / 32;
+                let s_words_per_tok = n_grp.div_ceil(2);
+                (
+                    (n_layers * n_ctx * q_bytes_per_tok).max(16),
+                    (n_layers * n_ctx * s_words_per_tok * 4).max(16),
+                    n_grp,
+                    32,
+                )
+            } else {
+                let elems = n_layers * n_ctx * kv_width;
+                let elem_bytes = match kv_type {
+                    KvType::F32 => 4,
+                    KvType::F16 => 2,
+                    KvType::Q8 => 1,
+                    KvType::KvBits => unreachable!(),
+                };
+                let grp_per_h = if kv_type == KvType::Q8 {
+                    kv_q8_groups_per_head(cfg.head_dim)
+                } else {
+                    1
+                };
+                let grp_sz = if kv_type == KvType::Q8 {
+                    kv_q8_group_size(cfg.head_dim)
+                } else {
+                    cfg.head_dim
+                };
+                let sb = if kv_type == KvType::Q8 {
+                    n_layers * n_ctx * cfg.n_kv_heads * grp_per_h * 4
+                } else {
+                    16
+                };
+                (elems * elem_bytes, sb, grp_per_h, grp_sz)
+            };
 
         let k_buf = CudaBuffer::zeroed(Arc::clone(&ctx), stream, buf_bytes)?;
         let v_buf = CudaBuffer::zeroed(Arc::clone(&ctx), stream, buf_bytes)?;
@@ -104,6 +142,7 @@ impl CudaKvCache {
             kv_width,
             q8_groups_per_head,
             q8_group_size,
+            kvbits_rank,
             kv_type,
             kv_mode,
             kv_len: 0,
@@ -133,6 +172,11 @@ impl CudaKvCache {
         let KvMode::Shift { sink_tokens } = self.kv_mode else {
             return Ok(0);
         };
+        if self.kv_type == KvType::KvBits {
+            return Err(AppError::Gpu(
+                "KVBits trên CUDA chưa hỗ trợ --kv-mode shift (dùng --kv-mode strict)".into(),
+            ));
+        }
         if current_len < self.n_ctx {
             return Ok(0);
         }
@@ -210,11 +254,57 @@ impl CudaKvCache {
         if count == 0 {
             return Ok(());
         }
+        if self.kv_type == KvType::KvBits {
+            let row_bytes = self.kvbits_rank / 2;
+            let n_grp = self.kvbits_rank / 32;
+            let s_words = n_grp.div_ceil(2);
+            let s_row_bytes = s_words * 4;
+            let mut k_tmp = vec![0u8; count * row_bytes];
+            let mut v_tmp = vec![0u8; count * row_bytes];
+            let mut ks_raw = vec![0u8; count * s_row_bytes];
+            let mut vs_raw = vec![0u8; count * s_row_bytes];
+            let mut ks_f32 = vec![0.0f32; count * n_grp];
+            let mut vs_f32 = vec![0.0f32; count * n_grp];
+
+            for layer in 0..self.n_layers {
+                let off_bytes = (layer * self.n_ctx + start_pos) * row_bytes;
+                let s_off = (layer * self.n_ctx + start_pos) * s_row_bytes;
+                self.k_buf.download_bytes(stream, off_bytes, &mut k_tmp)?;
+                self.v_buf.download_bytes(stream, off_bytes, &mut v_tmp)?;
+                self.k_scales.download_bytes(stream, s_off, &mut ks_raw)?;
+                self.v_scales.download_bytes(stream, s_off, &mut vs_raw)?;
+                stream.sync()?;
+
+                // Unpack GPU f16x2 words -> per-group f32::from_bits(u16 as u32) for `KvCache`.
+                for (raw, dst) in [(&ks_raw, &mut ks_f32), (&vs_raw, &mut vs_f32)] {
+                    for t in 0..count {
+                        let base_r = t * s_row_bytes;
+                        let base_d = t * n_grp;
+                        for g in 0..n_grp {
+                            let w = g / 2;
+                            let off = base_r + w * 4 + (g & 1) * 2;
+                            let hbits = u16::from_le_bytes([raw[off], raw[off + 1]]);
+                            dst[base_d + g] = f32::from_bits(hbits as u32);
+                        }
+                    }
+                }
+                cpu_kv.copy_range_from_gpu_bytes(
+                    layer,
+                    start_pos..start_pos + count,
+                    &k_tmp,
+                    &v_tmp,
+                    &ks_f32,
+                    &vs_f32,
+                )?;
+            }
+            return Ok(());
+        }
+
         let elem_bytes = match self.kv_type {
             KvType::F32 => 4,
             KvType::F16 => 2,
             KvType::Q8 => 1,
-            KvType::KvBits => return Err(AppError::Gpu("KVBits không hỗ trợ trên CUDA".into())),
+            KvType::KvBits => unreachable!(),
         };
         let row_bytes = self.kv_width * elem_bytes;
         let len_bytes = count * row_bytes;
@@ -292,11 +382,62 @@ impl CudaKvCache {
         if count == 0 {
             return Ok(());
         }
+        if self.kv_type == KvType::KvBits {
+            let row_bytes = self.kvbits_rank / 2;
+            let n_grp = self.kvbits_rank / 32;
+            let s_words = n_grp.div_ceil(2);
+            let s_row_bytes = s_words * 4;
+            let mut k_tmp = Vec::new();
+            let mut v_tmp = Vec::new();
+            let mut ks_f32 = Vec::new();
+            let mut vs_f32 = Vec::new();
+            let mut ks_raw = vec![0u8; count * s_row_bytes];
+            let mut vs_raw = vec![0u8; count * s_row_bytes];
+
+            for layer in 0..self.n_layers {
+                k_tmp.clear();
+                v_tmp.clear();
+                ks_f32.clear();
+                vs_f32.clear();
+                cpu_kv.copy_range_to_gpu_bytes(
+                    layer,
+                    start_pos..start_pos + count,
+                    &mut k_tmp,
+                    &mut v_tmp,
+                    &mut ks_f32,
+                    &mut vs_f32,
+                )?;
+                ks_raw.fill(0);
+                vs_raw.fill(0);
+                // Pack per-group u16 scales -> GPU f16x2 words.
+                for (src, raw) in [(&ks_f32, &mut ks_raw), (&vs_f32, &mut vs_raw)] {
+                    for t in 0..count {
+                        let base_s = t * n_grp;
+                        let base_r = t * s_row_bytes;
+                        for g in 0..n_grp {
+                            let hbits = (src[base_s + g].to_bits() & 0xFFFF) as u16;
+                            let w = g / 2;
+                            let off = base_r + w * 4 + (g & 1) * 2;
+                            raw[off..off + 2].copy_from_slice(&hbits.to_le_bytes());
+                        }
+                    }
+                }
+                let off_bytes = (layer * self.n_ctx + start_pos) * row_bytes;
+                let s_off = (layer * self.n_ctx + start_pos) * s_row_bytes;
+                self.k_buf.upload_bytes(stream, off_bytes, &k_tmp)?;
+                self.v_buf.upload_bytes(stream, off_bytes, &v_tmp)?;
+                self.k_scales.upload_bytes(stream, s_off, &ks_raw)?;
+                self.v_scales.upload_bytes(stream, s_off, &vs_raw)?;
+            }
+            stream.sync()?;
+            return Ok(());
+        }
+
         let elem_bytes = match self.kv_type {
             KvType::F32 => 4,
             KvType::F16 => 2,
             KvType::Q8 => 1,
-            KvType::KvBits => return Err(AppError::Gpu("KVBits không hỗ trợ trên CUDA".into())),
+            KvType::KvBits => unreachable!(),
         };
         let row_bytes = self.kv_width * elem_bytes;
         let mut k_tmp = Vec::new();

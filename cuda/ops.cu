@@ -313,6 +313,10 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
     }
     __syncwarp();
 
+    if (kv_type == ACME_KV_KVBITS) {
+        return;
+    }
+
     const size_t base_elem = (static_cast<size_t>(layer) * n_ctx + pos) * kv_width + hk * head_dim;
     if (kv_type == ACME_KV_F32) {
         float* kc = reinterpret_cast<float*>(k_cache) + base_elem;

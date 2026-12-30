@@ -104,7 +104,7 @@ Ngoài lượng tử hóa cố định (`acme-engine quantize --type ...`), bộ
 | **`v0.9.1`** | Sidecar **EAGLE-3** 1 tầng (`LlamaForCausalLMEagle3` / `MMEG` v1), 3-layer Vulkan feature tap, HF converter & Colab trainer | `F16` **`35.8 tok/s`** (`+30%`); `Q4_K_M` `61.3%` accept (`K=8`) | Xong |
 | **`v0.9.2`** | **`VkEagleDraft`** chạy toàn bộ trên Vulkan (`Q8_0`/`Q4_0`), **GPU Verify Batch Argmax** (`B × 8 B`), **Auto-Bypass** (`K=0`) | Draft `10.3 →` **`1.63 ms/tok`** (`6.3×`); `Q4_K_M` `103.4`, `F16` **`77.4 tok/s`** (`2.94×`) | Xong |
 | **`v0.9.3`** | **Small-Batch `dp4a` Verify** (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, **`56` SPIR-V**) | `bench ngram` **`320.7 tok/s`** (`4.05×`), `EAGLE-3 Q4_K_M` **`131.1 tok/s`** (`1.53×`) | Xong |
-| **`v0.10.0`** | Backend **Native CUDA (`sm_75+`)** 0-dependency (`gpu-cuda = []`, `libcuda` + `libcublasLt`, `.fatbin` + PTX, `5` file `.cu` / `40` kernel, **`CUDA Graphs`**) | Đã kiểm check-only cục bộ (`ACME_CUDA_CHECK_ONLY=1`); build NVIDIA qua `scripts/build_cuda.sh` | **Hiện tại** |
+| **`v0.10.0`** | Backend **Native CUDA (`sm_75+`)** 0-dependency (`gpu-cuda = []`, `6` `.cu` / `54` kernel: **Split-K Flash-Decoding**, **fused WMMA MMQ prefill** + fallback `cuBLASLt`, **`KVBits` Split-K `dp4a`**, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Đã kiểm check-only cục bộ (`ACME_CUDA_CHECK_ONLY=1`); build/đo NVIDIA qua Colab hoặc `scripts/build_cuda.sh` | **Hiện tại** |
 
 ---
 

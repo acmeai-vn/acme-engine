@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://colab.research.google.com/github/acmeai-vn/acme-engine/blob/main/notebooks/acme_engine_cuda_colab.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab" /></a>
   <a href="https://github.com/acmeai-vn/acme-engine/actions/workflows/ci.yml"><img src="https://github.com/acmeai-vn/acme-engine/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
   <img src="https://img.shields.io/badge/Rust-2021%20%7C%201.89%2B-orange?logo=rust" alt="Rust 1.89+" />
   <img src="https://img.shields.io/badge/Vulkan-1.3%20coopmat%20%7C%20dp4a-00D4FF?logo=vulkan" alt="Vulkan 1.3 coopmat and dp4a" />
@@ -26,7 +27,7 @@
   <a href="llms.txt">llms.txt</a>
 </p>
 
-**`ACME Engine`** (`acme-engine` `v0.10.0`) is a standalone, zero-bloat **GGUF LLM inference engine** written in pure Rust with native **NVIDIA CUDA `sm_75+`** (`libcuda` + `libcublasLt` + **CUDA Graphs**, `5` `.cu` modules / `40` kernels), native **Vulkan 1.3** compute shaders (`56` SPIR-V shaders with `coopmat` / `dp4a` + Small-Batch verify), cross-platform **`wgpu`** fallback (`35` WGSL shaders), and **AVX-512 VNNI / L1D-tiled CPU** kernels. Built with **0 proc-macro crates** (only `memmap2` and `half` by default, zero extra crates for `gpu-cuda`), it ships an OpenAI-compatible HTTP/SSE server, GPU **EAGLE-3** speculative decoding, **N-gram** prompt lookup, **XGrammar** JSON Schema decoding, **KVBits** extreme KV compression, and a True-Fisher **ILP** mixed-precision quantization pipeline in a single native binary.
+**`ACME Engine`** (`acme-engine` `v0.10.0`) is a standalone, zero-bloat **GGUF LLM inference engine** written in pure Rust with native **NVIDIA CUDA `sm_75+`** (`libcuda` + **CUDA Graphs** + **Split-K Flash-Decoding** + **fused WMMA Tensor Core MMQ prefill** + **`KVBits`** + optional `libcublasLt`, `6` `.cu` modules / `54` kernels), native **Vulkan 1.3** compute shaders (`56` SPIR-V shaders with `coopmat` / `dp4a` + Small-Batch verify), cross-platform **`wgpu`** fallback (`35` WGSL shaders), and **AVX-512 VNNI / L1D-tiled CPU** kernels. Built with **0 proc-macro crates** (only `memmap2` and `half` by default, zero extra crates for `gpu-cuda`), it ships an OpenAI-compatible HTTP/SSE server, GPU **EAGLE-3** speculative decoding, **N-gram** prompt lookup, **XGrammar** JSON Schema decoding, **KVBits** extreme KV compression, and a True-Fisher **ILP** mixed-precision quantization pipeline in a single native binary.
 
 ---
 
@@ -153,9 +154,10 @@ Following the zero-dependency CUDA pattern proven in [`jepa-rs`](https://github.
 - Optional **`gpu-cuda = []`** Cargo feature (**0 extra crates, 0 proc-macros**).
 - [`build.rs`](build.rs) + [`src/cuda_build_spec.rs`](src/cuda_build_spec.rs): multi-arch `.fatbin` + forward-compatible PTX (`ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1` for GPU-less CI).
 - Direct `libcuda` + `libcublasLt` FFI isolated in [`src/gpu_cuda/`](src/gpu_cuda/) targeting **`sm_75+`** (Turing/T4 through Blackwell/RTX 50xx).
-- Five focused `.cu` modules ([`cuda/`](cuda/)): `mmq_dp4a.cu` (`__dp4a()` decode & small-batch verify `B=2..9`), `prefill_gemm.cu` (FP16 row-slice dequant + `cuBLASLt` Tensor Cores), `flash_attn.cu`, `ops.cu` (RMSNorm, RoPE/QK-norm, SwiGLU, XGrammar masked Top-K, BatchArgmax), and `eagle_cuda.cu`.
+- Six focused `.cu` modules ([`cuda/`](cuda/)): `mmq_dp4a.cu` (`__dp4a()` decode & small-batch verify `B=2..9`), `prefill_gemm.cu` (fused `nvcuda::wmma` `16×16×16` Tensor Core MMQ prefill with 0 intermediate VRAM writes, plus `ACME_CUDA_PREFILL_MODE=cublas` fallback), `flash_attn.cu` (**Split-K Flash-Decoding** with `ACME_CUDA_SPLITK=0|1` & `pos_dev` for CUDA Graphs), `kvbits_cuda.cu` (**`KVBits` `MMKV` v1** Split-K `dp4a` Absorbed Latent Attention + `f16x2` `E/D`), `ops.cu` (RMSNorm, RoPE/QK-norm, SwiGLU, XGrammar masked Top-K, BatchArgmax), and `eagle_cuda.cu` (`54` kernels).
 - **`CUDA Graphs` (`cuGraphLaunch`)** enabled by default for `B=1` token decode (`ACME_CUDA_GRAPHS=0` to disable), auto-priority `--gpu-backend auto|cuda|vulkan|wgpu`.
-- *Verification note:* `gpu-cuda` passes `ACME_CUDA_CHECK_ONLY=1` 7-target `clippy`, zero-proc-macro checks, and static 40/40 kernel symbol audits locally on an AMD host; run `./scripts/build_cuda.sh` on an NVIDIA GPU host for full hardware `nvcc` compilation and `parity` checks (`MM_REQUIRE_CUDA=1`).
+- **1-Click Google Colab (T4 / L4 / A100):** open [`notebooks/acme_engine_cuda_colab.ipynb`](notebooks/acme_engine_cuda_colab.ipynb) to auto-build, verify `MM_REQUIRE_CUDA=1` parity (MMQ vs cuBLASLt, Split-K, KVBits), and benchmark `Qwen3-0.6B` against `llama.cpp` CUDA.
+- *Verification note:* `gpu-cuda` passes `ACME_CUDA_CHECK_ONLY=1` 7-target `clippy`, zero-proc-macro checks, and static 54/54 kernel symbol audits locally on an AMD host; run the Colab notebook or `./scripts/build_cuda.sh` on an NVIDIA GPU host for full hardware `nvcc` compilation and `parity` checks (`MM_REQUIRE_CUDA=1`).
 
 ---
 

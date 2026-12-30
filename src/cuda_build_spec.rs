@@ -1,12 +1,13 @@
 //! Pure-`std` multi-architecture CUDA build specification shared by `build.rs` and the library crate.
 
 /// Required kernel `.cu` stems compiled into `$OUT_DIR/<stem>.fatbin`.
-pub const EXPECTED_KERNEL_STEMS: [&str; 5] = [
+pub const EXPECTED_KERNEL_STEMS: [&str; 6] = [
     "mmq_dp4a",
     "prefill_gemm",
     "flash_attn",
     "ops",
     "eagle_cuda",
+    "kvbits_cuda",
 ];
 
 /// Minimum supported SM version (Turing `sm_75`, e.g. Colab T4, supporting `__dp4a` and FP16 Tensor Cores).

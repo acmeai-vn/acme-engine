@@ -40,6 +40,7 @@ const PREFILL_GEMM_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pre
 const FLASH_ATTN_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flash_attn.fatbin"));
 const OPS_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ops.fatbin"));
 const EAGLE_CUDA_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/eagle_cuda.fatbin"));
+const KVBITS_CUDA_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kvbits_cuda.fatbin"));
 
 /// Discovered NVIDIA CUDA adapter metadata (`sm_75+`).
 #[derive(Debug, Clone)]
@@ -699,9 +700,9 @@ impl Drop for CudaCublasLt {
     }
 }
 
-/// Loads all 5 `.fatbin` modules and resolves every `CUfunction` once at session init.
+/// Loads all 6 `.fatbin` modules and resolves every `CUfunction` once at session init.
 pub struct CudaModules {
-    _mods: [CUmodule; 5],
+    _mods: [CUmodule; 6],
     ctx: Arc<CudaContext>,
 
     // ops.cu
@@ -747,13 +748,30 @@ pub struct CudaModules {
     pub dequant_f16_iq4_nl: CUfunction,
     pub dequant_f16_f32: CUfunction,
 
+    pub mmq_prefill_q4_k: CUfunction,
+    pub mmq_prefill_q6_k: CUfunction,
+    pub mmq_prefill_q4_0: CUfunction,
+    pub mmq_prefill_q8_0: CUfunction,
+    pub mmq_prefill_q5_0: CUfunction,
+    pub mmq_prefill_iq4_nl: CUfunction,
+    pub mmq_prefill_f16: CUfunction,
+    pub mmq_prefill_f32: CUfunction,
+
     // flash_attn.cu
     pub flash_attn_prefill: CUfunction,
     pub flash_attn_decode: CUfunction,
+    pub flash_attn_decode_splitk_part: CUfunction,
+    pub flash_attn_decode_splitk_reduce: CUfunction,
 
     // eagle_cuda.cu
     pub eagle_gather_tap3: CUfunction,
     pub eagle_concat_norm: CUfunction,
+
+    // kvbits_cuda.cu
+    pub kvbits_encode: CUfunction,
+    pub kvbits_attn_decode_part: CUfunction,
+    pub kvbits_attn_decode_reduce: CUfunction,
+    pub kvbits_attn_prefill: CUfunction,
 }
 
 // SAFETY: Exclusive `&mut` usage inside `CudaSession`.
@@ -793,9 +811,10 @@ impl CudaModules {
         let m_fa = load_mod(FLASH_ATTN_FATBIN, "flash_attn")?;
         let m_ops = load_mod(OPS_FATBIN, "ops")?;
         let m_eag = load_mod(EAGLE_CUDA_FATBIN, "eagle_cuda")?;
+        let m_kvb = load_mod(KVBITS_CUDA_FATBIN, "kvbits_cuda")?;
 
         Ok(Self {
-            _mods: [m_mmq, m_pre, m_fa, m_ops, m_eag],
+            _mods: [m_mmq, m_pre, m_fa, m_ops, m_eag, m_kvb],
             ctx,
             embed_tokens: get_fn(m_ops, "acme_embed_tokens")?,
             rmsnorm_f32: get_fn(m_ops, "acme_rmsnorm_f32")?,
@@ -837,11 +856,27 @@ impl CudaModules {
             dequant_f16_iq4_nl: get_fn(m_pre, "acme_dequant_f16_iq4_nl")?,
             dequant_f16_f32: get_fn(m_pre, "acme_dequant_f16_f32")?,
 
+            mmq_prefill_q4_k: get_fn(m_pre, "acme_mmq_prefill_q4_k")?,
+            mmq_prefill_q6_k: get_fn(m_pre, "acme_mmq_prefill_q6_k")?,
+            mmq_prefill_q4_0: get_fn(m_pre, "acme_mmq_prefill_q4_0")?,
+            mmq_prefill_q8_0: get_fn(m_pre, "acme_mmq_prefill_q8_0")?,
+            mmq_prefill_q5_0: get_fn(m_pre, "acme_mmq_prefill_q5_0")?,
+            mmq_prefill_iq4_nl: get_fn(m_pre, "acme_mmq_prefill_iq4_nl")?,
+            mmq_prefill_f16: get_fn(m_pre, "acme_mmq_prefill_f16")?,
+            mmq_prefill_f32: get_fn(m_pre, "acme_mmq_prefill_f32")?,
+
             flash_attn_prefill: get_fn(m_fa, "acme_flash_attn_prefill")?,
             flash_attn_decode: get_fn(m_fa, "acme_flash_attn_decode")?,
+            flash_attn_decode_splitk_part: get_fn(m_fa, "acme_flash_attn_decode_splitk_part")?,
+            flash_attn_decode_splitk_reduce: get_fn(m_fa, "acme_flash_attn_decode_splitk_reduce")?,
 
             eagle_gather_tap3: get_fn(m_eag, "acme_eagle_gather_tap3")?,
             eagle_concat_norm: get_fn(m_eag, "acme_eagle_concat_norm")?,
+
+            kvbits_encode: get_fn(m_kvb, "acme_kvbits_encode")?,
+            kvbits_attn_decode_part: get_fn(m_kvb, "acme_kvbits_attn_decode_part")?,
+            kvbits_attn_decode_reduce: get_fn(m_kvb, "acme_kvbits_attn_decode_reduce")?,
+            kvbits_attn_prefill: get_fn(m_kvb, "acme_kvbits_attn_prefill")?,
         })
     }
 
@@ -883,6 +918,20 @@ impl CudaModules {
             GgmlType::Q5_0 => Ok(Some(self.dequant_f16_q5_0)),
             GgmlType::Iq4Nl => Ok(Some(self.dequant_f16_iq4_nl)),
             GgmlType::F32 => Ok(Some(self.dequant_f16_f32)),
+            GgmlType::Other(c) => Err(AppError::UnsupportedTensorType(c)),
+        }
+    }
+
+    pub fn mmq_prefill_fn(&self, ty: GgmlType) -> Result<CUfunction> {
+        match ty {
+            GgmlType::Q4_K => Ok(self.mmq_prefill_q4_k),
+            GgmlType::Q6_K => Ok(self.mmq_prefill_q6_k),
+            GgmlType::Q4_0 => Ok(self.mmq_prefill_q4_0),
+            GgmlType::Q8_0 => Ok(self.mmq_prefill_q8_0),
+            GgmlType::Q5_0 => Ok(self.mmq_prefill_q5_0),
+            GgmlType::Iq4Nl => Ok(self.mmq_prefill_iq4_nl),
+            GgmlType::F16 => Ok(self.mmq_prefill_f16),
+            GgmlType::F32 => Ok(self.mmq_prefill_f32),
             GgmlType::Other(c) => Err(AppError::UnsupportedTensorType(c)),
         }
     }

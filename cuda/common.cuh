@@ -11,9 +11,10 @@
 #define ACME_B_TILE 9
 
 // KV cache type codes matching `KvType` mapping in `src/gpu_cuda/kv_cache.rs`.
-#define ACME_KV_F32 0u
-#define ACME_KV_F16 1u
-#define ACME_KV_Q8  2u
+#define ACME_KV_F32    0u
+#define ACME_KV_F16    1u
+#define ACME_KV_Q8     2u
+#define ACME_KV_KVBITS 3u
 
 // GGML type codes matching `src/gguf/types.rs`.
 #define ACME_TY_F32    0u
@@ -37,6 +38,18 @@ __device__ __forceinline__ float acme_f16_bits_to_f32(uint16_t bits) {
 
 __device__ __forceinline__ uint16_t acme_f32_to_f16_bits(float v) {
     return __half_as_ushort(__float2half_rn(v));
+}
+
+__device__ __forceinline__ float2 acme_unpack_f16x2(uint32_t w) {
+    float2 out;
+    out.x = acme_f16_bits_to_f32(static_cast<uint16_t>(w & 0xFFFFu));
+    out.y = acme_f16_bits_to_f32(static_cast<uint16_t>(w >> 16u));
+    return out;
+}
+
+__device__ __forceinline__ uint32_t acme_pack_f16x2(float a, float b) {
+    return static_cast<uint32_t>(acme_f32_to_f16_bits(a))
+         | (static_cast<uint32_t>(acme_f32_to_f16_bits(b)) << 16u);
 }
 
 __device__ __forceinline__ uint16_t acme_rd_u16_le(const uint8_t* p) {

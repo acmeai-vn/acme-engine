@@ -104,7 +104,7 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 | **`v0.9.1`** | 1-layer **EAGLE-3** sidecar (`LlamaForCausalLMEagle3` / `MMEG` v1), 3-layer Vulkan feature tap, HF converter & Colab trainer | `F16` **`35.8 tok/s`** (`+30%`); `Q4_K_M` `61.3%` accept (`K=8`) | Done |
 | **`v0.9.2`** | **`VkEagleDraft`** fully on Vulkan (`Q8_0`/`Q4_0`), **GPU Verify Batch Argmax** (`B × 8 B`), **Auto-Bypass** (`K=0`) | Draft `10.3 →` **`1.63 ms/tok`** (`6.3×`); `Q4_K_M` `103.4`, `F16` **`77.4 tok/s`** (`2.94×`) | Done |
 | **`v0.9.3`** | **Small-Batch `dp4a` Verify** (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, **`56` SPIR-V**) | `bench ngram` **`320.7 tok/s`** (`4.05×`), `EAGLE-3 Q4_K_M` **`131.1 tok/s`** (`1.53×`) | Done |
-| **`v0.10.0`** | Zero-dep **Native CUDA (`sm_75+`)** backend (`gpu-cuda = []`, `libcuda` + `libcublasLt`, `.fatbin` + PTX, `5` `.cu` modules / `40` kernels, **`CUDA Graphs`**) | Check-only verified locally (`ACME_CUDA_CHECK_ONLY=1`); NVIDIA build via `scripts/build_cuda.sh` | **Current** |
+| **`v0.10.0`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `54` kernels: **Split-K Flash-Decoding**, **fused WMMA MMQ prefill** + `cuBLASLt` fallback, **`KVBits` Split-K `dp4a`**, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Check-only verified locally (`ACME_CUDA_CHECK_ONLY=1`); NVIDIA build/bench via Colab or `scripts/build_cuda.sh` | **Current** |
 
 ---
 
