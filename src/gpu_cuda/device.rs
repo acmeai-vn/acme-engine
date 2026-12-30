@@ -917,6 +917,13 @@ impl CudaModules {
         })
     }
 
+    pub fn matvec_rows_per_block(ty: GgmlType) -> u32 {
+        match ty {
+            GgmlType::Q4_K | GgmlType::Q6_K => 8,
+            _ => 4,
+        }
+    }
+
     pub fn matvec_fn(&self, ty: GgmlType) -> Result<CUfunction> {
         match ty {
             GgmlType::Q4_K => Ok(self.matvec_q4_k),

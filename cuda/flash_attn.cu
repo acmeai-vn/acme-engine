@@ -61,7 +61,7 @@ __device__ __forceinline__ int quant_q4_subwarp8(const float4 qv, float* dq_out)
     return acme_pack_i8x4(i0, i1, i2, i3);
 }
 
-#define ACME_FA_MAX_SPLITS 8u
+#define ACME_FA_MAX_SPLITS 16u
 
 // Tiled GQA FlashAttention-2 prefill (head_dim <= 128).
 // Shares K/V tiles across 8 query tokens and pairs of GQA heads (up to 16x DRAM reuse).
@@ -682,6 +682,7 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_part(
 }
 
 // Split-K Flash-Decoding Pass 2: online-softmax merge across `0..split_count`.
+// When `write_q8 != 0 && (head_dim & 31) == 0`, fuses `Q8_1` quantization directly into `q8_out`.
 // Grid: `(n_heads, 1, 1)`, Block: `(32, 1, 1)`.
 extern "C" __global__ void acme_flash_attn_decode_splitk_reduce(
     const float* split_meta,
@@ -689,7 +690,9 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_reduce(
     float* out,
     uint32_t n_heads,
     uint32_t head_dim,
-    uint32_t split_count
+    uint32_t split_count,
+    uint32_t* q8_out,
+    uint32_t write_q8
 ) {
     const uint32_t h = blockIdx.x;
     const uint32_t sc = (split_count > 0u) ? split_count : 1u;
@@ -697,6 +700,8 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_reduce(
         return;
     }
     const uint32_t lane = threadIdx.x & 31u;
+    const bool emit_q8 = (write_q8 != 0u) && ((head_dim & 31u) == 0u);
+    __shared__ int s_q[32];
 
     float m_s[ACME_FA_MAX_SPLITS];
     float l_s[ACME_FA_MAX_SPLITS];
@@ -728,7 +733,11 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_reduce(
 
 #pragma unroll
     for (uint32_t k = 0u; k < 8u; ++k) {
+        if (k * 32u >= head_dim) {
+            break;
+        }
         const uint32_t d = lane + k * 32u;
+        float val = 0.0f;
         if (d < head_dim) {
             float acc = 0.0f;
             for (uint32_t s = 0u; s < sc; ++s) {
@@ -737,7 +746,36 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_reduce(
                     acc += w_s[s] * split_out[ob];
                 }
             }
-            oh[d] = acc * inv_l;
+            val = acc * inv_l;
+        }
+        if (emit_q8) {
+            const float amax = acme_warp_max(fabsf(val));
+            const float d_x = amax / 127.0f;
+            const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int qv = acme_round_away(val * inv_d);
+            if (qv < -127) qv = -127;
+            if (qv > 127) qv = 127;
+            s_q[lane] = qv;
+            const int bsum_lo = acme_warp_sum_i32((lane < 16u) ? qv : 0);
+            const int bsum_hi = acme_warp_sum_i32((lane >= 16u) ? qv : 0);
+            __syncwarp();
+            const size_t blk_off = (static_cast<size_t>(h) * (head_dim >> 5u) + k) * ACME_Q8_1_WORDS;
+            if (lane < 8u) {
+                q8_out[blk_off + 2u + lane] = static_cast<uint32_t>(acme_pack_i8x4(
+                    s_q[lane * 4u + 0u],
+                    s_q[lane * 4u + 1u],
+                    s_q[lane * 4u + 2u],
+                    s_q[lane * 4u + 3u]
+                ));
+            }
+            if (lane == 0u) {
+                q8_out[blk_off + 0u] = __float_as_uint(d_x);
+                q8_out[blk_off + 1u] = (static_cast<uint32_t>(bsum_lo) & 0xFFFFu)
+                                     | ((static_cast<uint32_t>(bsum_hi) & 0xFFFFu) << 16u);
+            }
+            __syncwarp();
+        } else if (d < head_dim) {
+            oh[d] = val;
         }
     }
 }

@@ -1,5 +1,7 @@
 #include "common.cuh"
 
+#define ACME_KVBITS_MAX_SPLITS 16u
+
 // KVBits (MMKV v1) on CUDA: Split-K dp4a Absorbed Latent Attention + f16x2 E_kv / D_k_t / D_v_t.
 // Ports Vulkan v0.8.2 shaders verbatim with device-side `meta_dev` support for CUDA Graphs.
 
@@ -174,11 +176,11 @@ __device__ __forceinline__ void kvbits_write_merged_head(
         const float w3 = (l3 > 0.0f) ? expf(m3 - mg) : 0.0f;
         const float lg = l0 * w0 + l1 * w1 + l2 * w2 + l3 * w3;
         if (lx == 0u) {
-            const size_t mb = (static_cast<size_t>(qh) * 8u + split_id) * 2u;
+            const size_t mb = (static_cast<size_t>(qh) * ACME_KVBITS_MAX_SPLITS + split_id) * 2u;
             split_meta[mb + 0u] = mg;
             split_meta[mb + 1u] = lg;
         }
-        const size_t obase = (static_cast<size_t>(qh) * 8u + split_id) * r;
+        const size_t obase = (static_cast<size_t>(qh) * ACME_KVBITS_MAX_SPLITS + split_id) * r;
         for (uint32_t ri = lx; ri < r; ri += 32u) {
             split_out[obase + ri] = s_o[0][ri] * w0 + s_o[1][ri] * w1
                                   + s_o[2][ri] * w2 + s_o[3][ri] * w3;
@@ -217,7 +219,7 @@ extern "C" __global__ void acme_kvbits_attn_decode_part(
     const uint32_t r = rank;
     const uint32_t hd = head_dim;
     const uint32_t group_sz = n_heads / ((n_kv_heads > 0u) ? n_kv_heads : 1u);
-    if (kvh >= n_kv_heads || split_id >= sc || sc > 8u || r > 256u || group_sz > 8u) {
+    if (kvh >= n_kv_heads || split_id >= sc || sc > ACME_KVBITS_MAX_SPLITS || r > 256u || group_sz > 8u) {
         return;
     }
 
@@ -465,7 +467,7 @@ extern "C" __global__ void acme_kvbits_attn_decode_reduce(
     const uint32_t sc = (split_count > 0u) ? split_count : 1u;
     const uint32_t r = rank;
     const uint32_t hd = head_dim;
-    if (qh >= n_heads || sc > 8u || r > 256u || hd > 256u) {
+    if (qh >= n_heads || sc > ACME_KVBITS_MAX_SPLITS || r > 256u || hd > 256u) {
         return;
     }
 
@@ -474,11 +476,11 @@ extern "C" __global__ void acme_kvbits_attn_decode_reduce(
     __shared__ int s_q[32];
 
     const uint32_t tid = threadIdx.x;
-    float m_s[8];
-    float l_s[8];
+    float m_s[ACME_KVBITS_MAX_SPLITS];
+    float l_s[ACME_KVBITS_MAX_SPLITS];
     float m_global = -3.402823466e+38f;
     for (uint32_t s = 0u; s < sc; ++s) {
-        const size_t mb = (static_cast<size_t>(qh) * 8u + s) * 2u;
+        const size_t mb = (static_cast<size_t>(qh) * ACME_KVBITS_MAX_SPLITS + s) * 2u;
         const float ms = split_meta[mb + 0u];
         const float ls = split_meta[mb + 1u];
         m_s[s] = ms;
@@ -488,7 +490,7 @@ extern "C" __global__ void acme_kvbits_attn_decode_reduce(
         }
     }
 
-    float w_s[8];
+    float w_s[ACME_KVBITS_MAX_SPLITS];
     float l_global = 0.0f;
     for (uint32_t s = 0u; s < sc; ++s) {
         if (l_s[s] > 0.0f) {
@@ -505,7 +507,7 @@ extern "C" __global__ void acme_kvbits_attn_decode_reduce(
         float acc = 0.0f;
         for (uint32_t s = 0u; s < sc; ++s) {
             if (w_s[s] > 0.0f) {
-                acc += w_s[s] * split_out[(static_cast<size_t>(qh) * 8u + s) * r + ri];
+                acc += w_s[s] * split_out[(static_cast<size_t>(qh) * ACME_KVBITS_MAX_SPLITS + s) * r + ri];
             }
         }
         s_olat[ri] = acc * inv_l;

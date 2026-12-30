@@ -26,11 +26,15 @@ use crate::parity::{ForwardTrace, LayerTrace};
 
 const W_F16_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_VERIFY_BATCH: usize = 16;
-const FA_MAX_SPLITS: usize = 8;
+const FA_MAX_SPLITS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CudaPrefillMode {
+    /// Default: `batch >= 64` -> pre-warmed `cuBLASLt` Tensor Cores, `10 <= batch < 64` -> WMMA MMQ.
+    Auto,
+    /// Explicit `ACME_CUDA_PREFILL_MODE=mmq`.
     MmqWmma,
+    /// Explicit `ACME_CUDA_PREFILL_MODE=cublas`.
     Cublas,
 }
 
@@ -48,8 +52,9 @@ impl CudaPrefillMode {
             .map(|v| v.trim().to_ascii_lowercase())
             .as_deref()
         {
+            Some("mmq") => Self::MmqWmma,
             Some("cublas") => Self::Cublas,
-            _ => Self::MmqWmma,
+            _ => Self::Auto,
         }
     }
 }
@@ -164,7 +169,6 @@ pub struct CudaSession {
     attn_buf: CudaBuffer,
     fa_split_meta: CudaBuffer,
     fa_split_out: CudaBuffer,
-    proj_buf: CudaBuffer,
     gate_buf: CudaBuffer,
     up_buf: CudaBuffer,
     act_buf: CudaBuffer,
@@ -272,7 +276,7 @@ impl CudaSession {
 
         let ctx = CudaContext::open(gpu_adapter)?;
         let stream = CudaStream::new(Arc::clone(&ctx))?;
-        let cublas = if prefill_mode == CudaPrefillMode::Cublas {
+        let cublas = if prefill_mode != CudaPrefillMode::MmqWmma {
             Some(CudaCublasLt::new(Arc::clone(&ctx), &stream)?)
         } else {
             None
@@ -375,12 +379,11 @@ impl CudaSession {
         let attn_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * q_w * 4)?;
         let fa_split_meta = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, split_meta_bytes)?;
         let fa_split_out = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, split_out_bytes)?;
-        let proj_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * d * 4)?;
         let gate_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * ffn * 4)?;
         let up_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * ffn * 4)?;
         let act_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * ffn * 4)?;
         let q8_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, q8_bytes)?;
-        let (x_f16_buf, w_f16_scratch) = if prefill_mode == CudaPrefillMode::Cublas {
+        let (x_f16_buf, w_f16_scratch) = if prefill_mode != CudaPrefillMode::MmqWmma {
             (
                 Some(CudaBuffer::zeroed(Arc::clone(&ctx), &stream, x_f16_bytes)?),
                 Some(CudaBuffer::zeroed(
@@ -410,6 +413,48 @@ impl CudaSession {
         let out_val = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, GPU_TOPK_MAX * 4)?;
         let batch_argmax_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, MAX_VERIFY_BATCH * 4)?;
         let grammar_mask_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, mask_words * 8)?;
+
+        // Pre-warm `cuBLASLt` heuristic cache & cubin loading for unique layer shapes
+        // BEFORE capturing `baseline_allocs` so decode reports strictly 0 GPU allocations.
+        if let (Some(ref cublas), Some(ref x_f16), Some(ref w_f16)) =
+            (&cublas, &x_f16_buf, &w_f16_scratch)
+        {
+            if let Some(lw0) = layers.first() {
+                if batch_cap >= 64 {
+                    let shapes = [
+                        (lw0.attn_q.out_dim, lw0.attn_q.in_dim, q_buf.ptr()),
+                        (lw0.attn_k.out_dim, lw0.attn_k.in_dim, k_buf.ptr()),
+                        (lw0.attn_v.out_dim, lw0.attn_v.in_dim, v_buf.ptr()),
+                        (lw0.attn_out.out_dim, lw0.attn_out.in_dim, x_buf.ptr()),
+                        (lw0.ffn_gate.out_dim, lw0.ffn_gate.in_dim, gate_buf.ptr()),
+                        (lw0.ffn_up.out_dim, lw0.ffn_up.in_dim, up_buf.ptr()),
+                        (lw0.ffn_down.out_dim, lw0.ffn_down.in_dim, x_buf.ptr()),
+                    ];
+                    let mut seen: Vec<(usize, usize)> = Vec::with_capacity(shapes.len());
+                    for (n, k, out_ptr) in shapes {
+                        if seen.contains(&(n, k)) || k == 0 || n == 0 {
+                            continue;
+                        }
+                        seen.push((n, k));
+                        let n_tile = n.min((W_F16_SCRATCH_BYTES / (k * 2).max(1)).max(1));
+                        cublas.gemm_f16_nt_to_f32(
+                            &stream,
+                            batch_cap,
+                            n_tile,
+                            k,
+                            x_f16.ptr(),
+                            w_f16.ptr(),
+                            out_ptr,
+                            1.0,
+                            0.0,
+                        )?;
+                    }
+                    stream.sync()?;
+                    x_buf.memset_zero(&stream)?;
+                    stream.sync()?;
+                }
+            }
+        }
 
         let graphs_enabled = std::env::var("ACME_CUDA_GRAPHS")
             .map(|v| v.trim() != "0")
@@ -445,7 +490,6 @@ impl CudaSession {
             attn_buf,
             fa_split_meta,
             fa_split_out,
-            proj_buf,
             gate_buf,
             up_buf,
             act_buf,
@@ -674,7 +718,9 @@ impl CudaSession {
                 &mut out_u as *mut _ as *mut c_void,
                 &mut acc_u as *mut _ as *mut c_void,
             ];
-            let gx = (mat.out_dim as u32).div_ceil(4).max(1);
+            let gx = (mat.out_dim as u32)
+                .div_ceil(CudaModules::matvec_rows_per_block(mat.ty))
+                .max(1);
             // SAFETY: Args match `acme_matvec_*`.
             return unsafe {
                 launch_kernel(
@@ -723,9 +769,14 @@ impl CudaSession {
             };
         }
 
-        // Prefill `batch >= 10`: default fused WMMA Tensor Core MMQ (0 intermediate VRAM scratch),
-        // or `ACME_CUDA_PREFILL_MODE=cublas` comparison/fallback.
-        if self.prefill_mode == CudaPrefillMode::MmqWmma {
+        // Prefill `batch >= 10`: Auto routes `batch >= 64` to pre-warmed `cuBLASLt` Tensor Cores
+        // and `10 <= batch < 64` to fused WMMA MMQ (`mmq`/`cublas` env vars override explicitly).
+        let use_mmq = match self.prefill_mode {
+            CudaPrefillMode::MmqWmma => true,
+            CudaPrefillMode::Cublas => false,
+            CudaPrefillMode::Auto => batch < 64,
+        };
+        if use_mmq {
             let f = self.mods.mmq_prefill_fn(mat.ty)?;
             let mut w_p = mat.buf.ptr();
             let mut x_p = x_f32.ptr();
@@ -815,7 +866,11 @@ impl CudaSession {
                     &mut r0_u as *mut _ as *mut c_void,
                     &mut nr_u as *mut _ as *mut c_void,
                 ];
-                let gx = (mat.in_dim as u32).div_ceil(256).max(1);
+                let gx = if matches!(mat.ty, GgmlType::Q4_K | GgmlType::Q6_K) {
+                    ((mat.in_dim >> 3) as u32).div_ceil(256).max(1)
+                } else {
+                    (mat.in_dim as u32).div_ceil(256).max(1)
+                };
                 // SAFETY: Args match `acme_dequant_f16_*`.
                 unsafe {
                     launch_kernel(
@@ -871,29 +926,6 @@ impl CudaSession {
                 y_out.ptr(),
                 1.0,
                 beta,
-            )
-        }
-    }
-
-    fn launch_add_inplace(&self, y: &CudaBuffer, x: &CudaBuffer, n_elems: usize) -> Result<()> {
-        let mut y_p = y.ptr();
-        let mut x_p = x.ptr();
-        let mut n_u = n_elems as u32;
-        let mut params: [*mut c_void; 3] = [
-            &mut y_p as *mut _ as *mut c_void,
-            &mut x_p as *mut _ as *mut c_void,
-            &mut n_u as *mut _ as *mut c_void,
-        ];
-        let gx = (n_elems as u32).div_ceil(256).max(1);
-        // SAFETY: Args match `acme_add_inplace`.
-        unsafe {
-            launch_kernel(
-                &self.stream,
-                self.mods.add_inplace,
-                (gx, 1, 1),
-                (256, 1, 1),
-                &mut params,
-                "acme_add_inplace",
             )
         }
     }
@@ -1215,77 +1247,88 @@ impl CudaSession {
                     )?;
                 }
             }
-        } else if batch == 1 && self.splitk_enabled {
-            let mut q_p = self.q_buf.ptr();
-            let mut kc_p = self.kv.k_buf.ptr();
-            let mut vc_p = self.kv.v_buf.ptr();
-            let mut ks_p = self.kv.k_scales.ptr();
-            let mut vs_p = self.kv.v_scales.ptr();
-            let mut sm_p = self.fa_split_meta.ptr();
-            let mut so_p = self.fa_split_out.ptr();
-            let mut meta_p = self.graph_meta_dev.ptr();
-            let mut sp_u = start_pos as u32;
-            let mut up_u = u32::from(use_pos_dev);
-            let mut layer_u = layer as u32;
-            let mut n_ctx_u = self.kv.n_ctx as u32;
-            let mut nh_u = self.cfg.n_heads as u32;
-            let mut nkvh_u = self.cfg.n_kv_heads as u32;
-            let mut hd_u = self.cfg.head_dim as u32;
-            let mut kv_ty_u = kv_ty;
-            let mut grp_u = self.kv.q8_group_size as u32;
-            let mut sc_u = FA_MAX_SPLITS as u32;
-            let mut sc = scale;
-            let mut p1: [*mut c_void; 19] = [
-                &mut q_p as *mut _ as *mut c_void,
-                &mut kc_p as *mut _ as *mut c_void,
-                &mut vc_p as *mut _ as *mut c_void,
-                &mut ks_p as *mut _ as *mut c_void,
-                &mut vs_p as *mut _ as *mut c_void,
-                &mut sm_p as *mut _ as *mut c_void,
-                &mut so_p as *mut _ as *mut c_void,
-                &mut meta_p as *mut _ as *mut c_void,
-                &mut sp_u as *mut _ as *mut c_void,
-                &mut up_u as *mut _ as *mut c_void,
-                &mut layer_u as *mut _ as *mut c_void,
-                &mut n_ctx_u as *mut _ as *mut c_void,
-                &mut nh_u as *mut _ as *mut c_void,
-                &mut nkvh_u as *mut _ as *mut c_void,
-                &mut hd_u as *mut _ as *mut c_void,
-                &mut kv_ty_u as *mut _ as *mut c_void,
-                &mut grp_u as *mut _ as *mut c_void,
-                &mut sc_u as *mut _ as *mut c_void,
-                &mut sc as *mut _ as *mut c_void,
-            ];
-            // SAFETY: Args match `acme_flash_attn_decode_splitk_part`.
-            unsafe {
-                launch_kernel(
-                    &self.stream,
-                    self.mods.flash_attn_decode_splitk_part,
-                    (self.cfg.n_kv_heads as u32, FA_MAX_SPLITS as u32, 1),
-                    (32, 4, 1),
-                    &mut p1,
-                    "acme_flash_attn_decode_splitk_part",
-                )?;
-            }
-            let mut out_p = self.attn_buf.ptr();
-            let mut p2: [*mut c_void; 6] = [
-                &mut sm_p as *mut _ as *mut c_void,
-                &mut so_p as *mut _ as *mut c_void,
-                &mut out_p as *mut _ as *mut c_void,
-                &mut nh_u as *mut _ as *mut c_void,
-                &mut hd_u as *mut _ as *mut c_void,
-                &mut sc_u as *mut _ as *mut c_void,
-            ];
-            // SAFETY: Args match `acme_flash_attn_decode_splitk_reduce`.
-            unsafe {
-                launch_kernel(
-                    &self.stream,
-                    self.mods.flash_attn_decode_splitk_reduce,
-                    (self.cfg.n_heads as u32, 1, 1),
-                    (32, 1, 1),
-                    &mut p2,
-                    "acme_flash_attn_decode_splitk_reduce",
-                )?;
+        } else if self.splitk_enabled && batch <= 9 {
+            let write_q8 = !matches!(lw.attn_out.ty, GgmlType::F16 | GgmlType::F32)
+                && self.cfg.head_dim.is_multiple_of(32);
+            attn_emitted_q8 = write_q8;
+            let q_w = self.cfg.q_width();
+            let q8_row_bytes = (q_w / 32) * Q8_1_BLOCK_BYTES;
+            for t in 0..batch {
+                let mut q_p = self.q_buf.ptr() + (t * q_w * 4) as u64;
+                let mut kc_p = self.kv.k_buf.ptr();
+                let mut vc_p = self.kv.v_buf.ptr();
+                let mut ks_p = self.kv.k_scales.ptr();
+                let mut vs_p = self.kv.v_scales.ptr();
+                let mut sm_p = self.fa_split_meta.ptr();
+                let mut so_p = self.fa_split_out.ptr();
+                let mut meta_p = self.graph_meta_dev.ptr();
+                let mut sp_u = (start_pos + t) as u32;
+                let mut up_u = u32::from(batch == 1 && use_pos_dev);
+                let mut layer_u = layer as u32;
+                let mut n_ctx_u = self.kv.n_ctx as u32;
+                let mut nh_u = self.cfg.n_heads as u32;
+                let mut nkvh_u = self.cfg.n_kv_heads as u32;
+                let mut hd_u = self.cfg.head_dim as u32;
+                let mut kv_ty_u = kv_ty;
+                let mut grp_u = self.kv.q8_group_size as u32;
+                let mut sc_u = FA_MAX_SPLITS as u32;
+                let mut sc = scale;
+                let mut p1: [*mut c_void; 19] = [
+                    &mut q_p as *mut _ as *mut c_void,
+                    &mut kc_p as *mut _ as *mut c_void,
+                    &mut vc_p as *mut _ as *mut c_void,
+                    &mut ks_p as *mut _ as *mut c_void,
+                    &mut vs_p as *mut _ as *mut c_void,
+                    &mut sm_p as *mut _ as *mut c_void,
+                    &mut so_p as *mut _ as *mut c_void,
+                    &mut meta_p as *mut _ as *mut c_void,
+                    &mut sp_u as *mut _ as *mut c_void,
+                    &mut up_u as *mut _ as *mut c_void,
+                    &mut layer_u as *mut _ as *mut c_void,
+                    &mut n_ctx_u as *mut _ as *mut c_void,
+                    &mut nh_u as *mut _ as *mut c_void,
+                    &mut nkvh_u as *mut _ as *mut c_void,
+                    &mut hd_u as *mut _ as *mut c_void,
+                    &mut kv_ty_u as *mut _ as *mut c_void,
+                    &mut grp_u as *mut _ as *mut c_void,
+                    &mut sc_u as *mut _ as *mut c_void,
+                    &mut sc as *mut _ as *mut c_void,
+                ];
+                // SAFETY: Args match `acme_flash_attn_decode_splitk_part`.
+                unsafe {
+                    launch_kernel(
+                        &self.stream,
+                        self.mods.flash_attn_decode_splitk_part,
+                        (self.cfg.n_kv_heads as u32, FA_MAX_SPLITS as u32, 1),
+                        (32, 4, 1),
+                        &mut p1,
+                        "acme_flash_attn_decode_splitk_part",
+                    )?;
+                }
+                let mut out_p = self.attn_buf.ptr() + (t * q_w * 4) as u64;
+                let mut q8_p = self.q8_buf.ptr() + (t * q8_row_bytes) as u64;
+                let mut wq_u = u32::from(write_q8);
+                let mut p2: [*mut c_void; 8] = [
+                    &mut sm_p as *mut _ as *mut c_void,
+                    &mut so_p as *mut _ as *mut c_void,
+                    &mut out_p as *mut _ as *mut c_void,
+                    &mut nh_u as *mut _ as *mut c_void,
+                    &mut hd_u as *mut _ as *mut c_void,
+                    &mut sc_u as *mut _ as *mut c_void,
+                    &mut q8_p as *mut _ as *mut c_void,
+                    &mut wq_u as *mut _ as *mut c_void,
+                ];
+                // SAFETY: Args match `acme_flash_attn_decode_splitk_reduce`.
+                unsafe {
+                    launch_kernel(
+                        &self.stream,
+                        self.mods.flash_attn_decode_splitk_reduce,
+                        (self.cfg.n_heads as u32, 1, 1),
+                        (32, 1, 1),
+                        &mut p2,
+                        "acme_flash_attn_decode_splitk_reduce",
+                    )?;
+                }
             }
         } else if batch == 1 {
             let mut q_p = self.q_buf.ptr();
@@ -1390,8 +1433,7 @@ impl CudaSession {
         {
             self.launch_quantize_q8_1(&self.attn_buf, batch * self.cfg.q_width())?;
         }
-        self.launch_linear(&lw.attn_out, &self.attn_buf, &self.proj_buf, batch, false)?;
-        self.launch_add_inplace(&self.x_buf, &self.proj_buf, batch * d)?;
+        self.launch_linear(&lw.attn_out, &self.attn_buf, &self.x_buf, batch, true)?;
 
         let post_attn = if trace_out.is_some() {
             let mut b = vec![0u8; d * 4];

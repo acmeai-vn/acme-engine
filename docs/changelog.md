@@ -37,7 +37,9 @@ This document tracks every release of **ACME Engine (`acme-engine`, originally d
 | **`v0.9.1`** *(EAGLE-3 sidecar)* | `a02691b` | **`F16` + SpecForge**: **`35.8 tok/s`** *(`+30%` vs `27.5`)* · **`Q4_K_M`**: `61.3%` accept (`K=8`) | **`LlamaForCausalLMEagle3`** sidecar (`MMEG` v1), HF converter (`convert_hf_eagle3.py`), Colab GPU trainer (`train_eagle3.py`), 3-layer Vulkan feature tap (`0` shader edits) |
 | **`v0.9.2`** *(EAGLE-3 GPU Draft)* | `7ab805e` | **`Q4_K_M`**: **`103.4 tok/s`** *(`+26.6%` vs `81.7`)* · **`F16`**: **`77.4 tok/s`** *(`2.94×` vs `26.3`)* | `VkEagleDraft` 1-layer GPU Vulkan (`0` `.spv` edits, `Q8_0` default, `Q4_0` via `MM_EAGLE3_GPU_QUANT=q4`), GPU Verify Batch Argmax (`B × 8 B`), Auto-Bypass `K=0` (draft `10.3 → 1.63 ms/tok`, **`6.3×`**) |
 | **`v0.9.3`** *(Small-Batch `dp4a`)* | `b2e8eac` | **`bench ngram`**: **`320.7 tok/s`** *(`4.05×`)* · **`E3 Q4_K_M`**: **`131.1 tok/s`** *(`1.53×`)* | 4 shaders `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, `0` shared mem, `0` spill), **`56` SPIR-V shaders**, verify `~25 → ~15.5 ms`, 5-tok prefill `47.9 → 18.2 ms` |
-| **`v0.10.0`** *(Native CUDA `sm_75+`)* | current | *check-only verified locally (no local `nvcc`)* | Zero-dep `gpu-cuda = []`, `6` `.cu` (`54` kernels): **Split-K Flash-Decoding**, **fused WMMA MMQ prefill**, **`KVBits` `dp4a`**, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb) |
+| **`v0.10.0`** *(Native CUDA `sm_75+`)* | `ac96d85` | `kv=q8 pp512`: `721.0 / 50.8` · `KVBits pp2048`: **`893.0 / 58.3`** | Zero-dep `gpu-cuda = []`, `6` `.cu` (`54` kernels): **Split-K Flash-Decoding**, **WMMA MMQ**, **`KVBits` `dp4a`**, **CUDA Graphs**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb) |
+| **`v0.10.1`** *(CUDA 4-Point Pack)* | `d2d1ce1` | **`kv=f16`**: `3166.5 / 227.7` · **`kv=q8`**: `3171.2 / 225.1` · **`ngram`**: **`244.4`** | `32/32`-lane `dp4a`, 4-warp GQA Split-K + tiled GQA FA2, `BK=64` WMMA, last-token `lm_head` (**`+3.60×` decode, `+6.36×` `pp2048`**) |
+| **`v0.10.2`** *(CUDA Opt Pack)* | current | *pending Colab GPU run* | Decode fusion (`attn_out` residual + `Q8_1` in Split-K-16 reduce), 2-row/warp `Q4_K`/`Q6_K`, **`Auto` pre-warmed `cuBLASLt`**, vectorized `dequant_f16`, small-batch Split-K verify, greedy GPU `batch_argmax`, fair warm-up |
 
 ---
 
@@ -379,3 +381,20 @@ This document tracks every release of **ACME Engine (`acme-engine`, originally d
   2. **`flash_attn.cu`:** Upgraded Split-K decode to **`4` warps/block + GQA-grouped KV reuse** with vectorized `int32` + `__dp4a` for `Q8_G` (`head_dim=128`, 8-lane sub-warp Q quant, zero scale division) and `uint2` for `F16`; upgraded prefill to **tiled GQA FlashAttention-2** (`sK/sV[32][128]` = `16 KB` LDS, 8 query tokens × 2 GQA heads = up to `16×` DRAM reuse).
   3. **Last-token `lm_head` & cached `cuBLASLt`:** Prefill now computes `lm_head` (`151,936 × 1,024`) only for the final token (`LmHeadMode::LastToken`) instead of all `512` tokens, cutting `99.8%` of wasted prefill `lm_head` work; `CudaCublasLt` caches `desc`, `pref`, and per-shape heuristic algorithms.
   4. **`prefill_gemm.cu`:** Upgraded fused WMMA MMQ to **`BK=64` (`22.5 KB` LDS)** with `float4` `sA` loads, single-read paired `Q4_K`/`Q6_K` `sB` dequant, zero-roundtrip `F16`, and faster aligned `acme_dequant_f16_{q4_k,q6_k}` for `cuBLASLt` comparison.
+- **Measured on real NVIDIA Colab GPU (`Qwen3-0.6B Q4_K_M`, `d2d1ce1`, `5/5` `cuda_parity` PASS in `1.65s`, `1-cos = 3.38e-10`):**
+  - `MMQ + Split-K + Graphs (kv=f16, pp512/tg128)`: **`3,166.5 / 227.7 tok/s`** (`+3.60×` decode vs `v0.10.0` `63.3`)
+  - `MMQ + No-Graphs (kv=q8, pp512/tg128, warm)`: **`3,149.7 / 225.1 tok/s`**
+  - `MMQ + No-SplitK (kv=q8, pp512/tg128, warm)`: **`3,171.2 / 18.0 tok/s`**
+  - `MMQ + Split-K + Graphs (kv=q8, pp2048/tg128)`: **`2,058.8 / 171.8 tok/s`** (`+6.05×` / `+6.36×` vs `v0.10.0` `340.4 / 27.0`)
+  - `--draft-ngram 3 (K=4, 96% accept, kv=q8)`: **`3,130.7 / 244.4 tok/s`** (`+5.44×` vs `v0.10.0` `44.9`)
+  - Reference `llama.cpp` CUDA (same GGUF): `kv=q8_0 pp512/tg128` **`9,762.3 / 281.4`**, `kv=f16 pp512/tg128` **`10,793.5 / 286.6`**, `kv=q8_0 pp2048/tg128` **`8,946.6 / 281.4`**.
+
+---
+
+### `v0.10.2` — CUDA Optimization Pack (Decode Fusion, 2-Row/Warp `dp4a`, Pre-Warmed `Auto` `cuBLASLt`, Fast Verify & Greedy `batch_argmax`)
+- **Changes applied:**
+  1. **Decode fusion & `FA_MAX_SPLITS = 16`:** Fused `attn_out` residual add directly into `x_buf` (`accum_y = true`, removing `28` `acme_add_inplace` launches and `proj_buf`); fused `Q8_1` activation quantization into the tail of `acme_flash_attn_decode_splitk_reduce` (8 params, removing `28` `acme_quantize_q8_1` launches per token); bumped `ACME_FA_MAX_SPLITS`, `ACME_KVBITS_MAX_SPLITS`, and `FA_MAX_SPLITS` from `8` → `16` (`128` blocks at `pp2048`).
+  2. **2-row/warp `Q4_K`/`Q6_K` GEMV:** Upgraded `acme_matvec_q4_k_dp4a` and `acme_matvec_q6_k_dp4a` to compute `2` rows per warp (`8` rows/block) reusing each `x_q8` load in registers; added `CudaModules::matvec_rows_per_block(ty)` shared by `session.rs` and `eagle.rs`.
+  3. **Pre-warmed `cuBLASLt` & `CudaPrefillMode::Auto`:** New default `Auto` mode routes `batch >= 64` to **pre-warmed `cuBLASLt` Tensor Cores** and `10 <= batch < 64` to fused WMMA MMQ (`mmq` / `cublas` env overrides retained); pre-warms heuristic cache & cubin loading for layer 0's unique shapes at init (before `baseline_allocs`); vectorized `acme_dequant_f16_{q4_k,q6_k}` with `uint2` (`4×FP16`) stores.
+  4. **Fast small-batch verify (`2 <= batch <= 9`) & greedy GPU `batch_argmax`:** Replaced the under-utilized 8-block `acme_flash_attn_prefill` launch for `batch <= 9` with Split-K-16 decode per token; added `Session::supports_gpu_batch_argmax()` and wired GPU `batch_argmax` (`20 B` DtoH instead of `3.04 MB` logits) into greedy `PromptLookupRunner` and `SpeculativeRunner`.
+  5. **Fair GPU warm-up:** Added a brief 16-token prefill + 2-step decode warm-up before timing in `bench.rs` and `--draft-ngram` bench in `main.rs` (matching `llama-bench`), and updated [`notebooks/acme_engine_cuda_colab.ipynb`](../notebooks/acme_engine_cuda_colab.ipynb) Cell 7 to benchmark `Auto`, `MMQ`, `cuBLASLt`, `No-Graphs`, `kv=f16`, `pp2048`, and `--draft-ngram 3`.

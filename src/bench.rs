@@ -277,6 +277,20 @@ pub fn run_bench(model: &Model<'_>, bpe: &Bpe, cfg: &BenchConfig) -> Result<Benc
     )?;
     let mut sampler = Sampler::new(model.cfg.vocab, SamplerConfig::greedy());
 
+    // Warm up GPU clocks, cuBLASLt heuristics, and CUDA Graph capture before timing
+    // (fair steady-state comparison with `llama-bench`).
+    let label = session.backend_label();
+    let is_gpu = label.contains("cuda") || label.contains("vulkan") || label.contains("wgpu");
+    if is_gpu && ctx >= 18 {
+        let w_len = n_prompt.clamp(1, 16);
+        let _ = session.prefill(&prompt[..w_len])?;
+        for _ in 0..2.min(n_gen) {
+            let _ = session.step_sample(prompt_token, &mut sampler, &[], None, false)?;
+        }
+        session.reset();
+        sampler = Sampler::new(model.cfg.vocab, SamplerConfig::greedy());
+    }
+
     let t0 = Instant::now();
     let logits = session.prefill(&prompt)?;
     let prefill_s = t0.elapsed().as_secs_f64();

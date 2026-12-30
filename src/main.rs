@@ -2200,6 +2200,18 @@ fn cmd_bench(opts: &Options) -> Result<ExitCode> {
             .ctx_size
             .unwrap_or_else(|| (n_prompt + n_gen + 16).min(model.cfg.n_ctx));
         let mut target_sess = Session::with_options(&model, ctx, opts.session_options())?;
+        let mut st = Sampler::new(model.cfg.vocab, SamplerConfig::greedy());
+        let label = target_sess.backend_label();
+        let is_gpu = label.contains("cuda") || label.contains("vulkan") || label.contains("wgpu");
+        if is_gpu && ctx >= 18 && !prompt_ids.is_empty() {
+            let w_len = prompt_ids.len().min(16);
+            let _ = target_sess.prefill(&prompt_ids[..w_len])?;
+            for _ in 0..2.min(n_gen) {
+                let _ = target_sess.step_sample(prompt_ids[0], &mut st, &[], None, false)?;
+            }
+            target_sess.reset();
+            st = Sampler::new(model.cfg.vocab, SamplerConfig::greedy());
+        }
         let t_prefill = Instant::now();
         if prompt_ids.len() > 1 {
             target_sess.prefill(&prompt_ids[..prompt_ids.len() - 1])?;
@@ -2207,7 +2219,6 @@ fn cmd_bench(opts: &Options) -> Result<ExitCode> {
         let prefill_s = t_prefill.elapsed().as_secs_f64();
         target_sess.reset();
 
-        let mut st = Sampler::new(model.cfg.vocab, SamplerConfig::greedy());
         let mut runner = PromptLookupRunner::new(
             PromptLookupConfig {
                 max_ngram: ngram_n,

@@ -16,25 +16,45 @@ extern "C" __global__ void acme_dequant_f16_q4_k(
     const uint32_t nb = in_dim >> 8u;
     const uint8_t* src_row = w + static_cast<size_t>(row_start + r) * nb * 144u;
     uint16_t* dst_row = dst_f16 + static_cast<size_t>(r) * in_dim;
-    const uint32_t total_pairs = nb * 128u;
+    // 1 uint32_t qs word per thread -> 8 FP16 outputs (2 aligned uint2 stores).
+    const uint32_t total_words = nb * 32u;
     for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-         idx < total_pairs;
+         idx < total_words;
          idx += gridDim.x * blockDim.x) {
-        const uint32_t sb = idx >> 7u;
-        const uint32_t in128 = idx & 127u;
-        const uint32_t group64 = in128 >> 5u;
-        const uint32_t l = in128 & 31u;
+        const uint32_t sb = idx >> 5u;
+        const uint32_t w_in_sb = idx & 31u;
+        const uint32_t group64 = w_in_sb >> 3u;
+        const uint32_t k = w_in_sb & 7u;
         const uint32_t* bp32 = reinterpret_cast<const uint32_t*>(src_row + static_cast<size_t>(sb) * 144u);
         const float2 dd = acme_unpack_f16x2(bp32[0]);
         const uint8_t* scales = reinterpret_cast<const uint8_t*>(bp32 + 1u);
         uint32_t sc0 = 0u, m0 = 0u, sc1 = 0u, m1 = 0u;
         acme_q4k_scale_min(group64 * 2u + 0u, scales, &sc0, &m0);
         acme_q4k_scale_min(group64 * 2u + 1u, scales, &sc1, &m1);
-        const uint32_t qword = bp32[4u + group64 * 8u + (l >> 2u)];
-        const uint32_t qbyte = (qword >> ((l & 3u) * 8u)) & 0xFFu;
-        const uint32_t dst_base = sb * 256u + group64 * 64u + l;
-        dst_row[dst_base] = acme_f32_to_f16_bits(dd.x * static_cast<float>(sc0 * (qbyte & 0x0Fu)) - dd.y * static_cast<float>(m0));
-        dst_row[dst_base + 32u] = acme_f32_to_f16_bits(dd.x * static_cast<float>(sc1 * (qbyte >> 4u)) - dd.y * static_cast<float>(m1));
+        const float ds0 = dd.x * static_cast<float>(sc0);
+        const float dm0 = dd.y * static_cast<float>(m0);
+        const float ds1 = dd.x * static_cast<float>(sc1);
+        const float dm1 = dd.y * static_cast<float>(m1);
+        const uint32_t qword = bp32[4u + w_in_sb];
+        const uint32_t b0 = (qword >> 0u) & 0xFFu;
+        const uint32_t b1 = (qword >> 8u) & 0xFFu;
+        const uint32_t b2 = (qword >> 16u) & 0xFFu;
+        const uint32_t b3 = (qword >> 24u) & 0xFFu;
+        const uint2 lo_v = make_uint2(
+            acme_pack_f16x2(ds0 * static_cast<float>(b0 & 0x0Fu) - dm0,
+                            ds0 * static_cast<float>(b1 & 0x0Fu) - dm0),
+            acme_pack_f16x2(ds0 * static_cast<float>(b2 & 0x0Fu) - dm0,
+                            ds0 * static_cast<float>(b3 & 0x0Fu) - dm0)
+        );
+        const uint2 hi_v = make_uint2(
+            acme_pack_f16x2(ds1 * static_cast<float>(b0 >> 4u) - dm1,
+                            ds1 * static_cast<float>(b1 >> 4u) - dm1),
+            acme_pack_f16x2(ds1 * static_cast<float>(b2 >> 4u) - dm1,
+                            ds1 * static_cast<float>(b3 >> 4u) - dm1)
+        );
+        const uint32_t dst_base = sb * 256u + group64 * 64u + k * 4u;
+        reinterpret_cast<uint2*>(dst_row + dst_base)[0] = lo_v;
+        reinterpret_cast<uint2*>(dst_row + dst_base + 32u)[0] = hi_v;
     }
 }
 
@@ -50,30 +70,51 @@ extern "C" __global__ void acme_dequant_f16_q6_k(
     const uint32_t nb = in_dim >> 8u;
     const uint8_t* src_row = w + static_cast<size_t>(row_start + r) * nb * 212u;
     uint16_t* dst_row = dst_f16 + static_cast<size_t>(r) * in_dim;
-    const uint32_t total_pairs = nb * 128u;
+    // 1 uint32_t word group per thread -> 8 FP16 outputs (2 aligned uint2 stores).
+    const uint32_t total_words = nb * 32u;
     for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-         idx < total_pairs;
+         idx < total_words;
          idx += gridDim.x * blockDim.x) {
-        const uint32_t sb = idx >> 7u;
-        const uint32_t in128 = idx & 127u;
-        const uint32_t n_half = in128 >> 6u;
-        const uint32_t pair_q = (in128 >> 5u) & 1u;
-        const uint32_t l = in128 & 31u;
-        const uint32_t is = l >> 4u;
+        const uint32_t sb = idx >> 5u;
+        const uint32_t w_in_sb = idx & 31u;
+        const uint32_t n_half = w_in_sb >> 4u;
+        const uint32_t pair_q = (w_in_sb >> 3u) & 1u;
+        const uint32_t k = w_in_sb & 7u;
+        const uint32_t is = k >> 2u;
         const uint8_t* bp = src_row + static_cast<size_t>(sb) * 212u;
         const uint32_t* bp32 = reinterpret_cast<const uint32_t*>(bp);
+        const uint32_t* ql32 = bp32;
+        const uint32_t* qh32 = bp32 + 32u;
         const int8_t* sc = reinterpret_cast<const int8_t*>(bp + 192u);
         const float d = acme_f16_bits_to_f32(static_cast<uint16_t>(bp32[52] & 0xFFFFu));
         const uint32_t ql_sh = pair_q * 4u;
         const uint32_t quad0 = pair_q * 2u;
-        const uint32_t q0_b = (bp[n_half * 64u + l] >> ql_sh) & 0x0Fu;
-        const uint32_t q1_b = (bp[n_half * 64u + 32u + l] >> ql_sh) & 0x0Fu;
-        const uint32_t qh_b = bp[128u + n_half * 32u + l];
-        const int q0 = static_cast<int>(q0_b | (((qh_b >> (quad0 * 2u)) & 3u) << 4u)) - 32;
-        const int q1 = static_cast<int>(q1_b | (((qh_b >> ((quad0 + 1u) * 2u)) & 3u) << 4u)) - 32;
-        const uint32_t dst_base = sb * 256u + n_half * 128u + pair_q * 64u + l;
-        dst_row[dst_base] = acme_f32_to_f16_bits(d * static_cast<float>(sc[n_half * 8u + quad0 * 2u + is]) * static_cast<float>(q0));
-        dst_row[dst_base + 32u] = acme_f32_to_f16_bits(d * static_cast<float>(sc[n_half * 8u + (quad0 + 1u) * 2u + is]) * static_cast<float>(q1));
+        const uint32_t ql0_w = ql32[n_half * 16u + k];
+        const uint32_t ql1_w = ql32[n_half * 16u + 8u + k];
+        const uint32_t qh_w = qh32[n_half * 8u + k];
+        const float d0 = d * static_cast<float>(sc[n_half * 8u + quad0 * 2u + is]);
+        const float d1 = d * static_cast<float>(sc[n_half * 8u + (quad0 + 1u) * 2u + is]);
+        const uint32_t q0_sh = quad0 * 2u;
+        const uint32_t q1_sh = (quad0 + 1u) * 2u;
+        const int q0_0 = static_cast<int>((((ql0_w >> 0u) >> ql_sh) & 0x0Fu) | ((((qh_w >> 0u) >> q0_sh) & 3u) << 4u)) - 32;
+        const int q0_1 = static_cast<int>((((ql0_w >> 8u) >> ql_sh) & 0x0Fu) | ((((qh_w >> 8u) >> q0_sh) & 3u) << 4u)) - 32;
+        const int q0_2 = static_cast<int>((((ql0_w >> 16u) >> ql_sh) & 0x0Fu) | ((((qh_w >> 16u) >> q0_sh) & 3u) << 4u)) - 32;
+        const int q0_3 = static_cast<int>((((ql0_w >> 24u) >> ql_sh) & 0x0Fu) | ((((qh_w >> 24u) >> q0_sh) & 3u) << 4u)) - 32;
+        const int q1_0 = static_cast<int>((((ql1_w >> 0u) >> ql_sh) & 0x0Fu) | ((((qh_w >> 0u) >> q1_sh) & 3u) << 4u)) - 32;
+        const int q1_1 = static_cast<int>((((ql1_w >> 8u) >> ql_sh) & 0x0Fu) | ((((qh_w >> 8u) >> q1_sh) & 3u) << 4u)) - 32;
+        const int q1_2 = static_cast<int>((((ql1_w >> 16u) >> ql_sh) & 0x0Fu) | ((((qh_w >> 16u) >> q1_sh) & 3u) << 4u)) - 32;
+        const int q1_3 = static_cast<int>((((ql1_w >> 24u) >> ql_sh) & 0x0Fu) | ((((qh_w >> 24u) >> q1_sh) & 3u) << 4u)) - 32;
+        const uint2 lo_v = make_uint2(
+            acme_pack_f16x2(d0 * static_cast<float>(q0_0), d0 * static_cast<float>(q0_1)),
+            acme_pack_f16x2(d0 * static_cast<float>(q0_2), d0 * static_cast<float>(q0_3))
+        );
+        const uint2 hi_v = make_uint2(
+            acme_pack_f16x2(d1 * static_cast<float>(q1_0), d1 * static_cast<float>(q1_1)),
+            acme_pack_f16x2(d1 * static_cast<float>(q1_2), d1 * static_cast<float>(q1_3))
+        );
+        const uint32_t dst_base = sb * 256u + n_half * 128u + pair_q * 64u + k * 4u;
+        reinterpret_cast<uint2*>(dst_row + dst_base)[0] = lo_v;
+        reinterpret_cast<uint2*>(dst_row + dst_base + 32u)[0] = hi_v;
     }
 }
 

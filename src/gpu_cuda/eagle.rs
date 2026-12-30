@@ -262,7 +262,9 @@ impl CudaEagleDraft {
             &mut out_dim as *mut _ as *mut c_void,
             &mut acc_u as *mut _ as *mut c_void,
         ];
-        let grid_x = (mat.out_dim as u32).div_ceil(4).max(1);
+        let grid_x = (mat.out_dim as u32)
+            .div_ceil(CudaModules::matvec_rows_per_block(mat.ty))
+            .max(1);
         // SAFETY: Args match `acme_matvec_*`.
         unsafe {
             launch_kernel(

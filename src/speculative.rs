@@ -242,55 +242,85 @@ impl SpeculativeRunner {
             let mut verify_in = Vec::with_capacity(drafted_count + 1);
             verify_in.push(last_tok);
             verify_in.extend_from_slice(&draft_toks);
-            let target_logits = target.forward_all_batched(&verify_in)?;
+
+            let use_gpu_argmax = sampler_target.is_greedy()
+                && grammar.is_none()
+                && target.supports_gpu_batch_argmax();
 
             let mut round_accepted = 0usize;
             let mut rejected_tok: Option<u32> = None;
             let mut hit_stop = false;
-
-            for (i, row_logits) in target_logits.iter().enumerate().take(drafted_count) {
-                let mask_opt = match grammar.as_mut() {
-                    Some((g, trie)) => g.compute_mask(trie)?,
-                    None => None,
-                };
-                sampler_target.distribution(
-                    row_logits,
-                    &self.recent_scratch,
-                    mask_opt,
-                    &mut self.target_prob,
+            let mut bonus_argmax: Option<u32> = None;
+            let target_logits = if use_gpu_argmax {
+                let (target_argmax, _) = target.forward_all_batched_argmax_with_features(
+                    &verify_in,
+                    [0, 0, 0],
+                    false,
                 )?;
-                let t = draft_toks[i];
-                let ok = if sampler_target.is_greedy() {
-                    let best = argmax_slice(&self.target_prob);
-                    t as usize == best
-                } else {
-                    let p_t = self.target_prob[t as usize];
-                    let q_t = self.draft_probs[i][t as usize].max(1e-12);
-                    let ratio = (p_t / q_t).min(1.0);
-                    sampler_target.next_f32() < ratio
-                };
-
-                if ok {
-                    round_accepted += 1;
-                    generated.push(t);
-                    self.recent_scratch.push(t);
-                    if let Some((g, _)) = grammar.as_mut() {
-                        g.advance_token(bpe, t)?;
-                    }
-                    if self.stop_ids.contains(&t) || generated.len() >= max_new_tokens {
-                        hit_stop = self.stop_ids.contains(&t);
+                for (i, &best) in target_argmax.iter().enumerate().take(drafted_count) {
+                    let t = draft_toks[i];
+                    if t == best {
+                        round_accepted += 1;
+                        generated.push(t);
+                        self.recent_scratch.push(t);
+                        if self.stop_ids.contains(&t) || generated.len() >= max_new_tokens {
+                            hit_stop = self.stop_ids.contains(&t);
+                            break;
+                        }
+                    } else {
+                        rejected_tok = Some(best);
                         break;
                     }
-                } else {
-                    let corrected = if sampler_target.is_greedy() {
-                        argmax_slice(&self.target_prob) as u32
-                    } else {
-                        sampler_target.sample_residual(&self.target_prob, &self.draft_probs[i])
-                    };
-                    rejected_tok = Some(corrected);
-                    break;
                 }
-            }
+                bonus_argmax = target_argmax.get(drafted_count).copied();
+                Vec::new()
+            } else {
+                let logits = target.forward_all_batched(&verify_in)?;
+                for (i, row_logits) in logits.iter().enumerate().take(drafted_count) {
+                    let mask_opt = match grammar.as_mut() {
+                        Some((g, trie)) => g.compute_mask(trie)?,
+                        None => None,
+                    };
+                    sampler_target.distribution(
+                        row_logits,
+                        &self.recent_scratch,
+                        mask_opt,
+                        &mut self.target_prob,
+                    )?;
+                    let t = draft_toks[i];
+                    let ok = if sampler_target.is_greedy() {
+                        let best = argmax_slice(&self.target_prob);
+                        t as usize == best
+                    } else {
+                        let p_t = self.target_prob[t as usize];
+                        let q_t = self.draft_probs[i][t as usize].max(1e-12);
+                        let ratio = (p_t / q_t).min(1.0);
+                        sampler_target.next_f32() < ratio
+                    };
+
+                    if ok {
+                        round_accepted += 1;
+                        generated.push(t);
+                        self.recent_scratch.push(t);
+                        if let Some((g, _)) = grammar.as_mut() {
+                            g.advance_token(bpe, t)?;
+                        }
+                        if self.stop_ids.contains(&t) || generated.len() >= max_new_tokens {
+                            hit_stop = self.stop_ids.contains(&t);
+                            break;
+                        }
+                    } else {
+                        let corrected = if sampler_target.is_greedy() {
+                            argmax_slice(&self.target_prob) as u32
+                        } else {
+                            sampler_target.sample_residual(&self.target_prob, &self.draft_probs[i])
+                        };
+                        rejected_tok = Some(corrected);
+                        break;
+                    }
+                }
+                logits
+            };
 
             self.stats.accepted += round_accepted;
             self.update_adaptive_k(round_accepted, drafted_count);
@@ -325,7 +355,14 @@ impl SpeculativeRunner {
                 // Toàn bộ k token được chấp nhận: đưa t_{k-1} vào draft để khớp vị trí với target, rồi rút bonus từ p_k.
                 let last_draft = draft_toks[drafted_count - 1];
                 draft.step(last_draft)?;
-                if let Some(bonus_logits) = target_logits.get(drafted_count) {
+                if let Some(bonus) = bonus_argmax {
+                    generated.push(bonus);
+                    self.recent_scratch.push(bonus);
+                    if self.stop_ids.contains(&bonus) {
+                        break;
+                    }
+                    last_tok = bonus;
+                } else if let Some(bonus_logits) = target_logits.get(drafted_count) {
                     let mask_opt = match grammar.as_mut() {
                         Some((g, trie)) => g.compute_mask(trie)?,
                         None => None,
@@ -558,62 +595,92 @@ impl PromptLookupRunner {
             let mut verify_in = Vec::with_capacity(drafted_count + 1);
             verify_in.push(last_tok);
             verify_in.extend_from_slice(&self.draft_buf);
-            let target_logits = target.forward_all_batched(&verify_in)?;
+
+            let use_gpu_argmax = sampler_target.is_greedy()
+                && grammar.is_none()
+                && target.supports_gpu_batch_argmax();
 
             let mut round_accepted = 0usize;
             let mut rejected_tok: Option<u32> = None;
             let mut hit_stop = false;
-
-            for (i, row_logits) in target_logits.iter().enumerate().take(drafted_count) {
-                let mask_opt = match grammar.as_mut() {
-                    Some((g, trie)) => g.compute_mask(trie)?,
-                    None => None,
-                };
-                sampler_target.distribution(
-                    row_logits,
-                    &self.recent_scratch,
-                    mask_opt,
-                    &mut self.target_prob,
+            let mut bonus_argmax: Option<u32> = None;
+            let target_logits = if use_gpu_argmax {
+                let (target_argmax, _) = target.forward_all_batched_argmax_with_features(
+                    &verify_in,
+                    [0, 0, 0],
+                    false,
                 )?;
-                let t = self.draft_buf[i];
-                let ok = if sampler_target.is_greedy() {
-                    t as usize == argmax_slice(&self.target_prob)
-                } else {
-                    let p_t = self.target_prob[t as usize];
-                    p_t >= 1.0 - 1e-7 || sampler_target.next_f32() < p_t
-                };
-
-                if ok {
-                    round_accepted += 1;
-                    generated.push(t);
-                    self.recent_scratch.push(t);
-                    if let Some((g, _)) = grammar.as_mut() {
-                        g.advance_token(bpe, t)?;
-                    }
-                    if self.stop_ids.contains(&t) || generated.len() >= max_new_tokens {
-                        hit_stop = self.stop_ids.contains(&t);
+                for (i, &best) in target_argmax.iter().enumerate().take(drafted_count) {
+                    let t = self.draft_buf[i];
+                    if t == best {
+                        round_accepted += 1;
+                        generated.push(t);
+                        self.recent_scratch.push(t);
+                        if self.stop_ids.contains(&t) || generated.len() >= max_new_tokens {
+                            hit_stop = self.stop_ids.contains(&t);
+                            break;
+                        }
+                    } else {
+                        rejected_tok = Some(best);
                         break;
                     }
-                } else {
-                    let corrected = if sampler_target.is_greedy() {
-                        argmax_slice(&self.target_prob) as u32
-                    } else {
-                        self.target_prob[t as usize] = 0.0;
-                        let sum: f32 = self.target_prob.iter().sum();
-                        if sum > 1e-12 {
-                            let inv = 1.0 / sum;
-                            for x in &mut self.target_prob {
-                                *x *= inv;
-                            }
-                            sampler_target.sample_from_probs(&self.target_prob)
-                        } else {
-                            argmax_slice(&self.target_prob) as u32
-                        }
-                    };
-                    rejected_tok = Some(corrected);
-                    break;
                 }
-            }
+                bonus_argmax = target_argmax.get(drafted_count).copied();
+                Vec::new()
+            } else {
+                let logits = target.forward_all_batched(&verify_in)?;
+                for (i, row_logits) in logits.iter().enumerate().take(drafted_count) {
+                    let mask_opt = match grammar.as_mut() {
+                        Some((g, trie)) => g.compute_mask(trie)?,
+                        None => None,
+                    };
+                    sampler_target.distribution(
+                        row_logits,
+                        &self.recent_scratch,
+                        mask_opt,
+                        &mut self.target_prob,
+                    )?;
+                    let t = self.draft_buf[i];
+                    let ok = if sampler_target.is_greedy() {
+                        t as usize == argmax_slice(&self.target_prob)
+                    } else {
+                        let p_t = self.target_prob[t as usize];
+                        p_t >= 1.0 - 1e-7 || sampler_target.next_f32() < p_t
+                    };
+
+                    if ok {
+                        round_accepted += 1;
+                        generated.push(t);
+                        self.recent_scratch.push(t);
+                        if let Some((g, _)) = grammar.as_mut() {
+                            g.advance_token(bpe, t)?;
+                        }
+                        if self.stop_ids.contains(&t) || generated.len() >= max_new_tokens {
+                            hit_stop = self.stop_ids.contains(&t);
+                            break;
+                        }
+                    } else {
+                        let corrected = if sampler_target.is_greedy() {
+                            argmax_slice(&self.target_prob) as u32
+                        } else {
+                            self.target_prob[t as usize] = 0.0;
+                            let sum: f32 = self.target_prob.iter().sum();
+                            if sum > 1e-12 {
+                                let inv = 1.0 / sum;
+                                for x in &mut self.target_prob {
+                                    *x *= inv;
+                                }
+                                sampler_target.sample_from_probs(&self.target_prob)
+                            } else {
+                                argmax_slice(&self.target_prob) as u32
+                            }
+                        };
+                        rejected_tok = Some(corrected);
+                        break;
+                    }
+                }
+                logits
+            };
 
             self.stats.accepted += round_accepted;
             self.update_adaptive_k(round_accepted, drafted_count);
@@ -638,6 +705,13 @@ impl PromptLookupRunner {
                     break;
                 }
                 last_tok = corrected;
+            } else if let Some(bonus) = bonus_argmax {
+                generated.push(bonus);
+                self.recent_scratch.push(bonus);
+                if self.stop_ids.contains(&bonus) {
+                    break;
+                }
+                last_tok = bonus;
             } else if let Some(bonus_logits) = target_logits.get(drafted_count) {
                 let mask_opt = match grammar.as_mut() {
                     Some((g, trie)) => g.compute_mask(trie)?,

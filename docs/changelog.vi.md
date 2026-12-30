@@ -37,7 +37,9 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`m
 | **`v0.9.1`** *(EAGLE-3 sidecar)* | `a02691b` | **`F16` + SpecForge**: **`35.8 tok/s`** *(`+30%` vs `27.5`)* · **`Q4_K_M`**: `61.3%` accept (`K=8`) | Sidecar chuẩn **`LlamaForCausalLMEagle3`** (`MMEG` v1), converter HF (`convert_hf_eagle3.py`), Colab GPU trainer (`train_eagle3.py`), 3-layer Vulkan feature tap (`0` sửa shader) |
 | **`v0.9.2`** *(EAGLE-3 GPU Draft)* | `7ab805e` | **`Q4_K_M`**: **`103.4 tok/s`** *(`+26.6%` vs `81.7`)* · **`F16`**: **`77.4 tok/s`** *(`2.94×` vs `26.3`)* | `VkEagleDraft` 1-layer GPU Vulkan (`0` sửa `.spv`, `Q8_0` mặc định, `Q4_0` qua `MM_EAGLE3_GPU_QUANT=q4`), GPU Verify Batch Argmax (`B × 8 B`), Auto-Bypass `K=0` (`draft` `10.3 → 1.63 ms/tok`, **`6.3×`**) |
 | **`v0.9.3`** *(Small-Batch `dp4a`)* | `b2e8eac` | **`bench ngram`**: **`320.7 tok/s`** *(`4.05×`)* · **`E3 Q4_K_M`**: **`131.1 tok/s`** *(`1.53×`)* | 4 shader `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, `0` shared mem, `0` spill), **`56` shader SPIR-V**, `verify` `~25 → ~15.5 ms`, prefill `5 tok` `47.9 → 18.2 ms` |
-| **`v0.10.0`** *(Native CUDA `sm_75+`)* | hiện tại | *đã kiểm tra check-only cục bộ (máy AMD không có `nvcc`)* | `gpu-cuda = []` (0 crate mới), `build.rs` `.fatbin` + PTX, `libcuda` + `libcublasLt`, 5 file `.cu` (`40` kernel), **`CUDA Graphs`**, `CudaEagleDraft`, `scripts/build_cuda.sh` |
+| **`v0.10.0`** *(Native CUDA `sm_75+`)* | `ac96d85` | `kv=q8 pp512`: `721.0 / 50.8` · `KVBits pp2048`: **`893.0 / 58.3`** | `gpu-cuda = []` (0 crate mới), `6` `.cu` (`54` kernel): **Split-K Flash-Decoding**, **WMMA MMQ**, **`KVBits` `dp4a`**, **CUDA Graphs**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb) |
+| **`v0.10.1`** *(Gói 4 tối ưu CUDA)* | `d2d1ce1` | **`kv=f16`**: `3166.5 / 227.7` · **`kv=q8`**: `3171.2 / 225.1` · **`ngram`**: **`244.4`** | `32/32`-lane `dp4a`, 4-warp GQA Split-K + tiled GQA FA2, `BK=64` WMMA, `lm_head` token cuối (**`+3.60×` decode, `+6.36×` `pp2048`**) |
+| **`v0.10.2`** *(Gói tối ưu CUDA v2)* | hiện tại | *chờ đo lại trên Colab GPU* | Gộp residual `attn_out` + `Q8_1` trong Split-K-16 reduce, `2` dòng/warp `Q4_K`/`Q6_K`, **`Auto` pre-warmed `cuBLASLt`**, `dequant_f16` `uint2`, Split-K verify lô nhỏ, GPU `batch_argmax` cho N-gram/EAGLE-3, warm-up công bằng |
 
 ---
 
@@ -411,3 +413,20 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`m
   2. **`flash_attn.cu`:** Nâng cấp Split-K decode lên **`4` warp/block + GQA-grouped** dùng `int32` + `__dp4a` trực tiếp cho `Q8_G` (`head_dim=128`, lượng tử `q` 8-lane, không chia `scales[]`) và `uint2` cho `F16`; nâng cấp prefill lên **FlashAttention-2 tiled GQA** (`sK/sV[32][128]` = `16 KB` LDS, 8 token × 2 head GQA tái sử dụng tới `16×`).
   3. **`lm_head` chỉ tính token cuối & cache `cuBLASLt`:** Prefill chỉ chạy `lm_head` (`151.936 × 1.024`) cho đúng token cuối (`LmHeadMode::LastToken`) thay vì cả `512` token (cắt `99.8%` việc thừa); `CudaCublasLt` cache `desc`, `pref` và thuật toán heuristic theo kích thước ma trận.
   4. **`prefill_gemm.cu`:** Nâng cấp WMMA MMQ lên **`BK=64` (`22.5 KB` LDS)** với load `float4` cho `sA`, giải nén cặp `Q4_K`/`Q6_K` đọc `1` lần ra `64` cột `sB`, copy thẳng `F16`, và tối ưu `acme_dequant_f16_{q4_k,q6_k}` cho nhánh đối chiếu `cuBLASLt`.
+- **Kết quả đo thật trên Colab NVIDIA GPU (`Qwen3-0.6B Q4_K_M`, `d2d1ce1`, `5/5` `cuda_parity` PASS trong `1.65s`, `1-cos = 3.38e-10`):**
+  - `MMQ + Split-K + Graphs (kv=f16, pp512/tg128)`: **`3.166,5 / 227,7 tok/s`** (`+3.60×` decode so với `v0.10.0` `63,3`)
+  - `MMQ + No-Graphs (kv=q8, pp512/tg128, warm)`: **`3.149,7 / 225,1 tok/s`**
+  - `MMQ + No-SplitK (kv=q8, pp512/tg128, warm)`: **`3.171,2 / 18,0 tok/s`**
+  - `MMQ + Split-K + Graphs (kv=q8, pp2048/tg128)`: **`2.058,8 / 171,8 tok/s`** (`+6.05×` / `+6.36×` so với `v0.10.0` `340,4 / 27,0`)
+  - `--draft-ngram 3 (K=4, 96% accept, kv=q8)`: **`3.130,7 / 244,4 tok/s`** (`+5.44×` so với `v0.10.0` `44,9`)
+  - Tham chiếu `llama.cpp` CUDA (cùng file GGUF): `kv=q8_0 pp512/tg128` **`9.762,3 / 281,4`**, `kv=f16 pp512/tg128` **`10.793,5 / 286,6`**, `kv=q8_0 pp2048/tg128` **`8.946,6 / 281,4`**.
+
+---
+
+### `v0.10.2` — Gói tối ưu CUDA v2 (Gộp kernel decode, `2` dòng/warp `dp4a`, `Auto` pre-warmed `cuBLASLt`, verify lô nhỏ & greedy `batch_argmax`)
+- **Các thay đổi đã triển khai:**
+  1. **Gộp kernel decode & nâng `FA_MAX_SPLITS = 16`:** Gộp cộng residual của `attn_out` thẳng vào `x_buf` (`accum_y = true`, bỏ `28` lệnh `acme_add_inplace` và xóa `proj_buf`); gộp lượng tử hóa `Q8_1` vào cuối `acme_flash_attn_decode_splitk_reduce` (8 tham số, bỏ `28` lệnh `acme_quantize_q8_1`/token); nâng `ACME_FA_MAX_SPLITS`, `ACME_KVBITS_MAX_SPLITS` và `FA_MAX_SPLITS` từ `8` → `16` (`128` block ở `pp2048`).
+  2. **`2` dòng/warp cho `Q4_K`/`Q6_K` GEMV:** Nâng cấp `acme_matvec_q4_k_dp4a` và `acme_matvec_q6_k_dp4a` tính `2` dòng/warp (`8` dòng/block) tái sử dụng thanh ghi `x_q8` đọc 1 lần; thêm helper `CudaModules::matvec_rows_per_block(ty)` dùng chung cho `session.rs` và `eagle.rs`.
+  3. **`cuBLASLt` pre-warm & chế độ mặc định `CudaPrefillMode::Auto`:** `Auto` tự định tuyến `batch >= 64` sang **`cuBLASLt` Tensor Core đã warm sẵn** và `10 <= batch < 64` sang WMMA MMQ (vẫn giữ biến môi trường `mmq`/`cublas`); pre-warm cache heuristic & cubin cho các shape của layer 0 ngay lúc load (trước `baseline_allocs`); vector hóa `acme_dequant_f16_{q4_k,q6_k}` ghi `uint2` (`4×FP16`).
+  4. **Verify lô nhỏ (`2 <= batch <= 9`) & greedy GPU `batch_argmax`:** Thay thế `acme_flash_attn_prefill` (chỉ `8` block ở `B=5`) bằng vòng lặp Split-K-16 theo token cho `batch <= 9`; thêm `Session::supports_gpu_batch_argmax()` và nối nhánh GPU `batch_argmax` (`20 B` DtoH thay vì `3,04 MB` logits) vào `PromptLookupRunner` và `SpeculativeRunner` khi greedy không kèm grammar.
+  5. **Warm-up GPU công bằng khi đo `bench`:** Chạy nháp `16` token prefill + `2` bước decode trước khi bấm giờ trong `bench.rs` và benchmark `--draft-ngram` trong `main.rs` (khớp phương pháp `llama-bench`), đồng thời cập nhật Cell 7 trong [`notebooks/acme_engine_cuda_colab.ipynb`](../notebooks/acme_engine_cuda_colab.ipynb) để đo `Auto`, `MMQ`, `cuBLASLt`, `No-Graphs`, `kv=f16`, `pp2048` và `--draft-ngram 3`.
