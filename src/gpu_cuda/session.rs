@@ -691,6 +691,54 @@ impl CudaSession {
         }
     }
 
+    fn launch_matvec_q4_k_multi(
+        &self,
+        m0: &CudaMatrix,
+        y0: &CudaBuffer,
+        m1: &CudaMatrix,
+        y1: &CudaBuffer,
+        m2: Option<(&CudaMatrix, &CudaBuffer)>,
+    ) -> Result<()> {
+        let mut w0_p = m0.buf.ptr();
+        let mut y0_p = y0.ptr();
+        let mut o0_u = m0.out_dim as u32;
+        let mut w1_p = m1.buf.ptr();
+        let mut y1_p = y1.ptr();
+        let mut o1_u = m1.out_dim as u32;
+        let (mut w2_p, mut y2_p, mut o2_u) = match m2 {
+            Some((mat, buf)) => (mat.buf.ptr(), buf.ptr(), mat.out_dim as u32),
+            None => (m0.buf.ptr(), y0.ptr(), 0u32),
+        };
+        let mut x_p = self.q8_buf.ptr();
+        let mut in_u = m0.in_dim as u32;
+        let mut params: [*mut c_void; 11] = [
+            &mut w0_p as *mut _ as *mut c_void,
+            &mut y0_p as *mut _ as *mut c_void,
+            &mut o0_u as *mut _ as *mut c_void,
+            &mut w1_p as *mut _ as *mut c_void,
+            &mut y1_p as *mut _ as *mut c_void,
+            &mut o1_u as *mut _ as *mut c_void,
+            &mut w2_p as *mut _ as *mut c_void,
+            &mut y2_p as *mut _ as *mut c_void,
+            &mut o2_u as *mut _ as *mut c_void,
+            &mut x_p as *mut _ as *mut c_void,
+            &mut in_u as *mut _ as *mut c_void,
+        ];
+        let total_out = o0_u + o1_u + o2_u;
+        let gx = total_out.div_ceil(4).max(1);
+        // SAFETY: Args match `acme_matvec_q4_k_multi_dp4a`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.mods.matvec_q4_k_multi,
+                (gx, 1, 1),
+                (128, 1, 1),
+                &mut params,
+                "acme_matvec_q4_k_multi_dp4a",
+            )
+        }
+    }
+
     fn launch_linear(
         &self,
         mat: &CudaMatrix,
@@ -698,6 +746,18 @@ impl CudaSession {
         y_out: &CudaBuffer,
         batch: usize,
         accum_y: bool,
+    ) -> Result<()> {
+        self.launch_linear_with_f16(mat, x_f32, y_out, batch, accum_y, false)
+    }
+
+    fn launch_linear_with_f16(
+        &self,
+        mat: &CudaMatrix,
+        x_f32: &CudaBuffer,
+        y_out: &CudaBuffer,
+        batch: usize,
+        accum_y: bool,
+        reuse_x_f16: bool,
     ) -> Result<()> {
         if batch == 1 {
             let f = self.mods.matvec_fn(mat.ty)?;
@@ -824,8 +884,8 @@ impl CudaSession {
             .as_ref()
             .ok_or_else(|| AppError::Gpu("w_f16_scratch chưa khởi tạo".into()))?;
 
-        let n_x = (batch * mat.in_dim) as u32;
-        {
+        if !reuse_x_f16 {
+            let n_x = (batch * mat.in_dim) as u32;
             let mut src_p = x_f32.ptr();
             let mut dst_p = x_f16_buf.ptr();
             let mut n_u = n_x;
@@ -834,7 +894,8 @@ impl CudaSession {
                 &mut dst_p as *mut _ as *mut c_void,
                 &mut n_u as *mut _ as *mut c_void,
             ];
-            let gx = n_x.div_ceil(256).max(1);
+            let n_threads = if n_x.is_multiple_of(4) { n_x >> 2 } else { n_x };
+            let gx = n_threads.div_ceil(256).max(1);
             // SAFETY: Args match `acme_f32_to_f16`.
             unsafe {
                 launch_kernel(
@@ -985,9 +1046,30 @@ impl CudaSession {
             batch,
             need_f32_attn,
         )?;
-        self.launch_linear(&lw.attn_q, &self.h_buf, &self.q_buf, batch, false)?;
-        self.launch_linear(&lw.attn_k, &self.h_buf, &self.k_buf, batch, false)?;
-        self.launch_linear(&lw.attn_v, &self.h_buf, &self.v_buf, batch, false)?;
+        if batch == 1 && lw.attn_q.ty == GgmlType::Q4_K && lw.attn_k.ty == GgmlType::Q4_K {
+            if lw.attn_v.ty == GgmlType::Q4_K {
+                self.launch_matvec_q4_k_multi(
+                    &lw.attn_q,
+                    &self.q_buf,
+                    &lw.attn_k,
+                    &self.k_buf,
+                    Some((&lw.attn_v, &self.v_buf)),
+                )?;
+            } else {
+                self.launch_matvec_q4_k_multi(
+                    &lw.attn_q,
+                    &self.q_buf,
+                    &lw.attn_k,
+                    &self.k_buf,
+                    None,
+                )?;
+                self.launch_linear(&lw.attn_v, &self.h_buf, &self.v_buf, 1, false)?;
+            }
+        } else {
+            self.launch_linear_with_f16(&lw.attn_q, &self.h_buf, &self.q_buf, batch, false, false)?;
+            self.launch_linear_with_f16(&lw.attn_k, &self.h_buf, &self.k_buf, batch, false, true)?;
+            self.launch_linear_with_f16(&lw.attn_v, &self.h_buf, &self.v_buf, batch, false, true)?;
+        }
 
         // QK-norm + RoPE + KV append
         {
@@ -1415,12 +1497,16 @@ impl CudaSession {
             ];
             // SAFETY: Args match `acme_flash_attn_prefill`.
             unsafe {
-                let gy = (batch as u32).div_ceil(8).max(1);
+                let (gy, blk) = if matches!(self.cfg.head_dim, 64 | 128) {
+                    ((batch as u32).div_ceil(32).max(1), (32, 4, 1))
+                } else {
+                    ((batch as u32).div_ceil(8).max(1), (32, 8, 1))
+                };
                 launch_kernel(
                     &self.stream,
                     self.mods.flash_attn_prefill,
                     (self.cfg.n_kv_heads as u32, gy, 1),
-                    (32, 8, 1),
+                    blk,
                     &mut params,
                     "acme_flash_attn_prefill",
                 )?;
@@ -1451,8 +1537,25 @@ impl CudaSession {
             || matches!(lw.ffn_gate.ty, GgmlType::F16 | GgmlType::F32)
             || matches!(lw.ffn_up.ty, GgmlType::F16 | GgmlType::F32);
         self.launch_rmsnorm_q8_1(&self.x_buf, &lw.ffn_norm, &self.h_buf, batch, need_f32_ffn)?;
-        self.launch_linear(&lw.ffn_gate, &self.h_buf, &self.gate_buf, batch, false)?;
-        self.launch_linear(&lw.ffn_up, &self.h_buf, &self.up_buf, batch, false)?;
+        if batch == 1 && lw.ffn_gate.ty == GgmlType::Q4_K && lw.ffn_up.ty == GgmlType::Q4_K {
+            self.launch_matvec_q4_k_multi(
+                &lw.ffn_gate,
+                &self.gate_buf,
+                &lw.ffn_up,
+                &self.up_buf,
+                None,
+            )?;
+        } else {
+            self.launch_linear_with_f16(
+                &lw.ffn_gate,
+                &self.h_buf,
+                &self.gate_buf,
+                batch,
+                false,
+                false,
+            )?;
+            self.launch_linear_with_f16(&lw.ffn_up, &self.h_buf, &self.up_buf, batch, false, true)?;
+        }
         let down_f32 = batch >= 10 || matches!(lw.ffn_down.ty, GgmlType::F16 | GgmlType::F32);
         let down_q8 = batch <= 9 && !matches!(lw.ffn_down.ty, GgmlType::F16 | GgmlType::F32);
         self.launch_swiglu(batch, down_f32, down_q8)?;

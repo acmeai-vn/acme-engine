@@ -759,6 +759,7 @@ pub struct CudaModules {
 
     // mmq_dp4a.cu
     pub matvec_q4_k: CUfunction,
+    pub matvec_q4_k_multi: CUfunction,
     pub matvec_q6_k: CUfunction,
     pub matvec_q4_0: CUfunction,
     pub matvec_q8_0: CUfunction,
@@ -868,6 +869,7 @@ impl CudaModules {
             copy_tap_feature: get_fn(m_ops, "acme_copy_tap_feature")?,
 
             matvec_q4_k: get_fn(m_mmq, "acme_matvec_q4_k_dp4a")?,
+            matvec_q4_k_multi: get_fn(m_mmq, "acme_matvec_q4_k_multi_dp4a")?,
             matvec_q6_k: get_fn(m_mmq, "acme_matvec_q6_k_dp4a")?,
             matvec_q4_0: get_fn(m_mmq, "acme_matvec_q4_0_dp4a")?,
             matvec_q8_0: get_fn(m_mmq, "acme_matvec_q8_0_dp4a")?,
@@ -917,11 +919,8 @@ impl CudaModules {
         })
     }
 
-    pub fn matvec_rows_per_block(ty: GgmlType) -> u32 {
-        match ty {
-            GgmlType::Q4_K | GgmlType::Q6_K => 8,
-            _ => 4,
-        }
+    pub fn matvec_rows_per_block(_ty: GgmlType) -> u32 {
+        4
     }
 
     pub fn matvec_fn(&self, ty: GgmlType) -> Result<CUfunction> {

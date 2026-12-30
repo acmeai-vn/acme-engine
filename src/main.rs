@@ -2203,10 +2203,11 @@ fn cmd_bench(opts: &Options) -> Result<ExitCode> {
         let mut st = Sampler::new(model.cfg.vocab, SamplerConfig::greedy());
         let label = target_sess.backend_label();
         let is_gpu = label.contains("cuda") || label.contains("vulkan") || label.contains("wgpu");
-        if is_gpu && ctx >= 18 && !prompt_ids.is_empty() {
-            let w_len = prompt_ids.len().min(16);
+        if is_gpu && ctx >= 20 && !prompt_ids.is_empty() {
+            let max_w = ctx.saturating_sub(17).max(1);
+            let w_len = prompt_ids.len().clamp(1, 256).min(max_w);
             let _ = target_sess.prefill(&prompt_ids[..w_len])?;
-            for _ in 0..2.min(n_gen) {
+            for _ in 0..16.min(n_gen) {
                 let _ = target_sess.step_sample(prompt_ids[0], &mut st, &[], None, false)?;
             }
             target_sess.reset();

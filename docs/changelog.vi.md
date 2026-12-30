@@ -39,7 +39,8 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`m
 | **`v0.9.3`** *(Small-Batch `dp4a`)* | `b2e8eac` | **`bench ngram`**: **`320.7 tok/s`** *(`4.05×`)* · **`E3 Q4_K_M`**: **`131.1 tok/s`** *(`1.53×`)* | 4 shader `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, `0` shared mem, `0` spill), **`56` shader SPIR-V**, `verify` `~25 → ~15.5 ms`, prefill `5 tok` `47.9 → 18.2 ms` |
 | **`v0.10.0`** *(Native CUDA `sm_75+`)* | `ac96d85` | `kv=q8 pp512`: `721.0 / 50.8` · `KVBits pp2048`: **`893.0 / 58.3`** | `gpu-cuda = []` (0 crate mới), `6` `.cu` (`54` kernel): **Split-K Flash-Decoding**, **WMMA MMQ**, **`KVBits` `dp4a`**, **CUDA Graphs**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb) |
 | **`v0.10.1`** *(Gói 4 tối ưu CUDA)* | `d2d1ce1` | **`kv=f16`**: `3166.5 / 227.7` · **`kv=q8`**: `3171.2 / 225.1` · **`ngram`**: **`244.4`** | `32/32`-lane `dp4a`, 4-warp GQA Split-K + tiled GQA FA2, `BK=64` WMMA, `lm_head` token cuối (**`+3.60×` decode, `+6.36×` `pp2048`**) |
-| **`v0.10.2`** *(Gói tối ưu CUDA v2)* | hiện tại | *chờ đo lại trên Colab GPU* | Gộp residual `attn_out` + `Q8_1` trong Split-K-16 reduce, `2` dòng/warp `Q4_K`/`Q6_K`, **`Auto` pre-warmed `cuBLASLt`**, `dequant_f16` `uint2`, Split-K verify lô nhỏ, GPU `batch_argmax` cho N-gram/EAGLE-3, warm-up công bằng |
+| **`v0.10.2`** *(Gói tối ưu CUDA v2)* | `7cb0712` | **`kv=f16`**: **`8841.6 / 222.5`** · **`ngram`**: **`396.7`** *(+40.5% vs `llama.cpp`)* · **`KVBits pp2048`**: **`1607.3 / 121.1`** | Gộp residual `attn_out` + `Q8_1` trong Split-K-16, `Auto` pre-warmed `cuBLASLt`, `dequant_f16` `uint2`, greedy GPU `batch_argmax` |
+| **`v0.10.3`** *(WMMA FA2 + SWAR)* | hiện tại | *chờ đo lại trên Colab GPU* | **WMMA Tensor Core FlashAttention-2 prefill** (`head_dim=64/128`), SWAR `Q6_K`/`Q4_K` + `s_x` + gộp `QKV`/`Gate+Up`, `reuse_x_f16`, vector hóa `ops.cu`, warm-up P0 clock |
 
 ---
 
@@ -430,3 +431,21 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`m
   3. **`cuBLASLt` pre-warm & chế độ mặc định `CudaPrefillMode::Auto`:** `Auto` tự định tuyến `batch >= 64` sang **`cuBLASLt` Tensor Core đã warm sẵn** và `10 <= batch < 64` sang WMMA MMQ (vẫn giữ biến môi trường `mmq`/`cublas`); pre-warm cache heuristic & cubin cho các shape của layer 0 ngay lúc load (trước `baseline_allocs`); vector hóa `acme_dequant_f16_{q4_k,q6_k}` ghi `uint2` (`4×FP16`).
   4. **Verify lô nhỏ (`2 <= batch <= 9`) & greedy GPU `batch_argmax`:** Thay thế `acme_flash_attn_prefill` (chỉ `8` block ở `B=5`) bằng vòng lặp Split-K-16 theo token cho `batch <= 9`; thêm `Session::supports_gpu_batch_argmax()` và nối nhánh GPU `batch_argmax` (`20 B` DtoH thay vì `3,04 MB` logits) vào `PromptLookupRunner` và `SpeculativeRunner` khi greedy không kèm grammar.
   5. **Warm-up GPU công bằng khi đo `bench`:** Chạy nháp `16` token prefill + `2` bước decode trước khi bấm giờ trong `bench.rs` và benchmark `--draft-ngram` trong `main.rs` (khớp phương pháp `llama-bench`), đồng thời cập nhật Cell 7 trong [`notebooks/acme_engine_cuda_colab.ipynb`](../notebooks/acme_engine_cuda_colab.ipynb) để đo `Auto`, `MMQ`, `cuBLASLt`, `No-Graphs`, `kv=f16`, `pp2048` và `--draft-ngram 3`.
+- **Kết quả đo thật trên Colab NVIDIA GPU (`Qwen3-0.6B Q4_K_M`, `7cb0712`, `5/5` `cuda_parity` PASS trong `1.51s`, `1-cos = 3.38e-10`):**
+  - `Auto + Split-K-16 + Graphs (kv=f16, pp512/tg128)`: **`8.841,6 / 222,5 tok/s`** (`+2.79×` prefill so với `v0.10.1`)
+  - `Auto + No-Graphs (kv=q8, pp512/tg128, warm)`: **`8.805,9 / 219,7 tok/s`** (`+2.78×` prefill so với `v0.10.1`)
+  - `cuBLASLt + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`8.648,6 / 220,6 tok/s`**
+  - `Auto + Split-K-16 + Graphs (kv=q8, pp2048/tg128)`: **`3.370,9 / 186,1 tok/s`** (`+64%` / `+8.3%` so với `v0.10.1`)
+  - `--draft-ngram 3 (K=4, 100% accept, kv=q8)`: **`8.623,4 / 396,7 tok/s`** (**vượt `llama.cpp` `282,4 tok/s` tới `+40.5%`**!)
+  - `KVBits r=64 (ctx=2304, 4.4 MB KV, 56.9×)`: **`1.607,3 / 121,1 tok/s`** (`+80%` prefill / `2.08×` decode so với `v0.10.0`)
+  - Tham chiếu `llama.cpp` CUDA (cùng file GGUF): `kv=q8_0 pp512/tg128` **`10.164,9 / 282,4`**, `kv=f16 pp512/tg128` **`11.312,5 / 289,3`**, `kv=q8_0 pp2048/tg128` **`8.959,1 / 279,4`**.
+
+---
+
+### `v0.10.3` — WMMA Tensor Core FlashAttention-2 Prefill, SWAR `Q6_K`/`Q4_K`, Gộp Multi-GEMV & `reuse_x_f16`
+- **Các thay đổi đã triển khai:**
+  1. **WMMA Tensor Core FlashAttention-2 prefill (`cuda/flash_attn.cu`):** Thêm `flash_attn_prefill_wmma` (`16×16×16` FP16×FP16→FP32, `BR=32, BC=32`, `20.5 KB` SMEM, 2 GQA head/lượt, causal online softmax an toàn NaN, ghi `float4`) cho `head_dim == 64 || 128`, giữ nguyên 16 tham số ABI và nhánh dự phòng cho các kích thước khác.
+  2. **Adaptive Split-K & K/V `__ldg` prefetch (`cuda/flash_attn.cu`):** Bỏ qua các split rảnh (`min_per_split = 64`) và phát lệnh nạp K+V `__ldg()` đồng thời trước `acme_warp_sum` trên cả hai nhánh nhanh `Q8_G` và `F16`.
+  3. **Khôi phục occupancy `1` dòng/warp với `s_x` + SWAR `Q6_K`/`Q4_K` + gộp multi-GEMV (`cuda/common.cuh`, `cuda/mmq_dp4a.cu`):** Khôi phục `4` dòng/block cho `acme_matvec_*` kèm cache shared-memory `s_x[1280]`; thêm `acme_q4k_scale_min_words` đọc word 32-bit `__ldg()`; chuyển `Q6_K` sang SWAR unsigned 6-bit `__dp4a` kèm bù `32 * bsum` và đọc scale căn lề 32-bit; thêm kernel gộp `acme_matvec_q4_k_multi_dp4a` (`Q+K+V` hoặc `Gate+Up` trong 1 launch, tổng **55** kernel).
+  4. **Vector hóa `ops.cu` & `reuse_x_f16` (`cuda/ops.cu`, `src/gpu_cuda/session.rs`):** Chuyển RoPE sang `expf`/`sincosf`, vector hóa ghi KV `head_dim=128` (`uint2` `F16`, `int32` + sub-warp 8-lane `Q8_G`), vector hóa `acme_f32_to_f16` (`float4 → uint2`), bỏ qua convert `f32→f16` thừa ở `attn_k`, `attn_v` và `ffn_up`.
+  5. **Warm-up P0 clock, test parity `hd=128 Q4_K_M` & Cell 7:** Kéo dài warm-up (`w_len <= 256` + `16` bước decode), thêm `test_cuda_hd128_q4km_wmma_fa2_and_swar_parity` kiểm chứng cả `Auto` `cuBLASLt` (`pp=68`), `WMMA MMQ` (`pp=20`) và SWAR `Q6_K`/`Q4_K` decode, và thêm cấu hình `--draft-tokens 8 --draft-adaptive` vào Cell 7.

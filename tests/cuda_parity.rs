@@ -262,4 +262,140 @@ mod cuda_hw_tests {
         );
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn test_cuda_hd128_q4km_wmma_fa2_and_swar_parity() {
+        use acme_engine::quantize::{quantize_gguf, QuantType, QuantizeOptions};
+        use acme_engine::testkit::Builder;
+        use acme_engine::tokenizer::bytes::byte_to_char;
+
+        if !has_supported_cuda() {
+            return;
+        }
+
+        let d = 256usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let hd = 128usize;
+        let q_w = n_heads * hd;
+        let kv_w = n_kv_heads * hd;
+        let ffn = 512usize;
+        let vocab = 258usize;
+        let n_layers = 2usize;
+
+        let mut tokens: Vec<String> = (0..256u32)
+            .map(|b| byte_to_char(b as u8).to_string())
+            .collect();
+        tokens.push("ch".into());
+        tokens.push("<|im_end|>".into());
+        let mut types = vec![1i32; 256];
+        types.push(1);
+        types.push(3);
+
+        let ones = |_: usize| -> f32 { 1.0 };
+        let wfn = |seed: usize| {
+            move |k: usize| -> f32 { ((k as f32 + seed as f32) * 0.013).sin() * 0.08 }
+        };
+
+        let mut b = Builder::new()
+            .kv_str("general.architecture", "minimind")
+            .kv_str("general.name", "cuda-hd128-q4km-test")
+            .kv_u32("minimind.block_count", n_layers as u32)
+            .kv_u32("minimind.embedding_length", d as u32)
+            .kv_u32("minimind.feed_forward_length", ffn as u32)
+            .kv_u32("minimind.attention.head_count", n_heads as u32)
+            .kv_u32("minimind.attention.head_count_kv", n_kv_heads as u32)
+            .kv_u32("minimind.attention.key_length", hd as u32)
+            .kv_u32("minimind.attention.value_length", hd as u32)
+            .kv_f32("minimind.attention.layer_norm_rms_epsilon", 1e-6)
+            .kv_f32("minimind.rope.freq_base", 1e6)
+            .kv_u32("minimind.rope.dimension_count", hd as u32)
+            .kv_u32("minimind.context_length", 128)
+            .kv_u32("minimind.vocab_size", vocab as u32)
+            .kv_bool("minimind.attention.qk_norm", true)
+            .kv_bool("minimind.tie_word_embeddings", true)
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_strs("tokenizer.ggml.tokens", tokens)
+            .kv_strs("tokenizer.ggml.merges", vec!["c h".to_string()])
+            .kv_i32s("tokenizer.ggml.token_type", types)
+            .kv_u32("tokenizer.ggml.bos_token_id", 0)
+            .kv_u32("tokenizer.ggml.eos_token_id", 257)
+            .kv_str("tokenizer.chat_template", "chatml")
+            .f32_tensor("token_embd.weight", vec![vocab, d], wfn(1))
+            .f32_tensor("output_norm.weight", vec![d], ones);
+
+        for l in 0..n_layers {
+            let p = |s: &str| format!("blk.{l}.{s}");
+            let s = (l + 1) * 100;
+            b = b
+                .f32_tensor(&p("attn_norm.weight"), vec![d], ones)
+                .f32_tensor(&p("attn_q.weight"), vec![q_w, d], wfn(s + 1))
+                .f32_tensor(&p("attn_k.weight"), vec![kv_w, d], wfn(s + 2))
+                .f32_tensor(&p("attn_v.weight"), vec![kv_w, d], wfn(s + 3))
+                .f32_tensor(&p("attn_output.weight"), vec![d, q_w], wfn(s + 4))
+                .f32_tensor(&p("attn_q_norm.weight"), vec![hd], ones)
+                .f32_tensor(&p("attn_k_norm.weight"), vec![hd], ones)
+                .f32_tensor(&p("ffn_norm.weight"), vec![d], ones)
+                .f32_tensor(&p("ffn_gate.weight"), vec![ffn, d], wfn(s + 5))
+                .f32_tensor(&p("ffn_up.weight"), vec![ffn, d], wfn(s + 6))
+                .f32_tensor(&p("ffn_down.weight"), vec![d, ffn], wfn(s + 7));
+        }
+
+        let f32_path = temp_selftest_path("hd128_f32");
+        let q4km_path = temp_selftest_path("hd128_q4km");
+        std::fs::write(&f32_path, b.build(32)).unwrap();
+        quantize_gguf(&QuantizeOptions {
+            in_path: f32_path.clone(),
+            out_path: q4km_path.clone(),
+            target: QuantType::Q4_K_M,
+            embed_type: None,
+            plan_path: None,
+            verify: false,
+        })
+        .unwrap();
+
+        let gguf = GgufFile::open(&q4km_path).unwrap();
+        let model = Model::load(&gguf).unwrap();
+
+        let p68: Vec<u32> = (1..=68u32).map(|i| (i % 250) + 1).collect();
+        let p20: Vec<u32> = (1..=20u32).map(|i| (i % 250) + 1).collect();
+
+        for kv_type in [KvType::F16, KvType::Q8] {
+            for (prompt, steps) in [(&p68, 4usize), (&p20, 2usize)] {
+                let rep = run_parity_check(
+                    &model,
+                    &ParityConfig {
+                        prompt_tokens: prompt.clone(),
+                        decode_steps: steps,
+                        ctx: 128,
+                        cos_tol: 0.99,
+                        abs_tol: 0.5,
+                        ref_opts: SessionOptions {
+                            device: DeviceMode::Cpu,
+                            kv_type: KvType::F32,
+                            ..Default::default()
+                        },
+                        cand_opts: SessionOptions {
+                            device: DeviceMode::Gpu,
+                            gpu_backend: GpuBackend::Cuda,
+                            gpu_offload: GpuOffload::All,
+                            gpu_min_prompt: 1,
+                            kv_type,
+                            ..Default::default()
+                        },
+                        kvbits: None,
+                    },
+                )
+                .unwrap();
+                assert!(
+                    rep.passed,
+                    "CUDA hd=128 Q4_K_M parity failed (kv={kv_type:?}, pp={}): {rep:?}",
+                    prompt.len()
+                );
+            }
+        }
+
+        let _ = std::fs::remove_file(&f32_path);
+        let _ = std::fs::remove_file(&q4km_path);
+    }
 }

@@ -39,7 +39,8 @@ This document tracks every release of **ACME Engine (`acme-engine`, originally d
 | **`v0.9.3`** *(Small-Batch `dp4a`)* | `b2e8eac` | **`bench ngram`**: **`320.7 tok/s`** *(`4.05×`)* · **`E3 Q4_K_M`**: **`131.1 tok/s`** *(`1.53×`)* | 4 shaders `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, `0` shared mem, `0` spill), **`56` SPIR-V shaders**, verify `~25 → ~15.5 ms`, 5-tok prefill `47.9 → 18.2 ms` |
 | **`v0.10.0`** *(Native CUDA `sm_75+`)* | `ac96d85` | `kv=q8 pp512`: `721.0 / 50.8` · `KVBits pp2048`: **`893.0 / 58.3`** | Zero-dep `gpu-cuda = []`, `6` `.cu` (`54` kernels): **Split-K Flash-Decoding**, **WMMA MMQ**, **`KVBits` `dp4a`**, **CUDA Graphs**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb) |
 | **`v0.10.1`** *(CUDA 4-Point Pack)* | `d2d1ce1` | **`kv=f16`**: `3166.5 / 227.7` · **`kv=q8`**: `3171.2 / 225.1` · **`ngram`**: **`244.4`** | `32/32`-lane `dp4a`, 4-warp GQA Split-K + tiled GQA FA2, `BK=64` WMMA, last-token `lm_head` (**`+3.60×` decode, `+6.36×` `pp2048`**) |
-| **`v0.10.2`** *(CUDA Opt Pack)* | current | *pending Colab GPU run* | Decode fusion (`attn_out` residual + `Q8_1` in Split-K-16 reduce), 2-row/warp `Q4_K`/`Q6_K`, **`Auto` pre-warmed `cuBLASLt`**, vectorized `dequant_f16`, small-batch Split-K verify, greedy GPU `batch_argmax`, fair warm-up |
+| **`v0.10.2`** *(CUDA Opt Pack)* | `7cb0712` | **`kv=f16`**: **`8841.6 / 222.5`** · **`ngram`**: **`396.7`** *(+40.5% vs `llama.cpp`)* · **`KVBits pp2048`**: **`1607.3 / 121.1`** | Decode fusion (`attn_out` residual + `Q8_1` in Split-K-16), `Auto` pre-warmed `cuBLASLt`, vectorized `dequant_f16`, greedy GPU `batch_argmax` |
+| **`v0.10.3`** *(WMMA FA2 + SWAR)* | current | *pending Colab GPU run* | **WMMA Tensor Core FlashAttention-2 prefill** (`head_dim=64/128`), SWAR `Q6_K`/`Q4_K` + `s_x` + fused `QKV`/`Gate+Up`, `reuse_x_f16`, vectorized `ops.cu`, full P0 warm-up |
 
 ---
 
@@ -398,3 +399,21 @@ This document tracks every release of **ACME Engine (`acme-engine`, originally d
   3. **Pre-warmed `cuBLASLt` & `CudaPrefillMode::Auto`:** New default `Auto` mode routes `batch >= 64` to **pre-warmed `cuBLASLt` Tensor Cores** and `10 <= batch < 64` to fused WMMA MMQ (`mmq` / `cublas` env overrides retained); pre-warms heuristic cache & cubin loading for layer 0's unique shapes at init (before `baseline_allocs`); vectorized `acme_dequant_f16_{q4_k,q6_k}` with `uint2` (`4×FP16`) stores.
   4. **Fast small-batch verify (`2 <= batch <= 9`) & greedy GPU `batch_argmax`:** Replaced the under-utilized 8-block `acme_flash_attn_prefill` launch for `batch <= 9` with Split-K-16 decode per token; added `Session::supports_gpu_batch_argmax()` and wired GPU `batch_argmax` (`20 B` DtoH instead of `3.04 MB` logits) into greedy `PromptLookupRunner` and `SpeculativeRunner`.
   5. **Fair GPU warm-up:** Added a brief 16-token prefill + 2-step decode warm-up before timing in `bench.rs` and `--draft-ngram` bench in `main.rs` (matching `llama-bench`), and updated [`notebooks/acme_engine_cuda_colab.ipynb`](../notebooks/acme_engine_cuda_colab.ipynb) Cell 7 to benchmark `Auto`, `MMQ`, `cuBLASLt`, `No-Graphs`, `kv=f16`, `pp2048`, and `--draft-ngram 3`.
+- **Measured on real NVIDIA Colab GPU (`Qwen3-0.6B Q4_K_M`, `7cb0712`, `5/5` `cuda_parity` PASS in `1.51s`, `1-cos = 3.38e-10`):**
+  - `Auto + Split-K-16 + Graphs (kv=f16, pp512/tg128)`: **`8,841.6 / 222.5 tok/s`** (`+2.79×` prefill vs `v0.10.1`)
+  - `Auto + No-Graphs (kv=q8, pp512/tg128, warm)`: **`8,805.9 / 219.7 tok/s`** (`+2.78×` prefill vs `v0.10.1`)
+  - `cuBLASLt + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`8,648.6 / 220.6 tok/s`**
+  - `Auto + Split-K-16 + Graphs (kv=q8, pp2048/tg128)`: **`3,370.9 / 186.1 tok/s`** (`+64%` / `+8.3%` vs `v0.10.1`)
+  - `--draft-ngram 3 (K=4, 100% accept, kv=q8)`: **`8,623.4 / 396.7 tok/s`** (**`+40.5%` faster than `llama.cpp` `282.4 tok/s`**!)
+  - `KVBits r=64 (ctx=2304, 4.4 MB KV, 56.9×)`: **`1,607.3 / 121.1 tok/s`** (`+80%` prefill / `2.08×` decode vs `v0.10.0`)
+  - Reference `llama.cpp` CUDA (same GGUF): `kv=q8_0 pp512/tg128` **`10,164.9 / 282.4`**, `kv=f16 pp512/tg128` **`11,312.5 / 289.3`**, `kv=q8_0 pp2048/tg128` **`8,959.1 / 279.4`**.
+
+---
+
+### `v0.10.3` — WMMA Tensor Core FlashAttention-2 Prefill, SWAR `Q6_K`/`Q4_K`, Multi-GEMV Fusion & `reuse_x_f16`
+- **Changes applied:**
+  1. **WMMA Tensor Core FlashAttention-2 prefill (`cuda/flash_attn.cu`):** Added `flash_attn_prefill_wmma` (`16×16×16` FP16×FP16→FP32, `BR=32, BC=32`, `20.5 KB` SMEM, 2 GQA heads/pass, NaN-safe causal online softmax, `float4` output stores) for `head_dim == 64 || 128`, keeping exact 16-param signature and scalar fallback for other dimensions.
+  2. **Adaptive Split-K & K/V `__ldg` prefetch (`cuda/flash_attn.cu`):** Skip idle splits (`min_per_split = 64`) and issue K+V `__ldg()` loads simultaneously before `acme_warp_sum` in both `Q8_G` and `F16` fast paths.
+  3. **High-occupancy `1`-row/warp `s_x` + SWAR `Q6_K`/`Q4_K` + fused multi-GEMV (`cuda/common.cuh`, `cuda/mmq_dp4a.cu`):** Restored `4` rows/block across `acme_matvec_*` with shared-memory `s_x[1280]` cache; added 32-bit `acme_q4k_scale_min_words` + `__ldg()`; switched `Q6_K` to SWAR unsigned 6-bit `__dp4a` with `32 * bsum` bias correction and aligned `int8` scale word loads; added fused `acme_matvec_q4_k_multi_dp4a` (`Q+K+V` or `Gate+Up` in 1 launch, **55** kernels total).
+  4. **Vectorized `ops.cu` & `reuse_x_f16` (`cuda/ops.cu`, `src/gpu_cuda/session.rs`):** Switched RoPE to `expf`/`sincosf`, vectorized `head_dim=128` KV writes (`uint2` `F16`, `int32` + 8-lane sub-warp `Q8_G`), vectorized `acme_f32_to_f16` (`float4 → uint2`), and skipped redundant `f32→f16` conversions on `attn_k`, `attn_v`, and `ffn_up`.
+  5. **Full P0 clock warm-up, `hd=128 Q4_K_M` parity test & Colab Cell 7:** Extended warm-up (`w_len <= 256` + `16` decode steps), added `test_cuda_hd128_q4km_wmma_fa2_and_swar_parity` covering both `Auto` `cuBLASLt` (`pp=68`) and `WMMA MMQ` (`pp=20`) + SWAR `Q6_K`/`Q4_K` decode, and added `--draft-tokens 8 --draft-adaptive` to Cell 7.

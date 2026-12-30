@@ -140,6 +140,28 @@ __device__ __forceinline__ void acme_q4k_scale_min(
     }
 }
 
+__device__ __forceinline__ void acme_q4k_scale_min_words(
+    uint32_t j,
+    uint32_t sw0,
+    uint32_t sw1,
+    uint32_t sw2,
+    uint32_t* sc_out,
+    uint32_t* m_out
+) {
+    if (j < 4u) {
+        const uint32_t sh = j * 8u;
+        *sc_out = (sw0 >> sh) & 63u;
+        *m_out = (sw1 >> sh) & 63u;
+    } else {
+        const uint32_t sh = (j - 4u) * 8u;
+        const uint32_t b_hi = (sw2 >> sh) & 0xFFu;
+        const uint32_t b_lo0 = (sw0 >> sh) & 0xFFu;
+        const uint32_t b_lo1 = (sw1 >> sh) & 0xFFu;
+        *sc_out = (b_hi & 0x0Fu) | ((b_lo0 >> 6u) << 4u);
+        *m_out = (b_hi >> 4u) | ((b_lo1 >> 6u) << 4u);
+    }
+}
+
 __device__ __forceinline__ int acme_q8_1_bsum_lo(uint32_t bsum_word) {
     return static_cast<int>(static_cast<int16_t>(bsum_word & 0xFFFFu));
 }
