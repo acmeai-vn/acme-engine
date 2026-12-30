@@ -172,14 +172,14 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
 
         float m_row = -INFINITY;
         float l_row = 0.0f;
-        float o_acc[8][8];
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> accO[8];
+        if (warp_active) {
 #pragma unroll
-        for (int td = 0; td < 8; ++td) {
-#pragma unroll
-            for (int u = 0; u < 8; ++u) {
-                o_acc[td][u] = 0.0f;
+            for (int td = 0; td < 8; ++td) {
+                wmma::fill_fragment(accO[td], 0.0f);
             }
         }
+        bool acc_zero = true;
 
         for (uint32_t k0 = 0u; k0 <= tile_max_pos; k0 += 32u) {
             const uint32_t tile_len = (tile_max_pos + 1u - k0 < 32u) ? (tile_max_pos + 1u - k0) : 32u;
@@ -330,52 +330,73 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
             }
             __syncthreads();
 
-            // WMMA PV = sP * sKV and rescale accumulator
+            // Register-resident WMMA PV = sP * sKV: keep accO[td] in Tensor Core registers
+            // across k0 tiles and only stage through sTile when alpha actually rescales.
             if (warp_active) {
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fragP0;
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fragP1;
                 wmma::load_matrix_sync(fragP0, &sP[sg][0][0], 32u);
                 wmma::load_matrix_sync(fragP1, &sP[sg][0][16], 32u);
+                const bool all_one = !acc_zero && __all_sync(ACME_FULL_WARP_MASK, alpha == 1.0f);
+                const bool all_zero = acc_zero || __all_sync(ACME_FULL_WARP_MASK, alpha == 0.0f);
                 float* sTile = &sS[sg][0][0];
                 const uint32_t base_idx = r_local * 16u + c_half * 8u;
                 for (uint32_t td = 0u; td < n_d_tiles; ++td) {
-                    wmma::fragment<wmma::accumulator, 16, 16, 16, float> accPV;
-                    wmma::fill_fragment(accPV, 0.0f);
                     wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fragV0;
                     wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fragV1;
                     wmma::load_matrix_sync(fragV0, &sKV[0][td * 16u], 136u);
                     wmma::load_matrix_sync(fragV1, &sKV[16][td * 16u], 136u);
-                    wmma::mma_sync(accPV, fragP0, fragV0, accPV);
-                    wmma::mma_sync(accPV, fragP1, fragV1, accPV);
-                    wmma::store_matrix_sync(sTile, accPV, 16u, wmma::mem_row_major);
-                    __syncwarp();
+                    if (all_one) {
+                        wmma::mma_sync(accO[td], fragP0, fragV0, accO[td]);
+                        wmma::mma_sync(accO[td], fragP1, fragV1, accO[td]);
+                    } else if (all_zero) {
+                        if (!acc_zero) {
+                            wmma::fill_fragment(accO[td], 0.0f);
+                        }
+                        wmma::mma_sync(accO[td], fragP0, fragV0, accO[td]);
+                        wmma::mma_sync(accO[td], fragP1, fragV1, accO[td]);
+                    } else {
+                        wmma::store_matrix_sync(sTile, accO[td], 16u, wmma::mem_row_major);
+                        __syncwarp();
 #pragma unroll
-                    for (uint32_t u = 0u; u < 8u; ++u) {
-                        o_acc[td][u] = o_acc[td][u] * alpha + sTile[base_idx + u];
+                        for (uint32_t u = 0u; u < 8u; ++u) {
+                            sTile[base_idx + u] *= alpha;
+                        }
+                        __syncwarp();
+                        wmma::load_matrix_sync(accO[td], sTile, 16u, wmma::mem_row_major);
+                        wmma::mma_sync(accO[td], fragP0, fragV0, accO[td]);
+                        wmma::mma_sync(accO[td], fragP1, fragV1, accO[td]);
                     }
-                    __syncwarp();
                 }
+                acc_zero = false;
             }
             __syncthreads();
         }
 
-        if (row_valid) {
-            const float inv_l = (l_row > 0.0f) ? (1.0f / l_row) : 0.0f;
+        if (warp_active) {
+            float* sTile = &sS[sg][0][0];
+            const uint32_t base_idx = r_local * 16u + c_half * 8u;
+            const float inv_l = (row_valid && l_row > 0.0f) ? (1.0f / l_row) : 0.0f;
             float* oh_row = out + static_cast<size_t>(my_t) * q_width + qh * head_dim + c_half * 8u;
             for (uint32_t td = 0u; td < n_d_tiles; ++td) {
-                float4* dst4 = reinterpret_cast<float4*>(oh_row + td * 16u);
-                dst4[0] = make_float4(
-                    o_acc[td][0] * inv_l,
-                    o_acc[td][1] * inv_l,
-                    o_acc[td][2] * inv_l,
-                    o_acc[td][3] * inv_l
-                );
-                dst4[1] = make_float4(
-                    o_acc[td][4] * inv_l,
-                    o_acc[td][5] * inv_l,
-                    o_acc[td][6] * inv_l,
-                    o_acc[td][7] * inv_l
-                );
+                wmma::store_matrix_sync(sTile, accO[td], 16u, wmma::mem_row_major);
+                __syncwarp();
+                if (row_valid) {
+                    float4* dst4 = reinterpret_cast<float4*>(oh_row + td * 16u);
+                    dst4[0] = make_float4(
+                        sTile[base_idx + 0u] * inv_l,
+                        sTile[base_idx + 1u] * inv_l,
+                        sTile[base_idx + 2u] * inv_l,
+                        sTile[base_idx + 3u] * inv_l
+                    );
+                    dst4[1] = make_float4(
+                        sTile[base_idx + 4u] * inv_l,
+                        sTile[base_idx + 5u] * inv_l,
+                        sTile[base_idx + 6u] * inv_l,
+                        sTile[base_idx + 7u] * inv_l
+                    );
+                }
+                __syncwarp();
             }
         }
         __syncthreads();
@@ -847,20 +868,72 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_part(
             const float4 qf1 = reinterpret_cast<const float4*>(q + static_cast<size_t>(qh_base + 1u) * 128u)[lx];
             const int qi0 = quant_q4_subwarp8(qf0, &dq0);
             const int qi1 = quant_q4_subwarp8(qf1, &dq1);
+            const float dqs0 = dq0 * scale;
+            const float dqs1 = dq1 * scale;
             float o0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float o1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float m0 = -INFINITY, l0 = 0.0f;
             float m1 = -INFINITY, l1 = 0.0f;
 
-            for (uint32_t p = p_start + sg; p < p_end; p += 4u) {
+            uint32_t p = p_start + sg;
+            for (; p + 4u < p_end; p += 8u) {
+                const size_t w0 = layer_kv_w + static_cast<size_t>(p) * kv_stride_w + lx;
+                const size_t s0 = layer_s + static_cast<size_t>(p) * s_stride + g_idx;
+                const size_t w1 = w0 + static_cast<size_t>(4u) * kv_stride_w;
+                const size_t s1 = s0 + static_cast<size_t>(4u) * s_stride;
+                const int k4_0 = __ldg(&kc32[w0]);
+                const float ks_0 = __ldg(&k_scales[s0]);
+                const int v4_0 = __ldg(&vc32[w0]);
+                const float vs_0 = __ldg(&v_scales[s0]);
+                const int k4_1 = __ldg(&kc32[w1]);
+                const float ks_1 = __ldg(&k_scales[s1]);
+                const int v4_1 = __ldg(&vc32[w1]);
+                const float vs_1 = __ldg(&v_scales[s1]);
+
+                {
+                    const float sc0 = acme_warp_sum((dqs0 * ks_0) * static_cast<float>(acme_dp4a(k4_0, qi0, 0)));
+                    const float sc1 = acme_warp_sum((dqs1 * ks_0) * static_cast<float>(acme_dp4a(k4_0, qi1, 0)));
+                    const float mn0 = fmaxf(m0, sc0);
+                    const float al0 = isfinite(m0) ? expf(m0 - mn0) : 0.0f;
+                    const float pr0 = expf(sc0 - mn0);
+                    l0 = l0 * al0 + pr0; m0 = mn0;
+                    const float mn1 = fmaxf(m1, sc1);
+                    const float al1 = isfinite(m1) ? expf(m1 - mn1) : 0.0f;
+                    const float pr1 = expf(sc1 - mn1);
+                    l1 = l1 * al1 + pr1; m1 = mn1;
+                    const float4 vv = unpack_i8x4_scaled(v4_0, vs_0);
+                    o0[0] = o0[0] * al0 + pr0 * vv.x; o0[1] = o0[1] * al0 + pr0 * vv.y;
+                    o0[2] = o0[2] * al0 + pr0 * vv.z; o0[3] = o0[3] * al0 + pr0 * vv.w;
+                    o1[0] = o1[0] * al1 + pr1 * vv.x; o1[1] = o1[1] * al1 + pr1 * vv.y;
+                    o1[2] = o1[2] * al1 + pr1 * vv.z; o1[3] = o1[3] * al1 + pr1 * vv.w;
+                }
+                {
+                    const float sc0 = acme_warp_sum((dqs0 * ks_1) * static_cast<float>(acme_dp4a(k4_1, qi0, 0)));
+                    const float sc1 = acme_warp_sum((dqs1 * ks_1) * static_cast<float>(acme_dp4a(k4_1, qi1, 0)));
+                    const float mn0 = fmaxf(m0, sc0);
+                    const float al0 = isfinite(m0) ? expf(m0 - mn0) : 0.0f;
+                    const float pr0 = expf(sc0 - mn0);
+                    l0 = l0 * al0 + pr0; m0 = mn0;
+                    const float mn1 = fmaxf(m1, sc1);
+                    const float al1 = isfinite(m1) ? expf(m1 - mn1) : 0.0f;
+                    const float pr1 = expf(sc1 - mn1);
+                    l1 = l1 * al1 + pr1; m1 = mn1;
+                    const float4 vv = unpack_i8x4_scaled(v4_1, vs_1);
+                    o0[0] = o0[0] * al0 + pr0 * vv.x; o0[1] = o0[1] * al0 + pr0 * vv.y;
+                    o0[2] = o0[2] * al0 + pr0 * vv.z; o0[3] = o0[3] * al0 + pr0 * vv.w;
+                    o1[0] = o1[0] * al1 + pr1 * vv.x; o1[1] = o1[1] * al1 + pr1 * vv.y;
+                    o1[2] = o1[2] * al1 + pr1 * vv.z; o1[3] = o1[3] * al1 + pr1 * vv.w;
+                }
+            }
+            if (p < p_end) {
                 const size_t w_off = layer_kv_w + static_cast<size_t>(p) * kv_stride_w + lx;
                 const size_t s_off = layer_s + static_cast<size_t>(p) * s_stride + g_idx;
                 const int k4 = __ldg(&kc32[w_off]);
                 const float ks = __ldg(&k_scales[s_off]);
                 const int v4 = __ldg(&vc32[w_off]);
                 const float vs = __ldg(&v_scales[s_off]);
-                const float sc0 = acme_warp_sum((dq0 * ks) * static_cast<float>(acme_dp4a(k4, qi0, 0))) * scale;
-                const float sc1 = acme_warp_sum((dq1 * ks) * static_cast<float>(acme_dp4a(k4, qi1, 0))) * scale;
+                const float sc0 = acme_warp_sum((dqs0 * ks) * static_cast<float>(acme_dp4a(k4, qi0, 0)));
+                const float sc1 = acme_warp_sum((dqs1 * ks) * static_cast<float>(acme_dp4a(k4, qi1, 0)));
                 const float mn0 = fmaxf(m0, sc0);
                 const float al0 = isfinite(m0) ? expf(m0 - mn0) : 0.0f;
                 const float pr0 = expf(sc0 - mn0);
@@ -869,7 +942,6 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_part(
                 const float al1 = isfinite(m1) ? expf(m1 - mn1) : 0.0f;
                 const float pr1 = expf(sc1 - mn1);
                 l1 = l1 * al1 + pr1; m1 = mn1;
-
                 const float4 vv = unpack_i8x4_scaled(v4, vs);
                 o0[0] = o0[0] * al0 + pr0 * vv.x; o0[1] = o0[1] * al0 + pr0 * vv.y;
                 o0[2] = o0[2] * al0 + pr0 * vv.z; o0[3] = o0[3] * al0 + pr0 * vv.w;
@@ -920,21 +992,73 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_part(
         const size_t kv_stride_u2 = kv_width >> 2u;
 
         if (group_sz == 2u) {
-            const float4 qf0 = reinterpret_cast<const float4*>(q + static_cast<size_t>(qh_base + 0u) * 128u)[lx];
-            const float4 qf1 = reinterpret_cast<const float4*>(q + static_cast<size_t>(qh_base + 1u) * 128u)[lx];
+            const float4 qf0_r = reinterpret_cast<const float4*>(q + static_cast<size_t>(qh_base + 0u) * 128u)[lx];
+            const float4 qf1_r = reinterpret_cast<const float4*>(q + static_cast<size_t>(qh_base + 1u) * 128u)[lx];
+            const float4 qf0 = make_float4(qf0_r.x * scale, qf0_r.y * scale, qf0_r.z * scale, qf0_r.w * scale);
+            const float4 qf1 = make_float4(qf1_r.x * scale, qf1_r.y * scale, qf1_r.z * scale, qf1_r.w * scale);
             float o0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float o1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float m0 = -INFINITY, l0 = 0.0f;
             float m1 = -INFINITY, l1 = 0.0f;
-            for (uint32_t p = p_start + sg; p < p_end; p += 4u) {
+            uint32_t p = p_start + sg;
+            for (; p + 4u < p_end; p += 8u) {
+                const size_t off0 = layer_kv_u2 + static_cast<size_t>(p) * kv_stride_u2 + lx;
+                const size_t off1 = off0 + static_cast<size_t>(4u) * kv_stride_u2;
+                const uint2 kv_u2_0 = __ldg(&kc2[off0]);
+                const uint2 vv_u2_0 = __ldg(&vc2[off0]);
+                const uint2 kv_u2_1 = __ldg(&kc2[off1]);
+                const uint2 vv_u2_1 = __ldg(&vc2[off1]);
+
+                {
+                    const float4 kv = unpack_f16x4(kv_u2_0);
+                    const float d0_acc = qf0.x * kv.x + qf0.y * kv.y + qf0.z * kv.z + qf0.w * kv.w;
+                    const float d1_acc = qf1.x * kv.x + qf1.y * kv.y + qf1.z * kv.z + qf1.w * kv.w;
+                    const float sc0 = acme_warp_sum(d0_acc);
+                    const float sc1 = acme_warp_sum(d1_acc);
+                    const float mn0 = fmaxf(m0, sc0);
+                    const float al0 = isfinite(m0) ? expf(m0 - mn0) : 0.0f;
+                    const float pr0 = expf(sc0 - mn0);
+                    l0 = l0 * al0 + pr0; m0 = mn0;
+                    const float mn1 = fmaxf(m1, sc1);
+                    const float al1 = isfinite(m1) ? expf(m1 - mn1) : 0.0f;
+                    const float pr1 = expf(sc1 - mn1);
+                    l1 = l1 * al1 + pr1; m1 = mn1;
+                    const float4 vv = unpack_f16x4(vv_u2_0);
+                    o0[0] = o0[0] * al0 + pr0 * vv.x; o0[1] = o0[1] * al0 + pr0 * vv.y;
+                    o0[2] = o0[2] * al0 + pr0 * vv.z; o0[3] = o0[3] * al0 + pr0 * vv.w;
+                    o1[0] = o1[0] * al1 + pr1 * vv.x; o1[1] = o1[1] * al1 + pr1 * vv.y;
+                    o1[2] = o1[2] * al1 + pr1 * vv.z; o1[3] = o1[3] * al1 + pr1 * vv.w;
+                }
+                {
+                    const float4 kv = unpack_f16x4(kv_u2_1);
+                    const float d0_acc = qf0.x * kv.x + qf0.y * kv.y + qf0.z * kv.z + qf0.w * kv.w;
+                    const float d1_acc = qf1.x * kv.x + qf1.y * kv.y + qf1.z * kv.z + qf1.w * kv.w;
+                    const float sc0 = acme_warp_sum(d0_acc);
+                    const float sc1 = acme_warp_sum(d1_acc);
+                    const float mn0 = fmaxf(m0, sc0);
+                    const float al0 = isfinite(m0) ? expf(m0 - mn0) : 0.0f;
+                    const float pr0 = expf(sc0 - mn0);
+                    l0 = l0 * al0 + pr0; m0 = mn0;
+                    const float mn1 = fmaxf(m1, sc1);
+                    const float al1 = isfinite(m1) ? expf(m1 - mn1) : 0.0f;
+                    const float pr1 = expf(sc1 - mn1);
+                    l1 = l1 * al1 + pr1; m1 = mn1;
+                    const float4 vv = unpack_f16x4(vv_u2_1);
+                    o0[0] = o0[0] * al0 + pr0 * vv.x; o0[1] = o0[1] * al0 + pr0 * vv.y;
+                    o0[2] = o0[2] * al0 + pr0 * vv.z; o0[3] = o0[3] * al0 + pr0 * vv.w;
+                    o1[0] = o1[0] * al1 + pr1 * vv.x; o1[1] = o1[1] * al1 + pr1 * vv.y;
+                    o1[2] = o1[2] * al1 + pr1 * vv.z; o1[3] = o1[3] * al1 + pr1 * vv.w;
+                }
+            }
+            if (p < p_end) {
                 const size_t off = layer_kv_u2 + static_cast<size_t>(p) * kv_stride_u2 + lx;
                 const uint2 kv_u2 = __ldg(&kc2[off]);
                 const uint2 vv_u2 = __ldg(&vc2[off]);
                 const float4 kv = unpack_f16x4(kv_u2);
                 const float d0_acc = qf0.x * kv.x + qf0.y * kv.y + qf0.z * kv.z + qf0.w * kv.w;
                 const float d1_acc = qf1.x * kv.x + qf1.y * kv.y + qf1.z * kv.z + qf1.w * kv.w;
-                const float sc0 = acme_warp_sum(d0_acc) * scale;
-                const float sc1 = acme_warp_sum(d1_acc) * scale;
+                const float sc0 = acme_warp_sum(d0_acc);
+                const float sc1 = acme_warp_sum(d1_acc);
                 const float mn0 = fmaxf(m0, sc0);
                 const float al0 = isfinite(m0) ? expf(m0 - mn0) : 0.0f;
                 const float pr0 = expf(sc0 - mn0);
@@ -1033,8 +1157,8 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_part(
 }
 
 // Split-K Flash-Decoding Pass 2: online-softmax merge across `0..split_count`.
+// Supports multi-warp blocks (`blockDim = (32, 4, 1)` or `(32, 1, 1)`).
 // When `write_q8 != 0 && (head_dim & 31) == 0`, fuses `Q8_1` quantization directly into `q8_out`.
-// Grid: `(n_heads, 1, 1)`, Block: `(32, 1, 1)`.
 extern "C" __global__ void acme_flash_attn_decode_splitk_reduce(
     const float* split_meta,
     const float* split_out,
@@ -1045,14 +1169,15 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_reduce(
     uint32_t* q8_out,
     uint32_t write_q8
 ) {
-    const uint32_t h = blockIdx.x;
+    const uint32_t sg = threadIdx.y;
+    const uint32_t h = blockIdx.x * blockDim.y + sg;
     const uint32_t sc = (split_count > 0u) ? split_count : 1u;
-    if (h >= n_heads || sc > ACME_FA_MAX_SPLITS) {
+    if (sg >= 4u || h >= n_heads || sc > ACME_FA_MAX_SPLITS) {
         return;
     }
     const uint32_t lane = threadIdx.x & 31u;
     const bool emit_q8 = (write_q8 != 0u) && ((head_dim & 31u) == 0u);
-    __shared__ int s_q[32];
+    __shared__ int s_q[4][32];
 
     float m_s[ACME_FA_MAX_SPLITS];
     float l_s[ACME_FA_MAX_SPLITS];
@@ -1106,17 +1231,17 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_reduce(
             int qv = acme_round_away(val * inv_d);
             if (qv < -127) qv = -127;
             if (qv > 127) qv = 127;
-            s_q[lane] = qv;
+            s_q[sg][lane] = qv;
             const int bsum_lo = acme_warp_sum_i32((lane < 16u) ? qv : 0);
             const int bsum_hi = acme_warp_sum_i32((lane >= 16u) ? qv : 0);
             __syncwarp();
             const size_t blk_off = (static_cast<size_t>(h) * (head_dim >> 5u) + k) * ACME_Q8_1_WORDS;
             if (lane < 8u) {
                 q8_out[blk_off + 2u + lane] = static_cast<uint32_t>(acme_pack_i8x4(
-                    s_q[lane * 4u + 0u],
-                    s_q[lane * 4u + 1u],
-                    s_q[lane * 4u + 2u],
-                    s_q[lane * 4u + 3u]
+                    s_q[sg][lane * 4u + 0u],
+                    s_q[sg][lane * 4u + 1u],
+                    s_q[sg][lane * 4u + 2u],
+                    s_q[sg][lane * 4u + 3u]
                 ));
             }
             if (lane == 0u) {

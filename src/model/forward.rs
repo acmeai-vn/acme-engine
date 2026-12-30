@@ -2351,11 +2351,12 @@ fn init_gpu_runtime(
     opts: &SessionOptions,
 ) -> Result<GpuRuntime> {
     let session = BackendSession::init(model, max_ctx, opts)?;
+    let chunk_size = session.effective_prefill_chunk(opts.gpu_prefill_chunk);
     Ok(GpuRuntime {
         session,
         offload: opts.gpu_offload,
         min_prompt: opts.gpu_min_prompt,
-        chunk_size: opts.gpu_prefill_chunk,
+        chunk_size,
     })
 }
 

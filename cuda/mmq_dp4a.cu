@@ -7,12 +7,12 @@
 
 __device__ __forceinline__ float dot_blk_q4_0_q8_1(const uint8_t* bp, const uint32_t* xq) {
     const uint32_t* w32 = reinterpret_cast<const uint32_t*>(bp);
-    const float d_w = acme_f16_bits_to_f32(static_cast<uint16_t>(w32[0] & 0xFFFFu));
-    const float d_x = __uint_as_float(xq[0]);
+    const float d_w = acme_f16_bits_to_f32(static_cast<uint16_t>(__ldg(&w32[0]) & 0xFFFFu));
+    const float d_x = __uint_as_float(__ldg(&xq[0]));
     int acc = 0;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const uint32_t w4 = __funnelshift_r(w32[k], w32[k + 1], 16u);
+        const uint32_t w4 = __funnelshift_r(__ldg(&w32[k]), __ldg(&w32[k + 1]), 16u);
         const int lo = acme_pack_i8x4(
             static_cast<int>((w4 >> 0u) & 0x0Fu) - 8,
             static_cast<int>((w4 >> 8u) & 0x0Fu) - 8,
@@ -25,34 +25,34 @@ __device__ __forceinline__ float dot_blk_q4_0_q8_1(const uint8_t* bp, const uint
             static_cast<int>((w4 >> 20u) & 0x0Fu) - 8,
             static_cast<int>((w4 >> 28u) & 0x0Fu) - 8
         );
-        acc = acme_dp4a(lo, static_cast<int>(xq[2 + k]), acc);
-        acc = acme_dp4a(hi, static_cast<int>(xq[6 + k]), acc);
+        acc = acme_dp4a(lo, static_cast<int>(__ldg(&xq[2 + k])), acc);
+        acc = acme_dp4a(hi, static_cast<int>(__ldg(&xq[6 + k])), acc);
     }
     return (d_w * d_x) * static_cast<float>(acc);
 }
 
 __device__ __forceinline__ float dot_blk_q8_0_q8_1(const uint8_t* bp, const uint32_t* xq) {
     const uint32_t* w32 = reinterpret_cast<const uint32_t*>(bp);
-    const float d_w = acme_f16_bits_to_f32(static_cast<uint16_t>(w32[0] & 0xFFFFu));
-    const float d_x = __uint_as_float(xq[0]);
+    const float d_w = acme_f16_bits_to_f32(static_cast<uint16_t>(__ldg(&w32[0]) & 0xFFFFu));
+    const float d_x = __uint_as_float(__ldg(&xq[0]));
     int acc = 0;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        const int w4 = static_cast<int>(__funnelshift_r(w32[k], w32[k + 1], 16u));
-        acc = acme_dp4a(w4, static_cast<int>(xq[2 + k]), acc);
+        const int w4 = static_cast<int>(__funnelshift_r(__ldg(&w32[k]), __ldg(&w32[k + 1]), 16u));
+        acc = acme_dp4a(w4, static_cast<int>(__ldg(&xq[2 + k])), acc);
     }
     return (d_w * d_x) * static_cast<float>(acc);
 }
 
 __device__ __forceinline__ float dot_blk_q5_0_q8_1(const uint8_t* bp, const uint32_t* xq) {
     const uint32_t* w32 = reinterpret_cast<const uint32_t*>(bp);
-    const float d_w = acme_f16_bits_to_f32(static_cast<uint16_t>(w32[0] & 0xFFFFu));
-    const float d_x = __uint_as_float(xq[0]);
-    const uint32_t qh = __funnelshift_r(w32[0], w32[1], 16u);
+    const float d_w = acme_f16_bits_to_f32(static_cast<uint16_t>(__ldg(&w32[0]) & 0xFFFFu));
+    const float d_x = __uint_as_float(__ldg(&xq[0]));
+    const uint32_t qh = __funnelshift_r(__ldg(&w32[0]), __ldg(&w32[1]), 16u);
     int acc = 0;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const uint32_t w4 = __funnelshift_r(w32[1 + k], w32[2 + k], 16u);
+        const uint32_t w4 = __funnelshift_r(__ldg(&w32[1 + k]), __ldg(&w32[2 + k]), 16u);
         const uint32_t b_lo = static_cast<uint32_t>(k * 4);
         const uint32_t b_hi = b_lo + 16u;
         const int lo = acme_pack_i8x4(
@@ -67,20 +67,20 @@ __device__ __forceinline__ float dot_blk_q5_0_q8_1(const uint8_t* bp, const uint
             static_cast<int>(((w4 >> 20u) & 0x0Fu) | (((qh >> (b_hi + 2u)) & 1u) << 4u)) - 16,
             static_cast<int>(((w4 >> 28u) & 0x0Fu) | (((qh >> (b_hi + 3u)) & 1u) << 4u)) - 16
         );
-        acc = acme_dp4a(lo, static_cast<int>(xq[2 + k]), acc);
-        acc = acme_dp4a(hi, static_cast<int>(xq[6 + k]), acc);
+        acc = acme_dp4a(lo, static_cast<int>(__ldg(&xq[2 + k])), acc);
+        acc = acme_dp4a(hi, static_cast<int>(__ldg(&xq[6 + k])), acc);
     }
     return (d_w * d_x) * static_cast<float>(acc);
 }
 
 __device__ __forceinline__ float dot_blk_iq4_nl_q8_1(const uint8_t* bp, const uint32_t* xq) {
     const uint32_t* w32 = reinterpret_cast<const uint32_t*>(bp);
-    const float d_w = acme_f16_bits_to_f32(static_cast<uint16_t>(w32[0] & 0xFFFFu));
-    const float d_x = __uint_as_float(xq[0]);
+    const float d_w = acme_f16_bits_to_f32(static_cast<uint16_t>(__ldg(&w32[0]) & 0xFFFFu));
+    const float d_x = __uint_as_float(__ldg(&xq[0]));
     int acc = 0;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const uint32_t w4 = __funnelshift_r(w32[k], w32[k + 1], 16u);
+        const uint32_t w4 = __funnelshift_r(__ldg(&w32[k]), __ldg(&w32[k + 1]), 16u);
         const int lo = acme_pack_i8x4(
             ACME_IQ4_LUT[(w4 >> 0u) & 0x0Fu],
             ACME_IQ4_LUT[(w4 >> 8u) & 0x0Fu],
@@ -93,8 +93,8 @@ __device__ __forceinline__ float dot_blk_iq4_nl_q8_1(const uint8_t* bp, const ui
             ACME_IQ4_LUT[(w4 >> 20u) & 0x0Fu],
             ACME_IQ4_LUT[(w4 >> 28u) & 0x0Fu]
         );
-        acc = acme_dp4a(lo, static_cast<int>(xq[2 + k]), acc);
-        acc = acme_dp4a(hi, static_cast<int>(xq[6 + k]), acc);
+        acc = acme_dp4a(lo, static_cast<int>(__ldg(&xq[2 + k])), acc);
+        acc = acme_dp4a(hi, static_cast<int>(__ldg(&xq[6 + k])), acc);
     }
     return (d_w * d_x) * static_cast<float>(acc);
 }
@@ -117,19 +117,43 @@ __device__ __forceinline__ float q4k_lane_dot_tok(
 ) {
     const uint32_t* x0 = x_sb + (pair * 2u + 0u) * ACME_Q8_1_WORDS;
     const uint32_t* x1 = x_sb + (pair * 2u + 1u) * ACME_Q8_1_WORDS;
-    const float dx0 = __uint_as_float(x0[0]);
-    const float dx1 = __uint_as_float(x1[0]);
-    const int i0 = acme_dp4a(q_lo, static_cast<int>(x0[2u + k]), 0);
-    const int i1 = acme_dp4a(q_hi, static_cast<int>(x1[2u + k]), 0);
+    const float dx0 = __uint_as_float(__ldg(&x0[0]));
+    const float dx1 = __uint_as_float(__ldg(&x1[0]));
+    const int i0 = acme_dp4a(q_lo, static_cast<int>(__ldg(&x0[2u + k])), 0);
+    const int i1 = acme_dp4a(q_hi, static_cast<int>(__ldg(&x1[2u + k])), 0);
     float term = dx0 * ds0 * static_cast<float>(i0)
                + dx1 * ds1 * static_cast<float>(i1);
     if (k == 0u) {
-        const int bsum0 = acme_q8_1_bsum_lo(x0[1]) + acme_q8_1_bsum_hi(x0[1]);
-        const int bsum1 = acme_q8_1_bsum_lo(x1[1]) + acme_q8_1_bsum_hi(x1[1]);
+        const uint32_t bw0 = __ldg(&x0[1]);
+        const uint32_t bw1 = __ldg(&x1[1]);
+        const int bsum0 = acme_q8_1_bsum_lo(bw0) + acme_q8_1_bsum_hi(bw0);
+        const int bsum1 = acme_q8_1_bsum_lo(bw1) + acme_q8_1_bsum_hi(bw1);
         term -= dx0 * dm0 * static_cast<float>(bsum0);
         term -= dx1 * dm1 * static_cast<float>(bsum1);
     }
     return term;
+}
+
+__device__ __forceinline__ float q4k_sb_dot(
+    const uint8_t* sbp,
+    const uint32_t* x_sb,
+    uint32_t lane,
+    uint32_t pair,
+    uint32_t k
+) {
+    const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(sbp));
+    const float2 dd = acme_unpack_f16x2(hdr.x);
+    uint32_t sc0 = 0u, m0 = 0u, sc1 = 0u, m1 = 0u;
+    acme_q4k_scale_min_words(pair * 2u + 0u, hdr.y, hdr.z, hdr.w, &sc0, &m0);
+    acme_q4k_scale_min_words(pair * 2u + 1u, hdr.y, hdr.z, hdr.w, &sc1, &m1);
+    const uint32_t qs_w = __ldg(&(reinterpret_cast<const uint32_t*>(sbp))[4u + lane]);
+    const int q_lo = static_cast<int>(qs_w & 0x0F0F0F0Fu);
+    const int q_hi = static_cast<int>((qs_w >> 4u) & 0x0F0F0F0Fu);
+    const float ds0 = dd.x * static_cast<float>(sc0);
+    const float dm0 = dd.y * static_cast<float>(m0);
+    const float ds1 = dd.x * static_cast<float>(sc1);
+    const float dm1 = dd.y * static_cast<float>(m1);
+    return q4k_lane_dot_tok(q_lo, q_hi, ds0, dm0, ds1, dm1, x_sb, pair, k);
 }
 
 __device__ __forceinline__ float q4k_row_dot(
@@ -141,29 +165,29 @@ __device__ __forceinline__ float q4k_row_dot(
     const uint32_t pair = lane >> 3u;
     const uint32_t k = lane & 7u;
     float acc = 0.0f;
-    for (uint32_t sb = 0u; sb < nb; ++sb) {
-        const uint32_t* bp32 = reinterpret_cast<const uint32_t*>(wr + static_cast<size_t>(sb) * 144u);
-        const float2 dd = acme_unpack_f16x2(__ldg(&bp32[0]));
-        const uint32_t sw0 = __ldg(&bp32[1]);
-        const uint32_t sw1 = __ldg(&bp32[2]);
-        const uint32_t sw2 = __ldg(&bp32[3]);
-        uint32_t sc0 = 0u, m0 = 0u, sc1 = 0u, m1 = 0u;
-        acme_q4k_scale_min_words(pair * 2u + 0u, sw0, sw1, sw2, &sc0, &m0);
-        acme_q4k_scale_min_words(pair * 2u + 1u, sw0, sw1, sw2, &sc1, &m1);
-        const uint32_t qs_w = __ldg(&bp32[4u + lane]);
-        const int q_lo = static_cast<int>(qs_w & 0x0F0F0F0Fu);
-        const int q_hi = static_cast<int>((qs_w >> 4u) & 0x0F0F0F0Fu);
-        const float ds0 = dd.x * static_cast<float>(sc0);
-        const float dm0 = dd.y * static_cast<float>(m0);
-        const float ds1 = dd.x * static_cast<float>(sc1);
-        const float dm1 = dd.y * static_cast<float>(m1);
-        acc += q4k_lane_dot_tok(q_lo, q_hi, ds0, dm0, ds1, dm1, xp + static_cast<size_t>(sb) * 80u, pair, k);
+    uint32_t sb = 0u;
+    for (; sb + 4u <= nb; sb += 4u) {
+#pragma unroll
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            acc += q4k_sb_dot(
+                wr + static_cast<size_t>(sb + u) * 144u,
+                xp + static_cast<size_t>(sb + u) * 80u,
+                lane, pair, k
+            );
+        }
+    }
+    for (; sb < nb; ++sb) {
+        acc += q4k_sb_dot(
+            wr + static_cast<size_t>(sb) * 144u,
+            xp + static_cast<size_t>(sb) * 80u,
+            lane, pair, k
+        );
     }
     return acme_warp_sum(acc);
 }
 
-// High-occupancy 1 row/warp (4 rows/block) with shared-memory `s_x` cache (up to in_dim=4096).
-extern "C" __global__ void acme_matvec_q4_k_dp4a(
+// High-occupancy 1 row/warp (4 rows/block), zero-barrier L1 `__ldg` activations.
+extern "C" __global__ __launch_bounds__(128, 8) void acme_matvec_q4_k_dp4a(
     const uint8_t* w,
     const uint32_t* x_q8,
     float* y_out,
@@ -171,31 +195,91 @@ extern "C" __global__ void acme_matvec_q4_k_dp4a(
     uint32_t out_dim,
     uint32_t accum_y
 ) {
-    __shared__ uint32_t s_x[1280];
-    const uint32_t x_words = (in_dim >> 5u) * ACME_Q8_1_WORDS;
-    const uint32_t* xp = x_q8;
-    if (x_words <= 1280u) {
-        for (uint32_t i = threadIdx.x; i < x_words; i += blockDim.x) {
-            s_x[i] = x_q8[i];
-        }
-        __syncthreads();
-        xp = s_x;
-    }
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp;
     if (row >= out_dim) return;
     const uint32_t nb = in_dim >> 8u;
     const uint8_t* wr = w + static_cast<size_t>(row) * nb * 144u;
-    const float acc = q4k_row_dot(wr, xp, nb, lane);
+    const float acc = q4k_row_dot(wr, x_q8, nb, lane);
     if (lane == 0u) {
         if (accum_y != 0u) y_out[row] += acc;
         else y_out[row] = acc;
     }
 }
 
-// Fused multi-projection Q4_K decode GEMV (Q+K+V or Gate+Up in 1 launch, 1 s_x load).
-extern "C" __global__ void acme_matvec_q4_k_multi_dp4a(
+// Coalesced Paired-Quadrant SWAR Q6_K (4-byte aligned uint32_t loads only; 212 % 8 == 4).
+__device__ __forceinline__ float q6k_sb_dot(
+    const uint8_t* sbp,
+    const uint32_t* x_sb,
+    uint32_t lane,
+    uint32_t n_half,
+    uint32_t q_odd,
+    uint32_t k,
+    uint32_t is,
+    uint32_t sc_sh
+) {
+    const uint32_t* bp32 = reinterpret_cast<const uint32_t*>(sbp);
+    const uint32_t ql_w = __ldg(&bp32[lane]);
+    const uint32_t qh_s = __ldg(&bp32[32u + n_half * 8u + k]) >> (q_odd * 2u);
+    const int u4_a = static_cast<int>((ql_w & 0x0F0F0F0Fu) | ((qh_s & 0x03030303u) << 4u));
+    const int u4_b = static_cast<int>(((ql_w >> 4u) & 0x0F0F0F0Fu) | (qh_s & 0x30303030u));
+    const int sc_a = static_cast<int>(static_cast<int8_t>((__ldg(&bp32[48u + n_half * 2u]) >> sc_sh) & 0xFFu));
+    const int sc_b = static_cast<int>(static_cast<int8_t>((__ldg(&bp32[49u + n_half * 2u]) >> sc_sh) & 0xFFu));
+    const float d = acme_f16_bits_to_f32(static_cast<uint16_t>(__ldg(&bp32[52]) & 0xFFFFu));
+
+    const uint32_t* xq_a = x_sb + (n_half * 4u + q_odd) * ACME_Q8_1_WORDS;
+    const uint32_t* xq_b = xq_a + 2u * ACME_Q8_1_WORDS;
+    const float dxa = __uint_as_float(__ldg(&xq_a[0]));
+    const float dxb = __uint_as_float(__ldg(&xq_b[0]));
+    int ia = acme_dp4a(u4_a, static_cast<int>(__ldg(&xq_a[2u + k])), 0);
+    int ib = acme_dp4a(u4_b, static_cast<int>(__ldg(&xq_b[2u + k])), 0);
+    if ((k & 3u) == 0u) {
+        const uint32_t bs_sh = is * 16u;
+        const int bsa = static_cast<int>(static_cast<int16_t>((__ldg(&xq_a[1]) >> bs_sh) & 0xFFFFu));
+        const int bsb = static_cast<int>(static_cast<int16_t>((__ldg(&xq_b[1]) >> bs_sh) & 0xFFFFu));
+        ia -= 32 * bsa;
+        ib -= 32 * bsb;
+    }
+    return d * (dxa * static_cast<float>(sc_a) * static_cast<float>(ia)
+              + dxb * static_cast<float>(sc_b) * static_cast<float>(ib));
+}
+
+__device__ __forceinline__ float q6k_row_dot(
+    const uint8_t* wr,
+    const uint32_t* xp,
+    uint32_t nb,
+    uint32_t lane
+) {
+    const uint32_t n_half = lane >> 4u;
+    const uint32_t q_odd = (lane >> 3u) & 1u;
+    const uint32_t k = lane & 7u;
+    const uint32_t is = k >> 2u;
+    const uint32_t sc_sh = (q_odd * 2u + is) * 8u;
+    float acc = 0.0f;
+    uint32_t sb = 0u;
+    for (; sb + 4u <= nb; sb += 4u) {
+#pragma unroll
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            acc += q6k_sb_dot(
+                wr + static_cast<size_t>(sb + u) * 212u,
+                xp + static_cast<size_t>(sb + u) * 80u,
+                lane, n_half, q_odd, k, is, sc_sh
+            );
+        }
+    }
+    for (; sb < nb; ++sb) {
+        acc += q6k_sb_dot(
+            wr + static_cast<size_t>(sb) * 212u,
+            xp + static_cast<size_t>(sb) * 80u,
+            lane, n_half, q_odd, k, is, sc_sh
+        );
+    }
+    return acme_warp_sum(acc);
+}
+
+// Fused multi-projection decode GEMV (Q+K+V with optional Q6_K V, or Gate+Up in 1 launch).
+extern "C" __global__ __launch_bounds__(128, 8) void acme_matvec_q4_k_multi_dp4a(
     const uint8_t* w0,
     float* y0,
     uint32_t out0,
@@ -206,48 +290,41 @@ extern "C" __global__ void acme_matvec_q4_k_multi_dp4a(
     float* y2,
     uint32_t out2,
     const uint32_t* x_q8,
-    uint32_t in_dim
+    uint32_t in_dim,
+    uint32_t ty2
 ) {
-    __shared__ uint32_t s_x[1280];
-    const uint32_t x_words = (in_dim >> 5u) * ACME_Q8_1_WORDS;
-    const uint32_t* xp = x_q8;
-    if (x_words <= 1280u) {
-        for (uint32_t i = threadIdx.x; i < x_words; i += blockDim.x) {
-            s_x[i] = x_q8[i];
-        }
-        __syncthreads();
-        xp = s_x;
-    }
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp;
     const uint32_t nb = in_dim >> 8u;
-    const size_t row_bytes = static_cast<size_t>(nb) * 144u;
-    const uint8_t* wr = nullptr;
+    float acc = 0.0f;
     float* y_dst = nullptr;
     uint32_t local_row = 0u;
     if (row < out0) {
         local_row = row;
-        wr = w0 + static_cast<size_t>(local_row) * row_bytes;
         y_dst = y0;
+        acc = q4k_row_dot(w0 + static_cast<size_t>(local_row) * nb * 144u, x_q8, nb, lane);
     } else if (row < out0 + out1) {
         local_row = row - out0;
-        wr = w1 + static_cast<size_t>(local_row) * row_bytes;
         y_dst = y1;
+        acc = q4k_row_dot(w1 + static_cast<size_t>(local_row) * nb * 144u, x_q8, nb, lane);
     } else if (row < out0 + out1 + out2) {
         local_row = row - out0 - out1;
-        wr = w2 + static_cast<size_t>(local_row) * row_bytes;
         y_dst = y2;
+        if (ty2 == ACME_TY_Q6_K) {
+            acc = q6k_row_dot(w2 + static_cast<size_t>(local_row) * nb * 212u, x_q8, nb, lane);
+        } else {
+            acc = q4k_row_dot(w2 + static_cast<size_t>(local_row) * nb * 144u, x_q8, nb, lane);
+        }
     } else {
         return;
     }
-    const float acc = q4k_row_dot(wr, xp, nb, lane);
     if (lane == 0u) {
         y_dst[local_row] = acc;
     }
 }
 
-// SWAR unsigned 6-bit dot product + 32 * bsum bias correction (eliminates 56 bit-ops/sb).
+// SWAR unsigned 6-bit dot product + 32 * bsum bias correction (used by mmq_small_q6_k).
 __device__ __forceinline__ float q6k_lane_dot_tok(
     int u4_lo,
     int u4_hi,
@@ -259,19 +336,19 @@ __device__ __forceinline__ float q6k_lane_dot_tok(
     uint32_t k
 ) {
     const uint32_t* xq = x_sb + (n_half * 4u + quad) * ACME_Q8_1_WORDS;
-    const float dx = __uint_as_float(xq[0]);
-    int i_lo = acme_dp4a(u4_lo, static_cast<int>(xq[2u + k]), 0);
-    int i_hi = acme_dp4a(u4_hi, static_cast<int>(xq[6u + k]), 0);
+    const float dx = __uint_as_float(__ldg(&xq[0]));
+    int i_lo = acme_dp4a(u4_lo, static_cast<int>(__ldg(&xq[2u + k])), 0);
+    int i_hi = acme_dp4a(u4_hi, static_cast<int>(__ldg(&xq[6u + k])), 0);
     if (k == 0u) {
-        const uint32_t bw = xq[1];
+        const uint32_t bw = __ldg(&xq[1]);
         i_lo -= 32 * acme_q8_1_bsum_lo(bw);
         i_hi -= 32 * acme_q8_1_bsum_hi(bw);
     }
     return dx * (d_sc_lo * static_cast<float>(i_lo) + d_sc_hi * static_cast<float>(i_hi));
 }
 
-// High-occupancy 1 row/warp (4 rows/block) with shared-memory `s_x` cache & SWAR Q6_K.
-extern "C" __global__ void acme_matvec_q6_k_dp4a(
+// High-occupancy 1 row/warp (4 rows/block), zero-barrier L1 `__ldg` activations & Unroll-4 SWAR Q6_K.
+extern "C" __global__ __launch_bounds__(128, 8) void acme_matvec_q6_k_dp4a(
     const uint8_t* w,
     const uint32_t* x_q8,
     float* y_out,
@@ -279,51 +356,13 @@ extern "C" __global__ void acme_matvec_q6_k_dp4a(
     uint32_t out_dim,
     uint32_t accum_y
 ) {
-    __shared__ uint32_t s_x[1280];
-    const uint32_t x_words = (in_dim >> 5u) * ACME_Q8_1_WORDS;
-    const uint32_t* xp = x_q8;
-    if (x_words <= 1280u) {
-        for (uint32_t i = threadIdx.x; i < x_words; i += blockDim.x) {
-            s_x[i] = x_q8[i];
-        }
-        __syncthreads();
-        xp = s_x;
-    }
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp;
     if (row >= out_dim) return;
     const uint32_t nb = in_dim >> 8u;
-    const uint32_t n_half = lane >> 4u;
-    const uint32_t quad = (lane >> 2u) & 3u;
-    const uint32_t k = lane & 3u;
-    const uint32_t ql_off_w = n_half * 16u + (quad & 1u) * 8u;
-    const uint32_t ql_sh = (quad >= 2u) ? 4u : 0u;
-    const uint32_t qh_sh = quad * 2u;
-    const uint32_t sc_idx = n_half * 8u + quad * 2u;
-    const uint32_t sc_word_idx = 48u + (sc_idx >> 2u);
-    const uint32_t sc_shift = (sc_idx & 2u) * 8u;
     const uint8_t* wr = w + static_cast<size_t>(row) * nb * 212u;
-    float acc = 0.0f;
-    for (uint32_t sb = 0u; sb < nb; ++sb) {
-        const uint32_t* bp32 = reinterpret_cast<const uint32_t*>(wr + static_cast<size_t>(sb) * 212u);
-        const uint32_t* ql32 = bp32;
-        const uint32_t* qh32 = bp32 + 32u;
-        const uint32_t ql_lo = (__ldg(&ql32[ql_off_w + k]) >> ql_sh) & 0x0F0F0F0Fu;
-        const uint32_t qh_lo = (__ldg(&qh32[n_half * 8u + k]) >> qh_sh) & 0x03030303u;
-        const uint32_t ql_hi = (__ldg(&ql32[ql_off_w + 4u + k]) >> ql_sh) & 0x0F0F0F0Fu;
-        const uint32_t qh_hi = (__ldg(&qh32[n_half * 8u + 4u + k]) >> qh_sh) & 0x03030303u;
-        const int u4_lo = static_cast<int>(ql_lo | (qh_lo << 4u));
-        const int u4_hi = static_cast<int>(ql_hi | (qh_hi << 4u));
-        const uint32_t sc_pair = __ldg(&bp32[sc_word_idx]) >> sc_shift;
-        const int sc_lo = static_cast<int>(static_cast<int8_t>(sc_pair & 0xFFu));
-        const int sc_hi = static_cast<int>(static_cast<int8_t>((sc_pair >> 8u) & 0xFFu));
-        const float d = acme_f16_bits_to_f32(static_cast<uint16_t>(__ldg(&bp32[52]) & 0xFFFFu));
-        const float d_sc_lo = d * static_cast<float>(sc_lo);
-        const float d_sc_hi = d * static_cast<float>(sc_hi);
-        acc += q6k_lane_dot_tok(u4_lo, u4_hi, d_sc_lo, d_sc_hi, xp + static_cast<size_t>(sb) * 80u, n_half, quad, k);
-    }
-    acc = acme_warp_sum(acc);
+    const float acc = q6k_row_dot(wr, x_q8, nb, lane);
     if (lane == 0u) {
         if (accum_y != 0u) y_out[row] += acc;
         else y_out[row] = acc;
@@ -335,7 +374,7 @@ extern "C" __global__ void acme_matvec_q6_k_dp4a(
 // ---------------------------------------------------------------------------
 
 #define DEFINE_MATVEC_Q(NAME, BLK_ELEMS, BLK_BYTES, DOT_FN) \
-extern "C" __global__ void NAME( \
+extern "C" __global__ __launch_bounds__(128, 8) void NAME( \
     const uint8_t* w, \
     const uint32_t* x_q8, \
     float* y_out, \
@@ -343,16 +382,6 @@ extern "C" __global__ void NAME( \
     uint32_t out_dim, \
     uint32_t accum_y \
 ) { \
-    __shared__ uint32_t s_x[1280]; \
-    const uint32_t x_words = (in_dim >> 5u) * ACME_Q8_1_WORDS; \
-    const uint32_t* xp = x_q8; \
-    if (x_words <= 1280u) { \
-        for (uint32_t i = threadIdx.x; i < x_words; i += blockDim.x) { \
-            s_x[i] = x_q8[i]; \
-        } \
-        __syncthreads(); \
-        xp = s_x; \
-    } \
     const uint32_t warp = threadIdx.x >> 5u; \
     const uint32_t lane = threadIdx.x & 31u; \
     const uint32_t warps_per_blk = blockDim.x >> 5u; \
@@ -363,7 +392,7 @@ extern "C" __global__ void NAME( \
     const uint8_t* wr = w + static_cast<size_t>(row) * nb * (BLK_BYTES); \
     float acc = 0.0f; \
     for (uint32_t b = lane; b < nb; b += 32u) { \
-        acc += DOT_FN(wr + b * (BLK_BYTES), xp + b * q8_per_blk); \
+        acc += DOT_FN(wr + b * (BLK_BYTES), x_q8 + b * q8_per_blk); \
     } \
     acc = acme_warp_sum(acc); \
     if (lane == 0u) { \
@@ -463,13 +492,11 @@ extern "C" __global__ void acme_mmq_small_q4_k_dp4a(
     float a5 = 0.0f, a6 = 0.0f, a7 = 0.0f, a8 = 0.0f;
     for (uint32_t sb = 0u; sb < nb; ++sb) {
         const uint32_t* bp32 = reinterpret_cast<const uint32_t*>(wr + static_cast<size_t>(sb) * 144u);
-        const float2 dd = acme_unpack_f16x2(__ldg(&bp32[0]));
-        const uint32_t sw0 = __ldg(&bp32[1]);
-        const uint32_t sw1 = __ldg(&bp32[2]);
-        const uint32_t sw2 = __ldg(&bp32[3]);
+        const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(bp32));
+        const float2 dd = acme_unpack_f16x2(hdr.x);
         uint32_t sc0 = 0u, m0 = 0u, sc1 = 0u, m1 = 0u;
-        acme_q4k_scale_min_words(pair * 2u + 0u, sw0, sw1, sw2, &sc0, &m0);
-        acme_q4k_scale_min_words(pair * 2u + 1u, sw0, sw1, sw2, &sc1, &m1);
+        acme_q4k_scale_min_words(pair * 2u + 0u, hdr.y, hdr.z, hdr.w, &sc0, &m0);
+        acme_q4k_scale_min_words(pair * 2u + 1u, hdr.y, hdr.z, hdr.w, &sc1, &m1);
         const uint32_t qs_w = __ldg(&bp32[4u + lane]);
         const int q_lo = static_cast<int>(qs_w & 0x0F0F0F0Fu);
         const int q_hi = static_cast<int>((qs_w >> 4u) & 0x0F0F0F0Fu);

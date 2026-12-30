@@ -200,6 +200,26 @@ extern "C" __global__ void acme_quantize_q8_1(
     }
 }
 
+__device__ __forceinline__ void acme_rope_sincos(
+    int32_t signed_pos,
+    uint32_t rope_dim,
+    float theta,
+    uint32_t pair_idx,
+    float* s_out,
+    float* c_out
+) {
+    constexpr double TWO_PI = 6.283185307179586476925286766559;
+    constexpr double INV_TWO_PI = 0.15915494309189533576888376337251;
+    const double inv_freq = exp(
+        -static_cast<double>(2u * pair_idx) * log(static_cast<double>(theta))
+        / static_cast<double>(rope_dim)
+    );
+    const double ang = static_cast<double>(signed_pos) * inv_freq;
+    const double wraps = rint(ang * INV_TWO_PI);
+    const float reduced = static_cast<float>(ang - wraps * TWO_PI);
+    sincosf(reduced, s_out, c_out);
+}
+
 __device__ __forceinline__ void apply_rope_pair(
     float* h,
     uint32_t rope_dim,
@@ -208,10 +228,8 @@ __device__ __forceinline__ void apply_rope_pair(
     uint32_t interleaved,
     uint32_t pair_idx
 ) {
-    const float inv_freq = expf(-static_cast<float>(2u * pair_idx) * logf(theta) / static_cast<float>(rope_dim));
-    const float angle = static_cast<float>(pos) * inv_freq;
     float s = 0.0f, c = 1.0f;
-    sincosf(angle, &s, &c);
+    acme_rope_sincos(static_cast<int32_t>(pos), rope_dim, theta, pair_idx, &s, &c);
     if (interleaved != 0u) {
         const uint32_t i0 = 2u * pair_idx;
         const uint32_t i1 = i0 + 1u;
@@ -231,6 +249,7 @@ __device__ __forceinline__ void apply_rope_pair(
 }
 
 // Fused QK-norm + RoPE + KV cache append (`F32`, `F16`, `Q8_G`).
+// Supports multi-warp blocks (`blockDim = (32, 4, 1)` or `(32, 1, 1)`).
 // `meta_dev` holds `[token_id, pos]` on device; when `use_pos_dev != 0`, `start_pos = meta_dev[1]`.
 extern "C" __global__ void acme_qk_norm_rope_kv_append(
     float* q,
@@ -259,9 +278,11 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
     float rope_theta,
     float eps
 ) {
+    __shared__ __align__(16) float s_h[4][256];
+    const uint32_t sg = threadIdx.y;
     const uint32_t t = blockIdx.y;
-    const uint32_t h_idx = blockIdx.x;
-    if (t >= batch || h_idx >= (n_heads + n_kv_heads)) {
+    const uint32_t h_idx = blockIdx.x * blockDim.y + sg;
+    if (sg >= 4u || t >= batch || h_idx >= (n_heads + n_kv_heads)) {
         return;
     }
     const uint32_t start_pos = (use_pos_dev != 0u) ? meta_dev[1] : start_pos_imm;
@@ -273,6 +294,41 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
 
     if (h_idx < n_heads) {
         float* qh = q + static_cast<size_t>(t) * q_width + h_idx * head_dim;
+        if (head_dim <= 256u) {
+            float* sh = s_h[sg];
+            if (head_dim == 128u) {
+                reinterpret_cast<float4*>(sh)[lane] = reinterpret_cast<const float4*>(qh)[lane];
+            } else {
+                for (uint32_t d = lane; d < head_dim; d += 32u) {
+                    sh[d] = qh[d];
+                }
+            }
+            __syncwarp();
+            if (has_qk_norm != 0u && q_norm != nullptr) {
+                float ss = 0.0f;
+                for (uint32_t d = lane; d < head_dim; d += 32u) {
+                    ss += sh[d] * sh[d];
+                }
+                ss = acme_warp_sum(ss);
+                const float inv = rsqrtf(ss / static_cast<float>(head_dim) + eps);
+                for (uint32_t d = lane; d < head_dim; d += 32u) {
+                    sh[d] = sh[d] * inv * __ldg(&q_norm[d]);
+                }
+                __syncwarp();
+            }
+            for (uint32_t p_i = lane; p_i < half_rope; p_i += 32u) {
+                apply_rope_pair(sh, rope_dim, pos, rope_theta, interleaved, p_i);
+            }
+            __syncwarp();
+            if (head_dim == 128u) {
+                reinterpret_cast<float4*>(qh)[lane] = reinterpret_cast<const float4*>(sh)[lane];
+            } else {
+                for (uint32_t d = lane; d < head_dim; d += 32u) {
+                    qh[d] = sh[d];
+                }
+            }
+            return;
+        }
         if (has_qk_norm != 0u && q_norm != nullptr) {
             float ss = 0.0f;
             for (uint32_t d = lane; d < head_dim; d += 32u) {
@@ -295,25 +351,45 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
     const uint32_t hk = h_idx - n_heads;
     float* kh = k + static_cast<size_t>(t) * kv_width + hk * head_dim;
     const float* vh = v + static_cast<size_t>(t) * kv_width + hk * head_dim;
+    float* sh = (head_dim <= 256u) ? s_h[sg] : kh;
+    if (sh != kh) {
+        if (head_dim == 128u) {
+            reinterpret_cast<float4*>(sh)[lane] = reinterpret_cast<const float4*>(kh)[lane];
+        } else {
+            for (uint32_t d = lane; d < head_dim; d += 32u) {
+                sh[d] = kh[d];
+            }
+        }
+        __syncwarp();
+    }
 
     if (has_qk_norm != 0u && k_norm != nullptr) {
         float ss = 0.0f;
         for (uint32_t d = lane; d < head_dim; d += 32u) {
-            ss += kh[d] * kh[d];
+            ss += sh[d] * sh[d];
         }
         ss = acme_warp_sum(ss);
         const float inv = rsqrtf(ss / static_cast<float>(head_dim) + eps);
         for (uint32_t d = lane; d < head_dim; d += 32u) {
-            kh[d] = kh[d] * inv * k_norm[d];
+            sh[d] = sh[d] * inv * __ldg(&k_norm[d]);
         }
         __syncwarp();
     }
     for (uint32_t p_i = lane; p_i < half_rope; p_i += 32u) {
-        apply_rope_pair(kh, rope_dim, pos, rope_theta, interleaved, p_i);
+        apply_rope_pair(sh, rope_dim, pos, rope_theta, interleaved, p_i);
     }
     __syncwarp();
 
     if (kv_type == ACME_KV_KVBITS) {
+        if (sh != kh) {
+            if (head_dim == 128u) {
+                reinterpret_cast<float4*>(kh)[lane] = reinterpret_cast<const float4*>(sh)[lane];
+            } else {
+                for (uint32_t d = lane; d < head_dim; d += 32u) {
+                    kh[d] = sh[d];
+                }
+            }
+        }
         return;
     }
 
@@ -322,33 +398,33 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
         float* kc = reinterpret_cast<float*>(k_cache) + base_elem;
         float* vc = reinterpret_cast<float*>(v_cache) + base_elem;
         for (uint32_t d = lane; d < head_dim; d += 32u) {
-            kc[d] = kh[d];
-            vc[d] = vh[d];
+            kc[d] = sh[d];
+            vc[d] = __ldg(&vh[d]);
         }
     } else if (kv_type == ACME_KV_F16 && head_dim == 128u) {
-        const uint32_t d0 = lane * 4u;
+        const float4 kf = reinterpret_cast<const float4*>(sh)[lane];
+        const float4 vf = __ldg(&reinterpret_cast<const float4*>(vh)[lane]);
         uint2* kc2 = reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(k_cache) + base_elem);
         uint2* vc2 = reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(v_cache) + base_elem);
         kc2[lane] = make_uint2(
-            acme_pack_f16x2(kh[d0 + 0u], kh[d0 + 1u]),
-            acme_pack_f16x2(kh[d0 + 2u], kh[d0 + 3u])
+            acme_pack_f16x2(kf.x, kf.y),
+            acme_pack_f16x2(kf.z, kf.w)
         );
         vc2[lane] = make_uint2(
-            acme_pack_f16x2(vh[d0 + 0u], vh[d0 + 1u]),
-            acme_pack_f16x2(vh[d0 + 2u], vh[d0 + 3u])
+            acme_pack_f16x2(vf.x, vf.y),
+            acme_pack_f16x2(vf.z, vf.w)
         );
     } else if (kv_type == ACME_KV_F16) {
         uint16_t* kc = reinterpret_cast<uint16_t*>(k_cache) + base_elem;
         uint16_t* vc = reinterpret_cast<uint16_t*>(v_cache) + base_elem;
         for (uint32_t d = lane; d < head_dim; d += 32u) {
-            kc[d] = acme_f32_to_f16_bits(kh[d]);
-            vc[d] = acme_f32_to_f16_bits(vh[d]);
+            kc[d] = acme_f32_to_f16_bits(sh[d]);
+            vc[d] = acme_f32_to_f16_bits(__ldg(&vh[d]));
         }
     } else if (head_dim == 128u && q8_group_size == 32u) {
-        const uint32_t d0 = lane * 4u;
         const uint32_t g = lane >> 3u;
-        const float4 kf = reinterpret_cast<const float4*>(kh)[lane];
-        const float4 vf = reinterpret_cast<const float4*>(vh)[lane];
+        const float4 kf = reinterpret_cast<const float4*>(sh)[lane];
+        const float4 vf = __ldg(&reinterpret_cast<const float4*>(vh)[lane]);
         float kamax = fmaxf(fmaxf(fabsf(kf.x), fabsf(kf.y)), fmaxf(fabsf(kf.z), fabsf(kf.w)));
         float vamax = fmaxf(fmaxf(fabsf(vf.x), fabsf(vf.y)), fmaxf(fabsf(vf.z), fabsf(vf.w)));
         kamax = fmaxf(kamax, __shfl_xor_sync(ACME_FULL_WARP_MASK, kamax, 4));
@@ -374,7 +450,6 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
         int v1 = acme_round_away(vf.y * vinv); if (v1 < -127) v1 = -127; if (v1 > 127) v1 = 127;
         int v2 = acme_round_away(vf.z * vinv); if (v2 < -127) v2 = -127; if (v2 > 127) v2 = 127;
         int v3 = acme_round_away(vf.w * vinv); if (v3 < -127) v3 = -127; if (v3 > 127) v3 = 127;
-        (void)d0;
         reinterpret_cast<int*>(reinterpret_cast<int8_t*>(k_cache) + base_elem)[lane] = acme_pack_i8x4(k0, k1, k2, k3);
         reinterpret_cast<int*>(reinterpret_cast<int8_t*>(v_cache) + base_elem)[lane] = acme_pack_i8x4(v0, v1, v2, v3);
     } else {
@@ -386,8 +461,8 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
             const uint32_t d0 = g * q8_group_size;
             float kamax = 0.0f, vamax = 0.0f;
             for (uint32_t d = lane; d < q8_group_size; d += 32u) {
-                kamax = fmaxf(kamax, fabsf(kh[d0 + d]));
-                vamax = fmaxf(vamax, fabsf(vh[d0 + d]));
+                kamax = fmaxf(kamax, fabsf(sh[d0 + d]));
+                vamax = fmaxf(vamax, fabsf(__ldg(&vh[d0 + d])));
             }
             kamax = acme_warp_max(kamax);
             vamax = acme_warp_max(vamax);
@@ -400,8 +475,8 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
                 v_scales[s_base + g] = vd;
             }
             for (uint32_t d = lane; d < q8_group_size; d += 32u) {
-                int kq = acme_round_away(kh[d0 + d] * kinv);
-                int vq = acme_round_away(vh[d0 + d] * vinv);
+                int kq = acme_round_away(sh[d0 + d] * kinv);
+                int vq = acme_round_away(__ldg(&vh[d0 + d]) * vinv);
                 if (kq < -127) kq = -127;
                 if (kq > 127) kq = 127;
                 if (vq < -127) vq = -127;
@@ -477,12 +552,9 @@ extern "C" __global__ void acme_kv_shift_rope(
     __syncwarp();
 
     const uint32_t half_rope = rope_dim >> 1u;
-    const float neg_delta = -static_cast<float>(shift_delta);
     for (uint32_t p_i = lane; p_i < half_rope; p_i += 32u) {
-        const float inv_freq = expf(-static_cast<float>(2u * p_i) * logf(rope_theta) / static_cast<float>(rope_dim));
-        const float angle = neg_delta * inv_freq;
         float s = 0.0f, c = 1.0f;
-        sincosf(angle, &s, &c);
+        acme_rope_sincos(-static_cast<int32_t>(shift_delta), rope_dim, rope_theta, p_i, &s, &c);
         const uint32_t i0 = (interleaved != 0u) ? (2u * p_i) : p_i;
         const uint32_t i1 = (interleaved != 0u) ? (i0 + 1u) : (p_i + half_rope);
         const float x0 = sk[i0];

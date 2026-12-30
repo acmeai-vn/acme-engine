@@ -479,6 +479,18 @@ impl BackendSession {
         }
     }
 
+    pub fn effective_prefill_chunk(&self, requested: usize) -> usize {
+        let _ = requested;
+        match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.max_prefill_batch(),
+            #[cfg(feature = "gpu-vulkan")]
+            Self::Vulkan(_) => requested,
+            #[cfg(feature = "gpu-wgpu")]
+            Self::Wgpu(_) => requested,
+        }
+    }
+
     pub fn verify_tokens_batch(
         &mut self,
         tokens: &[u32],

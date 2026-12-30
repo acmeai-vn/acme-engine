@@ -27,6 +27,7 @@ use crate::parity::{ForwardTrace, LayerTrace};
 const W_F16_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_VERIFY_BATCH: usize = 16;
 const FA_MAX_SPLITS: usize = 16;
+const CUDA_DEFAULT_PREFILL_BATCH_CAP: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CudaPrefillMode {
@@ -283,7 +284,12 @@ impl CudaSession {
         };
         let mods = CudaModules::load(Arc::clone(&ctx))?;
 
-        let batch_cap = max_batch.max(MAX_VERIFY_BATCH);
+        let eff_prefill_batch = if max_batch == crate::gpu_config::DEFAULT_GPU_PREFILL_CHUNK {
+            max_ctx.clamp(max_batch, CUDA_DEFAULT_PREFILL_BATCH_CAP)
+        } else {
+            max_batch
+        };
+        let batch_cap = eff_prefill_batch.max(MAX_VERIFY_BATCH);
 
         let upload_f32 = |s: &[f32]| -> Result<CudaBuffer> {
             let mut b = Vec::with_capacity(s.len() * 4);
@@ -365,7 +371,7 @@ impl CudaSession {
         let max_in = d.max(q_w).max(ffn);
         let q8_bytes = batch_cap * (max_in / 32 + 1) * Q8_1_BLOCK_BYTES;
         let x_f16_bytes = batch_cap * max_in * 2;
-        let logits_rows = if upload_output { batch_cap } else { 1 };
+        let logits_rows = if upload_output { MAX_VERIFY_BATCH } else { 1 };
         let mask_words = cfg.vocab.div_ceil(64).max(1);
         let split_meta_bytes = (cfg.n_heads * FA_MAX_SPLITS * 2 * 4).max(64);
         let split_out_bytes =
@@ -430,6 +436,12 @@ impl CudaSession {
                         (lw0.ffn_up.out_dim, lw0.ffn_up.in_dim, up_buf.ptr()),
                         (lw0.ffn_down.out_dim, lw0.ffn_down.in_dim, x_buf.ptr()),
                     ];
+                    let mut warm_ms: Vec<usize> = Vec::with_capacity(2);
+                    for cand in [512usize, batch_cap] {
+                        if cand >= 64 && cand <= batch_cap && !warm_ms.contains(&cand) {
+                            warm_ms.push(cand);
+                        }
+                    }
                     let mut seen: Vec<(usize, usize)> = Vec::with_capacity(shapes.len());
                     for (n, k, out_ptr) in shapes {
                         if seen.contains(&(n, k)) || k == 0 || n == 0 {
@@ -437,17 +449,19 @@ impl CudaSession {
                         }
                         seen.push((n, k));
                         let n_tile = n.min((W_F16_SCRATCH_BYTES / (k * 2).max(1)).max(1));
-                        cublas.gemm_f16_nt_to_f32(
-                            &stream,
-                            batch_cap,
-                            n_tile,
-                            k,
-                            x_f16.ptr(),
-                            w_f16.ptr(),
-                            out_ptr,
-                            1.0,
-                            0.0,
-                        )?;
+                        for &m_warm in &warm_ms {
+                            cublas.gemm_f16_nt_to_f32(
+                                &stream,
+                                m_warm,
+                                n_tile,
+                                k,
+                                x_f16.ptr(),
+                                w_f16.ptr(),
+                                out_ptr,
+                                1.0,
+                                0.0,
+                            )?;
+                        }
                     }
                     stream.sync()?;
                     x_buf.memset_zero(&stream)?;
@@ -545,6 +559,10 @@ impl CudaSession {
 
     pub fn max_verify_batch(&self) -> usize {
         MAX_VERIFY_BATCH
+    }
+
+    pub fn max_prefill_batch(&self) -> usize {
+        self.max_batch
     }
 
     pub fn supports_gpu_feature_tap(&self) -> bool {
@@ -711,7 +729,8 @@ impl CudaSession {
         };
         let mut x_p = self.q8_buf.ptr();
         let mut in_u = m0.in_dim as u32;
-        let mut params: [*mut c_void; 11] = [
+        let mut ty2_u = m2.map_or(GgmlType::Q4_K.as_u32(), |(mat, _)| mat.ty.as_u32());
+        let mut params: [*mut c_void; 12] = [
             &mut w0_p as *mut _ as *mut c_void,
             &mut y0_p as *mut _ as *mut c_void,
             &mut o0_u as *mut _ as *mut c_void,
@@ -723,6 +742,7 @@ impl CudaSession {
             &mut o2_u as *mut _ as *mut c_void,
             &mut x_p as *mut _ as *mut c_void,
             &mut in_u as *mut _ as *mut c_void,
+            &mut ty2_u as *mut _ as *mut c_void,
         ];
         let total_out = o0_u + o1_u + o2_u;
         let gx = total_out.div_ceil(4).max(1);
@@ -1047,7 +1067,7 @@ impl CudaSession {
             need_f32_attn,
         )?;
         if batch == 1 && lw.attn_q.ty == GgmlType::Q4_K && lw.attn_k.ty == GgmlType::Q4_K {
-            if lw.attn_v.ty == GgmlType::Q4_K {
+            if matches!(lw.attn_v.ty, GgmlType::Q4_K | GgmlType::Q6_K) {
                 self.launch_matvec_q4_k_multi(
                     &lw.attn_q,
                     &self.q_buf,
@@ -1131,11 +1151,13 @@ impl CudaSession {
                     &self.stream,
                     self.mods.qk_norm_rope_kv_append,
                     (
-                        (self.cfg.n_heads + self.cfg.n_kv_heads) as u32,
+                        ((self.cfg.n_heads + self.cfg.n_kv_heads) as u32)
+                            .div_ceil(4)
+                            .max(1),
                         batch as u32,
                         1,
                     ),
-                    (32, 1, 1),
+                    (32, 4, 1),
                     &mut params,
                     "acme_qk_norm_rope_kv_append",
                 )?;
@@ -1405,8 +1427,8 @@ impl CudaSession {
                     launch_kernel(
                         &self.stream,
                         self.mods.flash_attn_decode_splitk_reduce,
-                        (self.cfg.n_heads as u32, 1, 1),
-                        (32, 1, 1),
+                        ((self.cfg.n_heads as u32).div_ceil(4).max(1), 1, 1),
+                        (32, 4, 1),
                         &mut p2,
                         "acme_flash_attn_decode_splitk_reduce",
                     )?;
@@ -1736,7 +1758,11 @@ impl CudaSession {
         f32_slice_to_bytes(x_in, &mut self.host_bytes);
         self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
         let mode = if compute_lm_head {
-            LmHeadMode::AllTokens
+            if batch <= MAX_VERIFY_BATCH {
+                LmHeadMode::AllTokens
+            } else {
+                LmHeadMode::LastToken
+            }
         } else {
             LmHeadMode::None
         };
@@ -1757,7 +1783,11 @@ impl CudaSession {
             .upload_bytes(&self.stream, 0, &self.tok_bytes)?;
         self.launch_embed(true, 0, batch, self.tokens_dev.ptr())?;
         let mode = if compute_lm_head {
-            LmHeadMode::AllTokens
+            if batch <= MAX_VERIFY_BATCH {
+                LmHeadMode::AllTokens
+            } else {
+                LmHeadMode::LastToken
+            }
         } else {
             LmHeadMode::None
         };

@@ -293,8 +293,14 @@ mod cuda_hw_tests {
         types.push(3);
 
         let ones = |_: usize| -> f32 { 1.0 };
-        let wfn = |seed: usize| {
-            move |k: usize| -> f32 { ((k as f32 + seed as f32) * 0.013).sin() * 0.08 }
+        let mat_fn = |cols: usize, seed: usize| {
+            move |k: usize| -> f32 {
+                let r = k / cols;
+                let c = k % cols;
+                let x = ((r * 131 + c * 17 + seed * 37) as f32) * 0.013;
+                ((x.sin() * 0.55) + ((x * 0.37).cos() * 0.35) + (((r ^ c) & 7) as f32 - 3.5) * 0.03)
+                    * 0.08
+            }
         };
 
         let mut b = Builder::new()
@@ -321,7 +327,7 @@ mod cuda_hw_tests {
             .kv_u32("tokenizer.ggml.bos_token_id", 0)
             .kv_u32("tokenizer.ggml.eos_token_id", 257)
             .kv_str("tokenizer.chat_template", "chatml")
-            .f32_tensor("token_embd.weight", vec![vocab, d], wfn(1))
+            .f32_tensor("token_embd.weight", vec![vocab, d], mat_fn(d, 1))
             .f32_tensor("output_norm.weight", vec![d], ones);
 
         for l in 0..n_layers {
@@ -329,16 +335,16 @@ mod cuda_hw_tests {
             let s = (l + 1) * 100;
             b = b
                 .f32_tensor(&p("attn_norm.weight"), vec![d], ones)
-                .f32_tensor(&p("attn_q.weight"), vec![q_w, d], wfn(s + 1))
-                .f32_tensor(&p("attn_k.weight"), vec![kv_w, d], wfn(s + 2))
-                .f32_tensor(&p("attn_v.weight"), vec![kv_w, d], wfn(s + 3))
-                .f32_tensor(&p("attn_output.weight"), vec![d, q_w], wfn(s + 4))
+                .f32_tensor(&p("attn_q.weight"), vec![q_w, d], mat_fn(d, s + 1))
+                .f32_tensor(&p("attn_k.weight"), vec![kv_w, d], mat_fn(d, s + 2))
+                .f32_tensor(&p("attn_v.weight"), vec![kv_w, d], mat_fn(d, s + 3))
+                .f32_tensor(&p("attn_output.weight"), vec![d, q_w], mat_fn(q_w, s + 4))
                 .f32_tensor(&p("attn_q_norm.weight"), vec![hd], ones)
                 .f32_tensor(&p("attn_k_norm.weight"), vec![hd], ones)
                 .f32_tensor(&p("ffn_norm.weight"), vec![d], ones)
-                .f32_tensor(&p("ffn_gate.weight"), vec![ffn, d], wfn(s + 5))
-                .f32_tensor(&p("ffn_up.weight"), vec![ffn, d], wfn(s + 6))
-                .f32_tensor(&p("ffn_down.weight"), vec![d, ffn], wfn(s + 7));
+                .f32_tensor(&p("ffn_gate.weight"), vec![ffn, d], mat_fn(d, s + 5))
+                .f32_tensor(&p("ffn_up.weight"), vec![ffn, d], mat_fn(d, s + 6))
+                .f32_tensor(&p("ffn_down.weight"), vec![d, ffn], mat_fn(ffn, s + 7));
         }
 
         let f32_path = temp_selftest_path("hd128_f32");
@@ -368,11 +374,11 @@ mod cuda_hw_tests {
                         prompt_tokens: prompt.clone(),
                         decode_steps: steps,
                         ctx: 128,
-                        cos_tol: 0.99,
+                        cos_tol: 1e-2,
                         abs_tol: 0.5,
                         ref_opts: SessionOptions {
                             device: DeviceMode::Cpu,
-                            kv_type: KvType::F32,
+                            kv_type,
                             ..Default::default()
                         },
                         cand_opts: SessionOptions {
@@ -392,6 +398,22 @@ mod cuda_hw_tests {
                     "CUDA hd=128 Q4_K_M parity failed (kv={kv_type:?}, pp={}): {rep:?}",
                     prompt.len()
                 );
+                for ph in &rep.phases {
+                    assert!(
+                        ph.logits_metrics.top5_overlap >= 4,
+                        "CUDA hd=128 Q4_K_M logits top5_overlap={} < 4 (kv={kv_type:?}, pp={}, phase={})",
+                        ph.logits_metrics.top5_overlap,
+                        prompt.len(),
+                        ph.phase
+                    );
+                    assert!(
+                        ph.logits_metrics.kl_div < 1e-2,
+                        "CUDA hd=128 Q4_K_M logits kl_div={} >= 1e-2 (kv={kv_type:?}, pp={}, phase={})",
+                        ph.logits_metrics.kl_div,
+                        prompt.len(),
+                        ph.phase
+                    );
+                }
             }
         }
 
