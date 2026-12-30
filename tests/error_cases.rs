@@ -385,3 +385,40 @@ fn case_21_forced_gpu_without_feature_returns_gpu_error() {
     }
     std::fs::remove_file(&p).ok();
 }
+
+#[test]
+fn case_22_autodetects_tied_embeddings_and_qk_norm_when_metadata_omitted() {
+    let bytes = Builder::new()
+        .kv_str("general.architecture", "qwen3")
+        .kv_u32("qwen3.block_count", 1)
+        .kv_u32("qwen3.embedding_length", 4)
+        .kv_u32("qwen3.feed_forward_length", 8)
+        .kv_u32("qwen3.attention.head_count", 2)
+        .kv_u32("qwen3.attention.head_count_kv", 1)
+        .kv_u32("qwen3.attention.key_length", 2)
+        .kv_u32("qwen3.vocab_size", 4)
+        // Intentionally omit `qwen3.tie_word_embeddings` and `qwen3.attention.qk_norm`
+        // (matching standard llama.cpp / Unsloth Qwen3 GGUF exports).
+        .f32_tensor("token_embd.weight", vec![4, 4], |_| 0.1)
+        .f32_tensor("output_norm.weight", vec![4], |_| 1.0)
+        .f32_tensor("blk.0.attn_norm.weight", vec![4], |_| 1.0)
+        .f32_tensor("blk.0.attn_q.weight", vec![4, 4], |_| 0.05)
+        .f32_tensor("blk.0.attn_k.weight", vec![2, 4], |_| 0.05)
+        .f32_tensor("blk.0.attn_v.weight", vec![2, 4], |_| 0.05)
+        .f32_tensor("blk.0.attn_output.weight", vec![4, 4], |_| 0.05)
+        .f32_tensor("blk.0.attn_q_norm.weight", vec![2], |_| 1.0)
+        .f32_tensor("blk.0.attn_k_norm.weight", vec![2], |_| 1.0)
+        .f32_tensor("blk.0.ffn_norm.weight", vec![4], |_| 1.0)
+        .f32_tensor("blk.0.ffn_gate.weight", vec![8, 4], |_| 0.05)
+        .f32_tensor("blk.0.ffn_up.weight", vec![8, 4], |_| 0.05)
+        .f32_tensor("blk.0.ffn_down.weight", vec![4, 8], |_| 0.05)
+        .build(32);
+    let p = write_tmp("autodetect_tied_qknorm", &bytes);
+    let g = GgufFile::open(&p).unwrap();
+    let model = Model::load(&g).unwrap();
+    assert!(model.cfg.tie_embeddings);
+    assert!(model.cfg.has_qk_norm);
+    assert!(model.w.layers[0].attn_q_norm.is_some());
+    assert!(model.w.layers[0].attn_k_norm.is_some());
+    std::fs::remove_file(&p).ok();
+}

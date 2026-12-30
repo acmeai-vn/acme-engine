@@ -528,6 +528,14 @@ def convert(args: argparse.Namespace) -> None:
 
     cfg = load_config(model_dir)
     tok = read_tokenizer(model_dir)
+    if getattr(args, "pad_vocab", False) and tok is not None:
+        vocab_size = int(cfg.get("vocab_size") or len(tok["tokens"]))
+        cur = len(tok["tokens"])
+        if cur < vocab_size:
+            for idx in range(cur, vocab_size):
+                tok["tokens"].append(f"<|extra_pad_{idx}|>")
+                tok["token_type"].append(3)
+            print(f"· pad-vocab : {cur} → {vocab_size} tokens")
 
     # Thu thập tensor f32 trước để kiểm tra tie embedding, sau đó mới mã hoá đích.
     raw_tensors: List[Tuple[str, np.ndarray]] = []
@@ -706,6 +714,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         choices=["f16", "q8_0", "q4_0", "q6_k"],
         default=None,
     )
+    ap.add_argument("--pad-vocab", action="store_true", help="đệm tokenizer.ggml.tokens tới vocab_size cho khớp llama.cpp")
     ap.add_argument("--verify", action="store_true", help="đọc lại và kiểm tra")
     args = ap.parse_args(argv)
     convert(args)

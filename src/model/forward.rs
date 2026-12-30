@@ -65,7 +65,22 @@ impl<'a> Model<'a> {
 
     /// Nạp model với chiều rộng repack chỉ định (`None` tắt hoàn toàn repack CPU).
     pub fn load_with_repack(g: &'a GgufFile, repack_width: Option<RepackWidth>) -> Result<Self> {
-        let cfg = ModelConfig::from_metadata(g.metadata())?;
+        let meta = g.metadata();
+        let mut cfg = ModelConfig::from_metadata(meta)?;
+        let tie_key = format!("{}.tie_word_embeddings", cfg.arch);
+        if meta.get(&tie_key).is_none()
+            && !g.has_tensor("output.weight")
+            && g.has_tensor("token_embd.weight")
+        {
+            cfg.tie_embeddings = true;
+        }
+        let qk_norm_key = format!("{}.attention.qk_norm", cfg.arch);
+        if meta.get(&qk_norm_key).is_none()
+            && g.has_tensor("blk.0.attn_q_norm.weight")
+            && g.has_tensor("blk.0.attn_k_norm.weight")
+        {
+            cfg.has_qk_norm = true;
+        }
         let w = Weights::load(g, &cfg)?;
         let repacked = match repack_width {
             Some(width) => Some(RepackedWeights::from_weights_with_width(&w, width)?),
