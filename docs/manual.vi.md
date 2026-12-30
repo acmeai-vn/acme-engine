@@ -6,7 +6,7 @@
 
 | Trường | Giá trị |
 |---|---|
-| Crate / Phiên bản | `minimind-engine` **`0.9.3`** ([`engine/Cargo.toml`](../Cargo.toml)) |
+| Crate / Phiên bản | `acme-engine` **`0.10.0`** ([`Cargo.toml`](../Cargo.toml), **`AGPL-3.0-only`**) |
 | Toolchain tối thiểu | Rust **`1.89`** (`rust-version = "1.89"`, ghim trong [`engine/rust-toolchain.toml`](../rust-toolchain.toml)) |
 | Đặc tả thành phần | [`B-v0-spec`](specs/B-v0-spec.md) · [`B-v1-spec`](specs/B-v1-spec.md) · [`B-v2-spec`](specs/B-v2-spec.md) · [`B-v3-spec`](specs/B-v3-spec.md) · [`B-v4-spec`](specs/B-v4-spec.md) · [`B-v5-spec`](specs/B-v5-spec.md) · [`B-v6-spec`](specs/B-v6-spec.md) · [`B-v7-spec`](specs/B-v7-spec.md) · [`B-ilp-quant-spec`](specs/B-ilp-quant-spec.md) |
 | Kiến trúc tổng quan & tiêu chuẩn | [`docs/B-engine-suy-luan-rust.md`](architecture.vi.md) · [`docs/B-engine-changelog.md`](changelog.vi.md) · [`CODING_STANDARDS.md`](../CODING_STANDARDS.md) |

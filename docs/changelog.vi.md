@@ -36,7 +36,8 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`m
 | **`v0.9.0`** *(Speculative v2)* | `ec6d85a` | **`247.0 tok/s`** *(repeat `100%`)* · **`220.7 tok/s`** *(`bench`)* · **`40.8 tok/s`** *(`F16+Q4_K_M`)* | Vulkan 1-submit Batched Verify (`VkVerifyBuffers`), Prompt Lookup N-gram (`--draft-ngram`, 0 draft model), vá lỗi `flash_attn_prefill_coopmat` RDNA3 |
 | **`v0.9.1`** *(EAGLE-3 sidecar)* | `a02691b` | **`F16` + SpecForge**: **`35.8 tok/s`** *(`+30%` vs `27.5`)* · **`Q4_K_M`**: `61.3%` accept (`K=8`) | Sidecar chuẩn **`LlamaForCausalLMEagle3`** (`MMEG` v1), converter HF (`convert_hf_eagle3.py`), Colab GPU trainer (`train_eagle3.py`), 3-layer Vulkan feature tap (`0` sửa shader) |
 | **`v0.9.2`** *(EAGLE-3 GPU Draft)* | `7ab805e` | **`Q4_K_M`**: **`103.4 tok/s`** *(`+26.6%` vs `81.7`)* · **`F16`**: **`77.4 tok/s`** *(`2.94×` vs `26.3`)* | `VkEagleDraft` 1-layer GPU Vulkan (`0` sửa `.spv`, `Q8_0` mặc định, `Q4_0` qua `MM_EAGLE3_GPU_QUANT=q4`), GPU Verify Batch Argmax (`B × 8 B`), Auto-Bypass `K=0` (`draft` `10.3 → 1.63 ms/tok`, **`6.3×`**) |
-| **`v0.9.3`** *(Small-Batch `dp4a`)* | hiện tại | **`bench ngram`**: **`320.7 tok/s`** *(`4.05×`)* · **`E3 Q4_K_M`**: **`131.1 tok/s`** *(`1.53×`)* | 4 shader `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, `0` shared mem, `0` spill), **`56` shader SPIR-V**, `verify` `~25 → ~15.5 ms`, prefill `5 tok` `47.9 → 18.2 ms` |
+| **`v0.9.3`** *(Small-Batch `dp4a`)* | `b2e8eac` | **`bench ngram`**: **`320.7 tok/s`** *(`4.05×`)* · **`E3 Q4_K_M`**: **`131.1 tok/s`** *(`1.53×`)* | 4 shader `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, `0` shared mem, `0` spill), **`56` shader SPIR-V**, `verify` `~25 → ~15.5 ms`, prefill `5 tok` `47.9 → 18.2 ms` |
+| **`v0.10.0`** *(Native CUDA `sm_75+`)* | hiện tại | *đã kiểm tra check-only cục bộ (máy AMD không có `nvcc`)* | `gpu-cuda = []` (0 crate mới), `build.rs` `.fatbin` + PTX, `libcuda` + `libcublasLt`, 5 file `.cu` (`40` kernel), **`CUDA Graphs`**, `CudaEagleDraft`, `scripts/build_cuda.sh` |
 
 ---
 
@@ -381,3 +382,17 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`m
 
 - **Ghi chú số học:** `FRANCE_EXACT_MATCH=False` sau câu đầu `"Paris, and the capital of the United States is Washington, and the capital of the United Kingdom is London."` do 1 tie nhỏ (`"So, the"` vs `"The"`) giữa `flash_attn_prefill` và `flash_attn_decode` trên `kv=q8`.
 - **Cổng chất lượng:** `fmt --check` PASS, **5/5 `clippy --all-targets -- -D warnings`** PASS (`default`, `gpu-vulkan`, `gpu-wgpu`, `gpu-wgpu,gpu-vulkan`, `aarch64-unknown-linux-gnu`), `vk_parity 15/15` (thêm `test_vk_mmq_small_dp4a_matches_cpu` kiểm đủ 4 kiểu `Q4_K`/`Q6_K`/`Q4_0`/`Q8_0`, `out_dim=135`, `batch = 2, 5, 9, 12`, `accum_y = false/true`, `cos > 0.999` & `max_err < 0.15`), `eagle3 5/5`, `speculative 9/9`, `parity_bridge 3/3`, `grammar 5/5`, `server_api 1/1`, **`PROC_MACRO_DEFAULT=0`**, **`PROC_MACRO_VULKAN=0`**, chỉ thêm đúng **4 file `.spv` mới** (0 file `.spv` cũ bị sửa).
+
+---
+
+### `v0.10.0` — Backend NVIDIA CUDA `sm_75+` gốc (`gpu-cuda`, `cuBLASLt` & CUDA Graphs)
+- **Công nghệ / kỹ thuật áp dụng (học từ [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs)):**
+  - Feature **`gpu-cuda = []`** trong `Cargo.toml` (**0 crate mới, 0 proc-macro**).
+  - [`src/cuda_build_spec.rs`](../src/cuda_build_spec.rs) + [`build.rs`](../build.rs): biên dịch `.fatbin` + PTX đa kiến trúc (`sm_75` Turing tới `sm_120` Blackwell), điều khiển qua `ACME_CUDA_ARCHS` và `ACME_CUDA_CHECK_ONLY=1` cho CI không có GPU.
+  - FFI `extern "C"` trực tiếp (chuẩn Rust 2021) tới `libcuda` và `libcublasLt` cô lập trong [`src/gpu_cuda/`](../src/gpu_cuda/) (`ffi.rs`, `device.rs`, `kv_cache.rs`, `eagle.rs`, `session.rs`), kèm RAII `CudaGraphExec`.
+  - **5 module kernel `.cu`** ([`cuda/`](../cuda/)): `common.cuh`, `mmq_dp4a.cu` (decode `B=1` & small-batch verify `B=2..9` dùng `__dp4a()` cho cả 8 kiểu tensor), `prefill_gemm.cu` (giải nén hàng `F16` + `cuBLASLt` Tensor Cores `CUBLAS_COMPUTE_32F`), `flash_attn.cu` (`F32`/`F16`/`Q8_G` online-softmax đọc `pos_dev` hỗ trợ graph replay), `ops.cu` (embed, RMSNorm/`Q8_1`, QK-norm/RoPE/KV append, KV shift, SwiGLU, XGrammar masked Top-K, BatchArgmax, tap copy), và `eagle_cuda.cu` (`CudaEagleDraft` 1 tầng).
+  - **`CUDA Graphs` (`cuGraphLaunch`)** bật mặc định cho decode `B=1` (`ACME_CUDA_GRAPHS=0` để tắt), chỉ cập nhật `[token_id, pos]` (8 byte) trước mỗi lượt launch.
+  - Ưu tiên backend tự động: **`cuda` → `vulkan` → `wgpu` → `cpu`** (`--gpu-backend auto|cuda|vulkan|wgpu`).
+  - Bổ sung [`scripts/build_cuda.sh`](../scripts/build_cuda.sh) và [`tests/cuda_parity.rs`](../tests/cuda_parity.rs) (`MM_REQUIRE_CUDA=1`).
+- **Lưu ý kiểm chứng:** Máy phát triển cục bộ dùng GPU AMD (không có `nvcc`/`nvidia-smi`), nên đã xác minh bằng `ACME_CUDA_CHECK_ONLY=1` trên **7 target `clippy`**, `PROC_MACRO_CUDA=0`, kiểm đếm tĩnh **40/40 ký hiệu kernel**, unit test và toàn bộ test hồi quy Vulkan. Chạy `./scripts/build_cuda.sh` trên máy NVIDIA GPU để biên dịch `.fatbin` và kiểm chứng parity phần cứng.
+- **Giới hạn đã biết ở `v0.10.0`:** `KVBits` (`--kvbits`) chưa có kernel CUDA (vẫn chạy CPU/Vulkan); `profile-kernels` báo lỗi rõ ràng nếu truyền `--gpu-backend cuda`.

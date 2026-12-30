@@ -640,6 +640,12 @@ pub fn profile_kernels(cfg: &ProfileKernelsConfig) -> Result<KernelProfileReport
     let tied_embeddings = mcfg.tie_embeddings || !gguf.tensors().contains_key("output.weight");
     let groups_def = unique_groups(&mcfg);
 
+    if cfg.device != DeviceMode::Cpu && cfg.gpu_backend == GpuBackend::Cuda {
+        return Err(AppError::Gpu(
+            "profile-kernels chưa hỗ trợ trực tiếp `--gpu-backend cuda` (dùng vulkan hoặc cpu)"
+                .into(),
+        ));
+    }
     let want_vulkan = cfg.device != DeviceMode::Cpu && cfg.gpu_backend != GpuBackend::Wgpu;
     #[cfg_attr(not(feature = "gpu-vulkan"), allow(unused_mut))]
     let mut use_backend = "cpu";

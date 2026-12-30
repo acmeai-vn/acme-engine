@@ -12,6 +12,7 @@
   <a href="https://github.com/acmeai-vn/acme-engine/actions/workflows/ci.yml"><img src="https://github.com/acmeai-vn/acme-engine/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
   <img src="https://img.shields.io/badge/Rust-2021%20%7C%201.89%2B-orange?logo=rust" alt="Rust 1.89+" />
   <img src="https://img.shields.io/badge/Vulkan-1.3%20coopmat%20%7C%20dp4a-00D4FF?logo=vulkan" alt="Vulkan 1.3 coopmat and dp4a" />
+  <img src="https://img.shields.io/badge/CUDA-sm__75%2B%20cuBLASLt%20%7C%20Graphs-76B900?logo=nvidia" alt="CUDA sm_75+ cuBLASLt and CUDA Graphs" />
   <img src="https://img.shields.io/badge/Dependencies-0%20proc--macros-blue" alt="Zero proc-macro dependencies" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--only-green" alt="AGPL-3.0-only License" /></a>
 </p>
@@ -25,7 +26,7 @@
   <a href="llms.txt">llms.txt</a>
 </p>
 
-**`ACME Engine`** (`acme-engine` `v0.9.3`) is a standalone, zero-bloat **GGUF LLM inference engine** written in pure Rust with native **Vulkan 1.3** compute shaders (`56` SPIR-V shaders with `coopmat` / `dp4a` + Small-Batch verify), cross-platform **`wgpu`** fallback (`35` WGSL shaders), and **AVX-512 VNNI / L1D-tiled CPU** kernels. Built with **0 proc-macro crates** (only `memmap2` and `half` by default), it ships an OpenAI-compatible HTTP/SSE server, GPU **EAGLE-3** speculative decoding, **N-gram** prompt lookup, **XGrammar** JSON Schema decoding, **KVBits** extreme KV compression, and a True-Fisher **ILP** mixed-precision quantization pipeline in a single native binary.
+**`ACME Engine`** (`acme-engine` `v0.10.0`) is a standalone, zero-bloat **GGUF LLM inference engine** written in pure Rust with native **NVIDIA CUDA `sm_75+`** (`libcuda` + `libcublasLt` + **CUDA Graphs**, `5` `.cu` modules / `40` kernels), native **Vulkan 1.3** compute shaders (`56` SPIR-V shaders with `coopmat` / `dp4a` + Small-Batch verify), cross-platform **`wgpu`** fallback (`35` WGSL shaders), and **AVX-512 VNNI / L1D-tiled CPU** kernels. Built with **0 proc-macro crates** (only `memmap2` and `half` by default, zero extra crates for `gpu-cuda`), it ships an OpenAI-compatible HTTP/SSE server, GPU **EAGLE-3** speculative decoding, **N-gram** prompt lookup, **XGrammar** JSON Schema decoding, **KVBits** extreme KV compression, and a True-Fisher **ILP** mixed-precision quantization pipeline in a single native binary.
 
 ---
 
@@ -78,7 +79,22 @@ cargo build --release
 ./target/release/acme-engine selftest
 ```
 
-### Native Vulkan 1.3 (Recommended for AMD / NVIDIA / Intel GPUs)
+### Native NVIDIA CUDA `sm_75+` (`v0.10.0`, 0 extra crates)
+
+Requires `nvcc`, CUDA Driver (`libcuda`), and `cuBLASLt` (`libcublasLt`). Targets Turing (`sm_75`, e.g., T4) through Blackwell (`sm_120`, RTX 50xx) with forward-compatible PTX.
+
+```bash
+# Auto-detect supported sm_75+ architectures, build release, run selftest & CUDA parity
+./scripts/build_cuda.sh
+
+# Or build directly for a specific GPU (e.g., T4 sm_75 or RTX 4090 sm_89)
+ACME_CUDA_ARCHS=89 cargo build --release --features gpu-cuda
+
+# Typecheck CUDA bindings on a GPU-less host without nvcc
+ACME_CUDA_CHECK_ONLY=1 cargo clippy --features gpu-cuda --all-targets -- -D warnings
+```
+
+### Native Vulkan 1.3 (Recommended for AMD / Intel / cross-vendor GPUs)
 
 ```bash
 cargo build --release --features gpu-vulkan
@@ -130,15 +146,16 @@ acme-engine quantize --in Qwen3-0.6B-F16.gguf --out Qwen3-0.6B-ILP.gguf --plan p
 
 ---
 
-## Roadmap: `v0.10.0` Native CUDA Backend (`sm_75+`)
+## Native CUDA Backend (`v0.10.0`, `sm_75+`)
 
 Following the zero-dependency CUDA pattern proven in [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs):
 
-- Optional `gpu-cuda = []` Cargo feature (0 extra crates, 0 proc-macros).
-- `build.rs` multi-arch `.fatbin` + forward-compatible PTX (`ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1` for GPU-less CI).
-- Direct `libcuda` + `libcublasLt` FFI isolated in `src/gpu_cuda/` targeting **`sm_75+`** (Turing/T4 through Blackwell/RTX 50xx).
-- Focused `.cu` kernels: `mmq_dp4a.cu` (`__dp4a()` decode & small-batch verify `B=2..9`), `prefill_gemm.cu` (`cuBLASLt` Tensor Cores), `flash_attn.cu`, `ops.cu`, and `eagle_cuda.cu`.
-- **`CUDA Graphs` (`cuGraphLaunch`)** for `~5 µs` decode launch overhead, selectable via `--gpu-backend auto|cuda|vulkan|wgpu`.
+- Optional **`gpu-cuda = []`** Cargo feature (**0 extra crates, 0 proc-macros**).
+- [`build.rs`](build.rs) + [`src/cuda_build_spec.rs`](src/cuda_build_spec.rs): multi-arch `.fatbin` + forward-compatible PTX (`ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1` for GPU-less CI).
+- Direct `libcuda` + `libcublasLt` FFI isolated in [`src/gpu_cuda/`](src/gpu_cuda/) targeting **`sm_75+`** (Turing/T4 through Blackwell/RTX 50xx).
+- Five focused `.cu` modules ([`cuda/`](cuda/)): `mmq_dp4a.cu` (`__dp4a()` decode & small-batch verify `B=2..9`), `prefill_gemm.cu` (FP16 row-slice dequant + `cuBLASLt` Tensor Cores), `flash_attn.cu`, `ops.cu` (RMSNorm, RoPE/QK-norm, SwiGLU, XGrammar masked Top-K, BatchArgmax), and `eagle_cuda.cu`.
+- **`CUDA Graphs` (`cuGraphLaunch`)** enabled by default for `B=1` token decode (`ACME_CUDA_GRAPHS=0` to disable), auto-priority `--gpu-backend auto|cuda|vulkan|wgpu`.
+- *Verification note:* `gpu-cuda` passes `ACME_CUDA_CHECK_ONLY=1` 7-target `clippy`, zero-proc-macro checks, and static 40/40 kernel symbol audits locally on an AMD host; run `./scripts/build_cuda.sh` on an NVIDIA GPU host for full hardware `nvcc` compilation and `parity` checks (`MM_REQUIRE_CUDA=1`).
 
 ---
 

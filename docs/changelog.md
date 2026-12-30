@@ -36,7 +36,8 @@ This document tracks every release of **ACME Engine (`acme-engine`, originally d
 | **`v0.9.0`** *(Speculative v2)* | `ec6d85a` | **`247.0 tok/s`** *(repeat `100%`)* · **`220.7 tok/s`** *(`bench`)* · **`40.8 tok/s`** *(`F16+Q4_K_M`)* | Vulkan 1-submit Batched Verify (`VkVerifyBuffers`), Prompt Lookup N-gram (`--draft-ngram`, 0 draft model), RDNA3 `flash_attn_prefill_coopmat` fix |
 | **`v0.9.1`** *(EAGLE-3 sidecar)* | `a02691b` | **`F16` + SpecForge**: **`35.8 tok/s`** *(`+30%` vs `27.5`)* · **`Q4_K_M`**: `61.3%` accept (`K=8`) | **`LlamaForCausalLMEagle3`** sidecar (`MMEG` v1), HF converter (`convert_hf_eagle3.py`), Colab GPU trainer (`train_eagle3.py`), 3-layer Vulkan feature tap (`0` shader edits) |
 | **`v0.9.2`** *(EAGLE-3 GPU Draft)* | `7ab805e` | **`Q4_K_M`**: **`103.4 tok/s`** *(`+26.6%` vs `81.7`)* · **`F16`**: **`77.4 tok/s`** *(`2.94×` vs `26.3`)* | `VkEagleDraft` 1-layer GPU Vulkan (`0` `.spv` edits, `Q8_0` default, `Q4_0` via `MM_EAGLE3_GPU_QUANT=q4`), GPU Verify Batch Argmax (`B × 8 B`), Auto-Bypass `K=0` (draft `10.3 → 1.63 ms/tok`, **`6.3×`**) |
-| **`v0.9.3`** *(Small-Batch `dp4a`)* | current | **`bench ngram`**: **`320.7 tok/s`** *(`4.05×`)* · **`E3 Q4_K_M`**: **`131.1 tok/s`** *(`1.53×`)* | 4 shaders `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, `0` shared mem, `0` spill), **`56` SPIR-V shaders**, verify `~25 → ~15.5 ms`, 5-tok prefill `47.9 → 18.2 ms` |
+| **`v0.9.3`** *(Small-Batch `dp4a`)* | `b2e8eac` | **`bench ngram`**: **`320.7 tok/s`** *(`4.05×`)* · **`E3 Q4_K_M`**: **`131.1 tok/s`** *(`1.53×`)* | 4 shaders `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, `0` shared mem, `0` spill), **`56` SPIR-V shaders**, verify `~25 → ~15.5 ms`, 5-tok prefill `47.9 → 18.2 ms` |
+| **`v0.10.0`** *(Native CUDA `sm_75+`)* | current | *check-only verified locally (no local `nvcc`)* | Zero-dep `gpu-cuda = []`, `build.rs` `.fatbin` + PTX, `libcuda` + `libcublasLt`, 5 `.cu` modules (`40` kernels), **`CUDA Graphs`**, `CudaEagleDraft`, `scripts/build_cuda.sh` |
 
 ---
 
@@ -349,3 +350,17 @@ This document tracks every release of **ACME Engine (`acme-engine`, originally d
 
 - **Numerical note:** One minor tie difference (`"So, the"` vs `"The"`) occurs on `kv=q8` after the first sentence of `"The capital of France is"` between `flash_attn_prefill` and `flash_attn_decode`.
 - **Gates:** `fmt --check`, **5/5 `clippy --all-targets -- -D warnings`**, `vk_parity 15/15` (incl. `test_vk_mmq_small_dp4a_matches_cpu` testing `Q4_K`/`Q6_K`/`Q4_0`/`Q8_0`, `out_dim=135`, `batch = 2, 5, 9, 12`, `accum_y = false/true`, `cos > 0.999` & `max_err < 0.15`), `eagle3 5/5`, `speculative 9/9`, `parity_bridge 3/3`, `grammar 5/5`, `server_api 1/1`, **`PROC_MACRO_DEFAULT=0`**, **`PROC_MACRO_VULKAN=0`**, exactly **4 new `.spv` files**.
+
+---
+
+### `v0.10.0` — Native NVIDIA CUDA `sm_75+` Backend (`gpu-cuda`, `cuBLASLt` & CUDA Graphs)
+- **Technologies / techniques applied (mirroring [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs)):**
+  - Zero-dependency Cargo feature **`gpu-cuda = []`** (**0 extra crates, 0 proc-macros**).
+  - [`src/cuda_build_spec.rs`](../src/cuda_build_spec.rs) + [`build.rs`](../build.rs): multi-arch `.fatbin` + forward-compatible PTX (`sm_75` Turing through `sm_120` Blackwell), controlled by `ACME_CUDA_ARCHS` and `ACME_CUDA_CHECK_ONLY=1` (for GPU-less CI/typechecking).
+  - Direct Rust 2021 `extern "C"` FFI to `libcuda` and `libcublasLt` isolated in [`src/gpu_cuda/`](../src/gpu_cuda/) (`ffi.rs`, `device.rs`, `kv_cache.rs`, `eagle.rs`, `session.rs`), including RAII `CudaGraphExec`.
+  - **5 CUDA kernel modules** ([`cuda/`](../cuda/)): `common.cuh`, `mmq_dp4a.cu` (decode `B=1` & small-batch verify `B=2..9` using `__dp4a()` across all 8 tensor formats), `prefill_gemm.cu` (FP16 row-slice dequant + `cuBLASLt` Tensor Cores `CUBLAS_COMPUTE_32F`), `flash_attn.cu` (`F32`/`F16`/`Q8_G` online-softmax with `pos_dev` support for graph replay), `ops.cu` (embed, RMSNorm/`Q8_1`, QK-norm/RoPE/KV append, KV shift, SwiGLU, XGrammar masked Top-K, BatchArgmax, tap copy), and `eagle_cuda.cu` (1-layer `CudaEagleDraft`).
+  - **CUDA Graphs (`cuGraphLaunch`)** enabled by default for `B=1` token decode (`ACME_CUDA_GRAPHS=0` to disable), updating `[token_id, pos]` via one 8-byte HtoD copy per step.
+  - Auto backend priority: **`cuda` → `vulkan` → `wgpu` → `cpu`** (`--gpu-backend auto|cuda|vulkan|wgpu`).
+  - Added [`scripts/build_cuda.sh`](../scripts/build_cuda.sh) and [`tests/cuda_parity.rs`](../tests/cuda_parity.rs) (`MM_REQUIRE_CUDA=1`).
+- **Verification note:** Because the local development host is AMD without `nvcc`/`nvidia-smi`, local verification runs `ACME_CUDA_CHECK_ONLY=1` 7-target `clippy`, `PROC_MACRO_CUDA=0`, static 40/40 kernel symbol audit, unit tests, and full Vulkan regression tests. Run `./scripts/build_cuda.sh` on an NVIDIA GPU host for full `.fatbin` compilation and hardware parity benchmarks.
+- **Known `v0.10.0` scope limit:** `KVBits` (`--kvbits`) stays on CPU/Vulkan; `profile-kernels` reports a clear message if `--gpu-backend cuda` is explicitly requested.

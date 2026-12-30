@@ -6,7 +6,7 @@
 
 | Field | Value |
 |---|---|
-| Crate / Version | `acme-engine` **`0.9.3`** ([`Cargo.toml`](../Cargo.toml)), **`AGPL-3.0-only`** |
+| Crate / Version | `acme-engine` **`0.10.0`** ([`Cargo.toml`](../Cargo.toml)), **`AGPL-3.0-only`** |
 | Minimum Toolchain | Rust **`1.89`** (`rust-version = "1.89"`, pinned in [`rust-toolchain.toml`](../rust-toolchain.toml)) |
 | Component Specs (VI) | [`B-v0`](specs/B-v0-spec.md) · [`B-v1`](specs/B-v1-spec.md) · [`B-v2`](specs/B-v2-spec.md) · [`B-v3`](specs/B-v3-spec.md) · [`B-v4`](specs/B-v4-spec.md) · [`B-v5`](specs/B-v5-spec.md) · [`B-v6`](specs/B-v6-spec.md) · [`B-v7`](specs/B-v7-spec.md) · [`B-ilp-quant`](specs/B-ilp-quant-spec.md) |
 | Architecture & History | [`architecture.md`](architecture.md) · [`changelog.md`](changelog.md) · [`CODING_STANDARDS.md`](../CODING_STANDARDS.md) |
@@ -248,7 +248,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 ### 5.3 Roadmap (`v0.10.0+`)
 
-1. **Native CUDA `sm_75+` (`v0.10.0`):** zero-dependency `gpu-cuda = []` modeled on [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs) (`build.rs` multi-arch `.fatbin` + PTX, `ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`, direct `libcuda` + `libcublasLt` FFI, `mmq_dp4a.cu`, `prefill_gemm.cu`, `flash_attn.cu`, `ops.cu`, `eagle_cuda.cu`, and **`CUDA Graphs`**).
+1. **Native CUDA `sm_75+` (`v0.10.0` — implemented):** zero-dependency `gpu-cuda = []` modeled on [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs) (`build.rs` multi-arch `.fatbin` + PTX, `ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`, direct `libcuda` + `libcublasLt` FFI inside [`src/gpu_cuda/`](../src/gpu_cuda/), 5 `.cu` modules under [`cuda/`](../cuda/), **`CUDA Graphs`**, `scripts/build_cuda.sh`). Local AMD host verified check-only; run `./scripts/build_cuda.sh` on NVIDIA hardware for `.fatbin` compilation & parity.
 2. **PagedAttention (16-token KV blocks) & shared Prefix Cache:** lift fixed `slot_ctx = total_ctx / parallel` partitioning.
 3. **Server & Speculative enhancements:** worker thread pool for HTTP accept, `Transfer-Encoding: chunked`, batched speculative verify inside Continuous Batching, `--draft-*`/`--eagle3` wired into `chat` CLI.
 4. **Ecosystem expansion (as needed):** Multi-GPU, MoE architectures, SentencePiece, full Jinja2, expanded JSON Schema (`pattern`, `maximum`), and dynamic LoRA.

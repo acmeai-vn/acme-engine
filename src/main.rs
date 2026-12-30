@@ -433,7 +433,7 @@ impl Options {
                     let v = take_val(&mut i)?;
                     out.gpu_backend = GpuBackend::parse(&v).ok_or_else(|| {
                         AppError::Cli(format!(
-                            "--gpu-backend `{v}` không hợp lệ (chọn: auto | vulkan | wgpu)"
+                            "--gpu-backend `{v}` không hợp lệ (chọn: auto | cuda | vulkan | wgpu)"
                         ))
                     })?;
                 }
@@ -903,7 +903,9 @@ fn cmd_parity(opts: &Options) -> Result<ExitCode> {
         .unwrap_or("scalar")
         .trim()
         .to_ascii_lowercase();
-    let cand_default = if cfg!(feature = "gpu-vulkan") {
+    let cand_default = if cfg!(feature = "gpu-cuda") {
+        "cuda"
+    } else if cfg!(feature = "gpu-vulkan") {
         "vulkan"
     } else {
         "cpu"
@@ -1003,6 +1005,21 @@ fn cmd_parity(opts: &Options) -> Result<ExitCode> {
             prefill_batch: opts.prefill_batch,
             ..Default::default()
         },
+        "cuda" => SessionOptions {
+            threads: opts.threads,
+            kernel: opts.kernel,
+            kv_type: opts.kv_type,
+            no_repack: opts.no_repack,
+            device: DeviceMode::Gpu,
+            gpu_backend: GpuBackend::Cuda,
+            gpu_offload: GpuOffload::All,
+            gpu_min_prompt: 1,
+            gpu_prefill_chunk: opts.gpu_prefill_chunk,
+            gpu_adapter: opts.gpu_adapter.clone(),
+            rope_layout,
+            prefill_batch: opts.prefill_batch,
+            ..Default::default()
+        },
         "vulkan" => SessionOptions {
             threads: opts.threads,
             kernel: opts.kernel,
@@ -1035,7 +1052,7 @@ fn cmd_parity(opts: &Options) -> Result<ExitCode> {
         },
         other => {
             return Err(AppError::Cli(format!(
-                "--cand `{other}` không hợp lệ (chọn: cpu | vulkan | wgpu)"
+                "--cand `{other}` không hợp lệ (chọn: cpu | cuda | vulkan | wgpu)"
             )));
         }
     };
@@ -1290,8 +1307,25 @@ fn cmd_inspect(opts: &Options) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-#[cfg(any(feature = "gpu-vulkan", feature = "gpu-wgpu"))]
+#[cfg(any(feature = "gpu-cuda", feature = "gpu-vulkan", feature = "gpu-wgpu"))]
 fn print_gpu_adapters(model: Option<&Model<'_>>) {
+    #[cfg(feature = "gpu-cuda")]
+    {
+        let cu_adapters = acme_engine::gpu_cuda::enumerate_adapters();
+        println!("== CUDA ADAPTERS ({}) ==", cu_adapters.len());
+        for a in &cu_adapters {
+            println!(
+                "#{} {} | sm_{} supported={} sms={} total_mem={} max_optin_smem={}B",
+                a.index,
+                a.name,
+                a.sm(),
+                a.is_supported(),
+                a.sm_count,
+                human_bytes(a.total_mem_bytes as u64),
+                a.max_optin_smem_bytes
+            );
+        }
+    }
     #[cfg(feature = "gpu-vulkan")]
     {
         let vk_adapters = acme_engine::gpu_vk::enumerate_adapters();
@@ -1352,10 +1386,10 @@ fn print_gpu_adapters(model: Option<&Model<'_>>) {
     }
 }
 
-#[cfg(not(any(feature = "gpu-vulkan", feature = "gpu-wgpu")))]
+#[cfg(not(any(feature = "gpu-cuda", feature = "gpu-vulkan", feature = "gpu-wgpu")))]
 fn print_gpu_adapters(_model: Option<&Model<'_>>) {
     println!("== GPU ADAPTERS ==");
-    println!("(binary chưa biên dịch với `--features gpu-vulkan` hoặc `--features gpu-wgpu`)");
+    println!("(binary chưa biên dịch với `--features gpu-cuda`, `--features gpu-vulkan` hoặc `--features gpu-wgpu`)");
 }
 
 fn print_ram_estimate(cfg: &ModelConfig) {

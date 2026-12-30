@@ -12,6 +12,7 @@
   <a href="https://github.com/acmeai-vn/acme-engine/actions/workflows/ci.yml"><img src="https://github.com/acmeai-vn/acme-engine/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
   <img src="https://img.shields.io/badge/Rust-2021%20%7C%201.89%2B-orange?logo=rust" alt="Rust 1.89+" />
   <img src="https://img.shields.io/badge/Vulkan-1.3%20coopmat%20%7C%20dp4a-00D4FF?logo=vulkan" alt="Vulkan 1.3 coopmat and dp4a" />
+  <img src="https://img.shields.io/badge/CUDA-sm__75%2B%20cuBLASLt%20%7C%20Graphs-76B900?logo=nvidia" alt="CUDA sm_75+ cuBLASLt and CUDA Graphs" />
   <img src="https://img.shields.io/badge/Dependencies-0%20proc--macros-blue" alt="Zero proc-macro dependencies" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--only-green" alt="AGPL-3.0-only License" /></a>
 </p>
@@ -25,7 +26,7 @@
   <a href="llms.txt">llms.txt</a>
 </p>
 
-**`ACME Engine`** (`acme-engine` `v0.9.3`) là engine suy luận mô hình ngôn ngữ lớn định dạng **GGUF** độc lập, gọn nhẹ, viết bằng Rust thuần với **56 shader Vulkan 1.3 SPIR-V** (`coopmat` / `dp4a` + Small-Batch verify), fallback **`wgpu`** (`35` WGSL shader) và nhân **CPU AVX-512 VNNI / L1D-tiled**. Toàn bộ được đóng gói trong **một file thực thi duy nhất với 0 crate proc-macro**: tích hợp sẵn OpenAI HTTP/SSE server, **EAGLE-3 chạy trên GPU**, đoán trước **N-gram**, **XGrammar JSON Schema**, nén KV **KVBits** và lượng tử hóa **True-Fisher ILP**.
+**`ACME Engine`** (`acme-engine` `v0.10.0`) là engine suy luận mô hình ngôn ngữ lớn định dạng **GGUF** độc lập, gọn nhẹ, viết bằng Rust thuần với **NVIDIA CUDA `sm_75+`** (`libcuda` + `libcublasLt` + **CUDA Graphs**, `5` file `.cu` / `40` kernel), **56 shader Vulkan 1.3 SPIR-V** (`coopmat` / `dp4a` + Small-Batch verify), fallback **`wgpu`** (`35` WGSL shader) và nhân **CPU AVX-512 VNNI / L1D-tiled**. Toàn bộ được đóng gói trong **một file thực thi duy nhất với 0 crate proc-macro**: tích hợp sẵn OpenAI HTTP/SSE server, **EAGLE-3 chạy trên GPU**, đoán trước **N-gram**, **XGrammar JSON Schema**, nén KV **KVBits** và lượng tử hóa **True-Fisher ILP**.
 
 ---
 
@@ -86,9 +87,11 @@ acme-engine serve --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type 
 
 ---
 
-## Lộ trình `v0.10.0`: Hỗ trợ NVIDIA CUDA (`sm_75+`)
+## Backend NVIDIA CUDA gốc (`v0.10.0`, `sm_75+`)
 
-Theo đúng kiến trúc 0-dependency đã kiểm chứng ở [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs): feature `gpu-cuda = []`, biên dịch `.fatbin` + PTX đa kiến trúc qua `build.rs` (`ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`), FFI trực tiếp tới `libcuda` + `libcublasLt` trong `src/gpu_cuda/` với 5 file `.cu` gọn (`mmq_dp4a.cu`, `prefill_gemm.cu`, `flash_attn.cu`, `ops.cu`, `eagle_cuda.cu`), hỗ trợ **`CUDA Graphs` (`cuGraphLaunch`)** và `--gpu-backend auto|cuda|vulkan|wgpu`.
+Triển khai đúng kiến trúc 0-dependency học từ [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs): feature **`gpu-cuda = []`** (0 crate mới, 0 proc-macro), biên dịch `.fatbin` + PTX đa kiến trúc qua [`build.rs`](build.rs) & [`src/cuda_build_spec.rs`](src/cuda_build_spec.rs) (`ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`), FFI trực tiếp `libcuda` + `libcublasLt` cô lập trong [`src/gpu_cuda/`](src/gpu_cuda/) với 5 module `.cu` ([`cuda/`](cuda/): `mmq_dp4a.cu`, `prefill_gemm.cu`, `flash_attn.cu`, `ops.cu`, `eagle_cuda.cu`), **`CUDA Graphs` (`cuGraphLaunch`)** mặc định cho decode `B=1` (`ACME_CUDA_GRAPHS=0` để tắt) và `--gpu-backend auto|cuda|vulkan|wgpu`.
+
+Chạy `./scripts/build_cuda.sh` trên máy có GPU NVIDIA (T4 `sm_75` tới RTX 50xx `sm_120`) để biên dịch `.fatbin` và kiểm chứng `acme-engine parity --ref cpu --cand cuda`. *(Trên máy AMD không có `nvcc`, bản kiểm tra cục bộ xác minh qua `ACME_CUDA_CHECK_ONLY=1` trên 7 target `clippy`, `0` proc-macro và kiểm đếm 40/40 ký hiệu kernel.)*
 
 ---
 

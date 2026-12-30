@@ -1010,7 +1010,7 @@ impl KvCache {
     }
 
     /// Xuất dải `range = start_pos..end_pos` của một layer sang byte LE thô để đồng bộ GPU.
-    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
     fn gpu_copy_offsets(
         &self,
         layer: usize,
@@ -1033,7 +1033,7 @@ impl KvCache {
     }
 
     /// Trích xuất dải `range = start_pos..end_pos` của một layer thành byte LE thô để upload lên GPU.
-    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
     pub(crate) fn copy_range_to_gpu_bytes(
         &self,
         layer: usize,
@@ -1096,7 +1096,7 @@ impl KvCache {
     }
 
     /// Nạp dải `range = start_pos..end_pos` của một layer từ byte LE thô do GPU tải xuống.
-    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
     pub(crate) fn copy_range_from_gpu_bytes(
         &mut self,
         layer: usize,

@@ -86,12 +86,14 @@ impl fmt::Display for GpuOffload {
     }
 }
 
-/// Backend GPU mong muốn khi bật `--features gpu-vulkan` hoặc `--features gpu-wgpu`.
+/// Backend GPU mong muốn khi bật `--features gpu-cuda`, `gpu-vulkan` hoặc `gpu-wgpu`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GpuBackend {
-    /// Tự chọn: ưu tiên `vulkan` (nếu bật `gpu-vulkan` và có ICD 1.3 hợp lệ) → `wgpu` → CPU.
+    /// Tự chọn: ưu tiên `cuda` (nếu bật `gpu-cuda` và có GPU `sm_75+`) → `vulkan` → `wgpu` → CPU.
     #[default]
     Auto,
+    /// Bắt buộc dùng Native CUDA (`libcuda` + `libcublasLt`).
+    Cuda,
     /// Bắt buộc dùng Native Vulkan (`ash`).
     Vulkan,
     /// Bắt buộc dùng WebGPU (`wgpu`).
@@ -102,6 +104,7 @@ impl GpuBackend {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
+            "cuda" | "cu" => Some(Self::Cuda),
             "vulkan" | "vk" => Some(Self::Vulkan),
             "wgpu" => Some(Self::Wgpu),
             _ => None,
@@ -111,6 +114,7 @@ impl GpuBackend {
     pub fn name(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Cuda => "cuda",
             Self::Vulkan => "vulkan",
             Self::Wgpu => "wgpu",
         }
@@ -146,10 +150,13 @@ mod tests {
         assert_eq!(GpuOffload::Layers(4).to_string(), "layers:4");
 
         assert_eq!(GpuBackend::parse("auto"), Some(GpuBackend::Auto));
+        assert_eq!(GpuBackend::parse("CUDA"), Some(GpuBackend::Cuda));
+        assert_eq!(GpuBackend::parse("cu"), Some(GpuBackend::Cuda));
         assert_eq!(GpuBackend::parse("Vulkan"), Some(GpuBackend::Vulkan));
         assert_eq!(GpuBackend::parse("vk"), Some(GpuBackend::Vulkan));
         assert_eq!(GpuBackend::parse("WGPU"), Some(GpuBackend::Wgpu));
-        assert_eq!(GpuBackend::parse("cuda"), None);
+        assert_eq!(GpuBackend::parse("rocm"), None);
+        assert_eq!(GpuBackend::Cuda.to_string(), "cuda");
         assert_eq!(GpuBackend::Vulkan.to_string(), "vulkan");
     }
 }

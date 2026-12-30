@@ -1,0 +1,806 @@
+#include "common.cuh"
+
+// Embed `batch` token IDs into `out[batch * d_model]`.
+// When `use_dev_token != 0`, reads `tokens_dev[0]` directly (for CUDA Graphs).
+extern "C" __global__ void acme_embed_tokens(
+    const uint8_t* table,
+    const uint32_t* tokens_dev,
+    uint32_t token_imm,
+    uint32_t use_dev_token,
+    uint32_t weight_ty,
+    uint32_t row_bytes,
+    uint32_t d_model,
+    uint32_t vocab,
+    uint32_t batch,
+    float* out
+) {
+    const uint32_t b = blockIdx.y;
+    if (b >= batch) {
+        return;
+    }
+    const uint32_t tok = (use_dev_token != 0u) ? tokens_dev[b] : token_imm;
+    const uint32_t safe_tok = (tok < vocab) ? tok : 0u;
+    const uint8_t* row_ptr = table + static_cast<size_t>(safe_tok) * static_cast<size_t>(row_bytes);
+    float* dst = out + static_cast<size_t>(b) * static_cast<size_t>(d_model);
+    for (uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+         col < d_model;
+         col += gridDim.x * blockDim.x) {
+        dst[col] = acme_dequant_elem(row_ptr, weight_ty, col);
+    }
+}
+
+extern "C" __global__ void acme_rmsnorm_f32(
+    const float* x,
+    const float* w,
+    float* y,
+    uint32_t d_model,
+    uint32_t batch,
+    float eps
+) {
+    const uint32_t row = blockIdx.x;
+    if (row >= batch) {
+        return;
+    }
+    const float* xr = x + static_cast<size_t>(row) * d_model;
+    float* yr = y + static_cast<size_t>(row) * d_model;
+
+    float sum_sq = 0.0f;
+    for (uint32_t i = threadIdx.x; i < d_model; i += blockDim.x) {
+        const float v = xr[i];
+        sum_sq += v * v;
+    }
+    sum_sq = acme_warp_sum(sum_sq);
+
+    __shared__ float warp_sums[8];
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t num_warps = (blockDim.x + 31u) >> 5u;
+    if (lane == 0u) {
+        warp_sums[warp] = sum_sq;
+    }
+    __syncthreads();
+
+    float total = 0.0f;
+    if (warp == 0u) {
+        total = (lane < num_warps) ? warp_sums[lane] : 0.0f;
+        total = acme_warp_sum(total);
+        if (lane == 0u) {
+            warp_sums[0] = rsqrtf(total / static_cast<float>(d_model) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float scale = warp_sums[0];
+    for (uint32_t i = threadIdx.x; i < d_model; i += blockDim.x) {
+        yr[i] = xr[i] * scale * w[i];
+    }
+}
+
+// Fused RMSNorm -> Q8_1 quantization (optionally writes `y_f32` when `write_f32 != 0`).
+extern "C" __global__ void acme_rmsnorm_q8_1(
+    const float* x,
+    const float* w,
+    float* y_f32,
+    uint32_t* q8_out,
+    uint32_t d_model,
+    uint32_t batch,
+    uint32_t write_f32,
+    float eps
+) {
+    const uint32_t row = blockIdx.x;
+    if (row >= batch) {
+        return;
+    }
+    const float* xr = x + static_cast<size_t>(row) * d_model;
+    float* yr = (write_f32 != 0u) ? (y_f32 + static_cast<size_t>(row) * d_model) : nullptr;
+    const uint32_t n_blocks = d_model >> 5u;
+    uint32_t* q8r = q8_out + static_cast<size_t>(row) * n_blocks * ACME_Q8_1_WORDS;
+
+    float sum_sq = 0.0f;
+    for (uint32_t i = threadIdx.x; i < d_model; i += blockDim.x) {
+        const float v = xr[i];
+        sum_sq += v * v;
+    }
+    sum_sq = acme_warp_sum(sum_sq);
+
+    __shared__ float warp_sums[8];
+    __shared__ int s_q[8][32];
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t num_warps = (blockDim.x + 31u) >> 5u;
+    if (lane == 0u) {
+        warp_sums[warp] = sum_sq;
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        float total = (lane < num_warps) ? warp_sums[lane] : 0.0f;
+        total = acme_warp_sum(total);
+        if (lane == 0u) {
+            warp_sums[0] = rsqrtf(total / static_cast<float>(d_model) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float scale = warp_sums[0];
+    for (uint32_t blk = warp; blk < n_blocks; blk += num_warps) {
+        const uint32_t col = blk * 32u + lane;
+        const float val = xr[col] * scale * w[col];
+        if (yr != nullptr) {
+            yr[col] = val;
+        }
+        const float amax = acme_warp_max(fabsf(val));
+        const float d_x = amax / 127.0f;
+        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int qv = acme_round_away(val * inv_d);
+        if (qv < -127) qv = -127;
+        if (qv > 127) qv = 127;
+        s_q[warp][lane] = qv;
+        const int bsum_lo = acme_warp_sum_i32((lane < 16u) ? qv : 0);
+        const int bsum_hi = acme_warp_sum_i32((lane >= 16u) ? qv : 0);
+        __syncwarp();
+
+        uint32_t* dst = q8r + blk * ACME_Q8_1_WORDS;
+        if (lane < 8u) {
+            dst[2u + lane] = static_cast<uint32_t>(acme_pack_i8x4(
+                s_q[warp][lane * 4u + 0u],
+                s_q[warp][lane * 4u + 1u],
+                s_q[warp][lane * 4u + 2u],
+                s_q[warp][lane * 4u + 3u]
+            ));
+        }
+        if (lane == 0u) {
+            dst[0] = __float_as_uint(d_x);
+            dst[1] = (static_cast<uint32_t>(bsum_lo) & 0xFFFFu)
+                   | ((static_cast<uint32_t>(bsum_hi) & 0xFFFFu) << 16u);
+        }
+        __syncwarp();
+    }
+}
+
+// Quantize `x[total_blocks * 32]` -> `q8_out[total_blocks * 10]`.
+extern "C" __global__ void acme_quantize_q8_1(
+    const float* x,
+    uint32_t* q8_out,
+    uint32_t total_blocks
+) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warps_per_blk = blockDim.x >> 5u;
+    const uint32_t blk = blockIdx.x * warps_per_blk + warp;
+    if (blk >= total_blocks) {
+        return;
+    }
+    __shared__ int s_q[8][32];
+    const float y = x[blk * 32u + lane];
+    const float amax = acme_warp_max(fabsf(y));
+    const float d_x = amax / 127.0f;
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int qv = acme_round_away(y * inv_d);
+    if (qv < -127) qv = -127;
+    if (qv > 127) qv = 127;
+    s_q[warp][lane] = qv;
+    const int bsum_lo = acme_warp_sum_i32((lane < 16u) ? qv : 0);
+    const int bsum_hi = acme_warp_sum_i32((lane >= 16u) ? qv : 0);
+    __syncwarp();
+
+    uint32_t* dst = q8_out + static_cast<size_t>(blk) * ACME_Q8_1_WORDS;
+    if (lane < 8u) {
+        dst[2u + lane] = static_cast<uint32_t>(acme_pack_i8x4(
+            s_q[warp][lane * 4u + 0u],
+            s_q[warp][lane * 4u + 1u],
+            s_q[warp][lane * 4u + 2u],
+            s_q[warp][lane * 4u + 3u]
+        ));
+    }
+    if (lane == 0u) {
+        dst[0] = __float_as_uint(d_x);
+        dst[1] = (static_cast<uint32_t>(bsum_lo) & 0xFFFFu)
+               | ((static_cast<uint32_t>(bsum_hi) & 0xFFFFu) << 16u);
+    }
+}
+
+__device__ __forceinline__ void apply_rope_pair(
+    float* h,
+    uint32_t rope_dim,
+    uint32_t pos,
+    float theta,
+    uint32_t interleaved,
+    uint32_t pair_idx
+) {
+    const float inv_freq = powf(theta, -static_cast<float>(2u * pair_idx) / static_cast<float>(rope_dim));
+    const float angle = static_cast<float>(pos) * inv_freq;
+    const float c = cosf(angle);
+    const float s = sinf(angle);
+    if (interleaved != 0u) {
+        const uint32_t i0 = 2u * pair_idx;
+        const uint32_t i1 = i0 + 1u;
+        const float x0 = h[i0];
+        const float x1 = h[i1];
+        h[i0] = x0 * c - x1 * s;
+        h[i1] = x0 * s + x1 * c;
+    } else {
+        const uint32_t half = rope_dim >> 1u;
+        const uint32_t i0 = pair_idx;
+        const uint32_t i1 = pair_idx + half;
+        const float x0 = h[i0];
+        const float x1 = h[i1];
+        h[i0] = x0 * c - x1 * s;
+        h[i1] = x0 * s + x1 * c;
+    }
+}
+
+// Fused QK-norm + RoPE + KV cache append (`F32`, `F16`, `Q8_G`).
+// `meta_dev` holds `[token_id, pos]` on device; when `use_pos_dev != 0`, `start_pos = meta_dev[1]`.
+extern "C" __global__ void acme_qk_norm_rope_kv_append(
+    float* q,
+    float* k,
+    const float* v,
+    const float* q_norm,
+    const float* k_norm,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    float* k_scales,
+    float* v_scales,
+    const uint32_t* meta_dev,
+    uint32_t start_pos_imm,
+    uint32_t use_pos_dev,
+    uint32_t layer,
+    uint32_t n_ctx,
+    uint32_t n_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t interleaved,
+    uint32_t has_qk_norm,
+    uint32_t kv_type,
+    uint32_t q8_group_size,
+    uint32_t batch,
+    float rope_theta,
+    float eps
+) {
+    const uint32_t t = blockIdx.y;
+    const uint32_t h_idx = blockIdx.x;
+    if (t >= batch || h_idx >= (n_heads + n_kv_heads)) {
+        return;
+    }
+    const uint32_t start_pos = (use_pos_dev != 0u) ? meta_dev[1] : start_pos_imm;
+    const uint32_t pos = start_pos + t;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t kv_width = n_kv_heads * head_dim;
+    const uint32_t q_width = n_heads * head_dim;
+    const uint32_t half_rope = rope_dim >> 1u;
+
+    if (h_idx < n_heads) {
+        float* qh = q + static_cast<size_t>(t) * q_width + h_idx * head_dim;
+        if (has_qk_norm != 0u && q_norm != nullptr) {
+            float ss = 0.0f;
+            for (uint32_t d = lane; d < head_dim; d += 32u) {
+                ss += qh[d] * qh[d];
+            }
+            ss = acme_warp_sum(ss);
+            const float inv = rsqrtf(ss / static_cast<float>(head_dim) + eps);
+            for (uint32_t d = lane; d < head_dim; d += 32u) {
+                qh[d] = qh[d] * inv * q_norm[d];
+            }
+            __syncwarp();
+        }
+        for (uint32_t p_i = lane; p_i < half_rope; p_i += 32u) {
+            apply_rope_pair(qh, rope_dim, pos, rope_theta, interleaved, p_i);
+        }
+        return;
+    }
+
+    // KV head
+    const uint32_t hk = h_idx - n_heads;
+    float* kh = k + static_cast<size_t>(t) * kv_width + hk * head_dim;
+    const float* vh = v + static_cast<size_t>(t) * kv_width + hk * head_dim;
+
+    if (has_qk_norm != 0u && k_norm != nullptr) {
+        float ss = 0.0f;
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            ss += kh[d] * kh[d];
+        }
+        ss = acme_warp_sum(ss);
+        const float inv = rsqrtf(ss / static_cast<float>(head_dim) + eps);
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            kh[d] = kh[d] * inv * k_norm[d];
+        }
+        __syncwarp();
+    }
+    for (uint32_t p_i = lane; p_i < half_rope; p_i += 32u) {
+        apply_rope_pair(kh, rope_dim, pos, rope_theta, interleaved, p_i);
+    }
+    __syncwarp();
+
+    const size_t base_elem = (static_cast<size_t>(layer) * n_ctx + pos) * kv_width + hk * head_dim;
+    if (kv_type == ACME_KV_F32) {
+        float* kc = reinterpret_cast<float*>(k_cache) + base_elem;
+        float* vc = reinterpret_cast<float*>(v_cache) + base_elem;
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            kc[d] = kh[d];
+            vc[d] = vh[d];
+        }
+    } else if (kv_type == ACME_KV_F16) {
+        uint16_t* kc = reinterpret_cast<uint16_t*>(k_cache) + base_elem;
+        uint16_t* vc = reinterpret_cast<uint16_t*>(v_cache) + base_elem;
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            kc[d] = acme_f32_to_f16_bits(kh[d]);
+            vc[d] = acme_f32_to_f16_bits(vh[d]);
+        }
+    } else {
+        int8_t* kc = reinterpret_cast<int8_t*>(k_cache) + base_elem;
+        int8_t* vc = reinterpret_cast<int8_t*>(v_cache) + base_elem;
+        const uint32_t n_grp = head_dim / q8_group_size;
+        const size_t s_base = ((static_cast<size_t>(layer) * n_ctx + pos) * n_kv_heads + hk) * n_grp;
+        for (uint32_t g = 0u; g < n_grp; ++g) {
+            const uint32_t d0 = g * q8_group_size;
+            float kamax = 0.0f, vamax = 0.0f;
+            for (uint32_t d = lane; d < q8_group_size; d += 32u) {
+                kamax = fmaxf(kamax, fabsf(kh[d0 + d]));
+                vamax = fmaxf(vamax, fabsf(vh[d0 + d]));
+            }
+            kamax = acme_warp_max(kamax);
+            vamax = acme_warp_max(vamax);
+            const float kd = kamax / 127.0f;
+            const float vd = vamax / 127.0f;
+            const float kinv = (kamax > 0.0f) ? (127.0f / kamax) : 0.0f;
+            const float vinv = (vamax > 0.0f) ? (127.0f / vamax) : 0.0f;
+            if (lane == 0u) {
+                k_scales[s_base + g] = kd;
+                v_scales[s_base + g] = vd;
+            }
+            for (uint32_t d = lane; d < q8_group_size; d += 32u) {
+                int kq = acme_round_away(kh[d0 + d] * kinv);
+                int vq = acme_round_away(vh[d0 + d] * vinv);
+                if (kq < -127) kq = -127;
+                if (kq > 127) kq = 127;
+                if (vq < -127) vq = -127;
+                if (vq > 127) vq = 127;
+                kc[d0 + d] = static_cast<int8_t>(kq);
+                vc[d0 + d] = static_cast<int8_t>(vq);
+            }
+        }
+    }
+}
+
+// Re-rotates keys in `[dst_start .. dst_start + count)` by `-shift_delta` positions into `tmp`,
+// copying values unchanged. Used by `KvMode::Shift`.
+extern "C" __global__ void acme_kv_shift_rope(
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    float* k_scales,
+    float* v_scales,
+    uint32_t layer,
+    uint32_t n_ctx,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t interleaved,
+    uint32_t kv_type,
+    uint32_t q8_group_size,
+    uint32_t src_pos_start,
+    uint32_t dst_pos_start,
+    uint32_t count,
+    uint32_t shift_delta,
+    float rope_theta
+) {
+    const uint32_t idx = blockIdx.y;
+    const uint32_t hk = blockIdx.x;
+    if (idx >= count || hk >= n_kv_heads) {
+        return;
+    }
+    const uint32_t lane = threadIdx.x;
+    const uint32_t src_pos = src_pos_start + idx;
+    const uint32_t dst_pos = dst_pos_start + idx;
+    const uint32_t kv_width = n_kv_heads * head_dim;
+    const size_t src_off = (static_cast<size_t>(layer) * n_ctx + src_pos) * kv_width + hk * head_dim;
+    const size_t dst_off = (static_cast<size_t>(layer) * n_ctx + dst_pos) * kv_width + hk * head_dim;
+
+    __shared__ float sk[256];
+    __shared__ float sv[256];
+
+    if (kv_type == ACME_KV_F32) {
+        const float* kc = reinterpret_cast<const float*>(k_cache);
+        const float* vc = reinterpret_cast<const float*>(v_cache);
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            sk[d] = kc[src_off + d];
+            sv[d] = vc[src_off + d];
+        }
+    } else if (kv_type == ACME_KV_F16) {
+        const uint16_t* kc = reinterpret_cast<const uint16_t*>(k_cache);
+        const uint16_t* vc = reinterpret_cast<const uint16_t*>(v_cache);
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            sk[d] = acme_f16_bits_to_f32(kc[src_off + d]);
+            sv[d] = acme_f16_bits_to_f32(vc[src_off + d]);
+        }
+    } else {
+        const int8_t* kc = reinterpret_cast<const int8_t*>(k_cache);
+        const int8_t* vc = reinterpret_cast<const int8_t*>(v_cache);
+        const uint32_t n_grp = head_dim / q8_group_size;
+        const size_t s_src = ((static_cast<size_t>(layer) * n_ctx + src_pos) * n_kv_heads + hk) * n_grp;
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            const uint32_t g = d / q8_group_size;
+            sk[d] = static_cast<float>(kc[src_off + d]) * k_scales[s_src + g];
+            sv[d] = static_cast<float>(vc[src_off + d]) * v_scales[s_src + g];
+        }
+    }
+    __syncwarp();
+
+    const uint32_t half_rope = rope_dim >> 1u;
+    const float neg_delta = -static_cast<float>(shift_delta);
+    for (uint32_t p_i = lane; p_i < half_rope; p_i += 32u) {
+        const float inv_freq = powf(rope_theta, -static_cast<float>(2u * p_i) / static_cast<float>(rope_dim));
+        const float angle = neg_delta * inv_freq;
+        const float c = cosf(angle);
+        const float s = sinf(angle);
+        const uint32_t i0 = (interleaved != 0u) ? (2u * p_i) : p_i;
+        const uint32_t i1 = (interleaved != 0u) ? (i0 + 1u) : (p_i + half_rope);
+        const float x0 = sk[i0];
+        const float x1 = sk[i1];
+        sk[i0] = x0 * c - x1 * s;
+        sk[i1] = x0 * s + x1 * c;
+    }
+    __syncwarp();
+
+    if (kv_type == ACME_KV_F32) {
+        float* kc = reinterpret_cast<float*>(k_cache);
+        float* vc = reinterpret_cast<float*>(v_cache);
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            kc[dst_off + d] = sk[d];
+            vc[dst_off + d] = sv[d];
+        }
+    } else if (kv_type == ACME_KV_F16) {
+        uint16_t* kc = reinterpret_cast<uint16_t*>(k_cache);
+        uint16_t* vc = reinterpret_cast<uint16_t*>(v_cache);
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            kc[dst_off + d] = acme_f32_to_f16_bits(sk[d]);
+            vc[dst_off + d] = acme_f32_to_f16_bits(sv[d]);
+        }
+    } else {
+        int8_t* kc = reinterpret_cast<int8_t*>(k_cache);
+        int8_t* vc = reinterpret_cast<int8_t*>(v_cache);
+        const uint32_t n_grp = head_dim / q8_group_size;
+        const size_t s_dst = ((static_cast<size_t>(layer) * n_ctx + dst_pos) * n_kv_heads + hk) * n_grp;
+        for (uint32_t g = 0u; g < n_grp; ++g) {
+            const uint32_t d0 = g * q8_group_size;
+            float kamax = 0.0f, vamax = 0.0f;
+            for (uint32_t d = lane; d < q8_group_size; d += 32u) {
+                kamax = fmaxf(kamax, fabsf(sk[d0 + d]));
+                vamax = fmaxf(vamax, fabsf(sv[d0 + d]));
+            }
+            kamax = acme_warp_max(kamax);
+            vamax = acme_warp_max(vamax);
+            const float kd = kamax / 127.0f;
+            const float vd = vamax / 127.0f;
+            const float kinv = (kamax > 0.0f) ? (127.0f / kamax) : 0.0f;
+            const float vinv = (vamax > 0.0f) ? (127.0f / vamax) : 0.0f;
+            if (lane == 0u) {
+                k_scales[s_dst + g] = kd;
+                v_scales[s_dst + g] = vd;
+            }
+            for (uint32_t d = lane; d < q8_group_size; d += 32u) {
+                int kq = acme_round_away(sk[d0 + d] * kinv);
+                int vq = acme_round_away(sv[d0 + d] * vinv);
+                if (kq < -127) kq = -127;
+                if (kq > 127) kq = 127;
+                if (vq < -127) vq = -127;
+                if (vq > 127) vq = 127;
+                kc[dst_off + d0 + d] = static_cast<int8_t>(kq);
+                vc[dst_off + d0 + d] = static_cast<int8_t>(vq);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void acme_swiglu(
+    const float* gate,
+    const float* up,
+    float* act_f32,
+    uint32_t* q8_out,
+    uint32_t write_f32,
+    uint32_t write_q8,
+    uint32_t n_elems
+) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warps_per_blk = blockDim.x >> 5u;
+    const uint32_t blk = blockIdx.x * warps_per_blk + warp;
+    const uint32_t i = blk * 32u + lane;
+    if (blk * 32u >= n_elems) {
+        return;
+    }
+    const float v = (i < n_elems) ? (acme_silu(gate[i]) * up[i]) : 0.0f;
+    if (write_f32 != 0u && i < n_elems) {
+        act_f32[i] = v;
+    }
+    if (write_q8 != 0u) {
+        __shared__ int s_q[8][32];
+        const float amax = acme_warp_max(fabsf(v));
+        const float d_x = amax / 127.0f;
+        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int qv = acme_round_away(v * inv_d);
+        if (qv < -127) qv = -127;
+        if (qv > 127) qv = 127;
+        s_q[warp][lane] = qv;
+        const int bsum_lo = acme_warp_sum_i32((lane < 16u) ? qv : 0);
+        const int bsum_hi = acme_warp_sum_i32((lane >= 16u) ? qv : 0);
+        __syncwarp();
+        uint32_t* dst = q8_out + static_cast<size_t>(blk) * ACME_Q8_1_WORDS;
+        if (lane < 8u) {
+            dst[2u + lane] = static_cast<uint32_t>(acme_pack_i8x4(
+                s_q[warp][lane * 4u + 0u],
+                s_q[warp][lane * 4u + 1u],
+                s_q[warp][lane * 4u + 2u],
+                s_q[warp][lane * 4u + 3u]
+            ));
+        }
+        if (lane == 0u) {
+            dst[0] = __float_as_uint(d_x);
+            dst[1] = (static_cast<uint32_t>(bsum_lo) & 0xFFFFu)
+                   | ((static_cast<uint32_t>(bsum_hi) & 0xFFFFu) << 16u);
+        }
+    }
+}
+
+extern "C" __global__ void acme_add_inplace(
+    float* y,
+    const float* x,
+    uint32_t n
+) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        y[i] += x[i];
+    }
+}
+
+extern "C" __global__ void acme_f32_to_f16(
+    const float* src,
+    uint16_t* dst,
+    uint32_t n
+) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = acme_f32_to_f16_bits(src[i]);
+    }
+}
+
+// Pass 1 of 2-pass top-k/argmax reduction with optional XGrammar bitmask (`use_mask != 0`).
+extern "C" __global__ void acme_argmax_topk_pass1(
+    const float* logits,
+    const uint64_t* mask,
+    uint32_t* part_idx,
+    float* part_val,
+    uint32_t vocab,
+    uint32_t top_k,
+    uint32_t use_mask
+) {
+    const uint32_t wg = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const uint32_t start = wg * blockDim.x + tid;
+
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_idx[256];
+
+    if (top_k <= 1u) {
+        float best_v = -INFINITY;
+        uint32_t best_i = 0u;
+        for (uint32_t i = start; i < vocab; i += stride) {
+            if (use_mask != 0u) {
+                const uint64_t word = mask[i >> 6u];
+                if (((word >> (i & 63u)) & 1ull) == 0ull) {
+                    continue;
+                }
+            }
+            const float v = logits[i];
+            if (v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        s_val[tid] = best_v;
+        s_idx[tid] = best_i;
+        __syncthreads();
+        for (uint32_t s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                const float ov = s_val[tid + s];
+                const uint32_t oi = s_idx[tid + s];
+                if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                    s_val[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            part_idx[wg] = s_idx[0];
+            part_val[wg] = s_val[0];
+        }
+        return;
+    }
+
+    // General top_k <= 128: single-thread-0 iterative select per WG is kept simple and deterministic.
+    // Parallel max extraction per round over masked logits.
+    uint32_t* out_i = part_idx + static_cast<size_t>(wg) * top_k;
+    float* out_v = part_val + static_cast<size_t>(wg) * top_k;
+    __shared__ float prev_v;
+    __shared__ uint32_t prev_i;
+    if (tid == 0u) {
+        prev_v = INFINITY;
+        prev_i = 0u;
+    }
+    __syncthreads();
+
+    for (uint32_t r = 0u; r < top_k; ++r) {
+        const float pv = prev_v;
+        const uint32_t pi = prev_i;
+        float best_v = -INFINITY;
+        uint32_t best_i = 0u;
+        for (uint32_t i = start; i < vocab; i += stride) {
+            if (use_mask != 0u) {
+                const uint64_t word = mask[i >> 6u];
+                if (((word >> (i & 63u)) & 1ull) == 0ull) {
+                    continue;
+                }
+            }
+            const float v = logits[i];
+            if (r > 0u) {
+                if (v > pv || (v == pv && i <= pi)) {
+                    continue;
+                }
+            }
+            if (v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        s_val[tid] = best_v;
+        s_idx[tid] = best_i;
+        __syncthreads();
+        for (uint32_t s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                const float ov = s_val[tid + s];
+                const uint32_t oi = s_idx[tid + s];
+                if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                    s_val[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            out_i[r] = s_idx[0];
+            out_v[r] = s_val[0];
+            prev_v = s_val[0];
+            prev_i = s_idx[0];
+        }
+        __syncthreads();
+    }
+}
+
+// Pass 2 merges `num_wgs` partial top-k lists into final `out_idx[top_k]`, `out_val[top_k]`.
+extern "C" __global__ void acme_argmax_topk_pass2(
+    const uint32_t* part_idx,
+    const float* part_val,
+    uint32_t* out_idx,
+    float* out_val,
+    uint32_t num_wgs,
+    uint32_t top_k
+) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t total = num_wgs * top_k;
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_idx[256];
+    __shared__ float prev_v;
+    __shared__ uint32_t prev_i;
+
+    if (tid == 0u) {
+        prev_v = INFINITY;
+        prev_i = 0u;
+    }
+    __syncthreads();
+
+    for (uint32_t r = 0u; r < top_k; ++r) {
+        const float pv = prev_v;
+        const uint32_t pi = prev_i;
+        float best_v = -INFINITY;
+        uint32_t best_i = 0u;
+        for (uint32_t i = tid; i < total; i += blockDim.x) {
+            const float v = part_val[i];
+            const uint32_t idx = part_idx[i];
+            if (!isfinite(v)) {
+                continue;
+            }
+            if (r > 0u) {
+                if (v > pv || (v == pv && idx <= pi)) {
+                    continue;
+                }
+            }
+            if (v > best_v || (v == best_v && idx < best_i)) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+        s_val[tid] = best_v;
+        s_idx[tid] = best_i;
+        __syncthreads();
+        for (uint32_t s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                const float ov = s_val[tid + s];
+                const uint32_t oi = s_idx[tid + s];
+                if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                    s_val[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            out_idx[r] = s_idx[0];
+            out_val[r] = s_val[0];
+            prev_v = s_val[0];
+            prev_i = s_idx[0];
+        }
+        __syncthreads();
+    }
+}
+
+// One block per verify row `r in 0..batch`, writing argmax token ID to `out_idx[r]`.
+extern "C" __global__ void acme_batch_argmax(
+    const float* logits,
+    uint32_t* out_idx,
+    uint32_t vocab,
+    uint32_t batch
+) {
+    const uint32_t row = blockIdx.x;
+    if (row >= batch) {
+        return;
+    }
+    const uint32_t tid = threadIdx.x;
+    const float* lr = logits + static_cast<size_t>(row) * vocab;
+    float best_v = -INFINITY;
+    uint32_t best_i = 0u;
+    for (uint32_t i = tid; i < vocab; i += blockDim.x) {
+        const float v = lr[i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_idx[256];
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    __syncthreads();
+    for (uint32_t s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            const float ov = s_val[tid + s];
+            const uint32_t oi = s_idx[tid + s];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        out_idx[row] = s_idx[0];
+    }
+}
+
+// Copies `batch` rows of `d_model` floats from `src` into `tap_buf[tap_slot * max_batch * d_model]`.
+extern "C" __global__ void acme_copy_tap_feature(
+    const float* src,
+    float* tap_buf,
+    uint32_t tap_slot,
+    uint32_t max_batch,
+    uint32_t batch,
+    uint32_t d_model
+) {
+    const uint32_t n = batch * d_model;
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        tap_buf[static_cast<size_t>(tap_slot) * max_batch * d_model + i] = src[i];
+    }
+}

@@ -21,7 +21,7 @@
 
 use crate::error::{AppError, Result};
 use crate::gguf::GgufFile;
-#[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+#[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
 use crate::gpu_backend::BackendSession;
 use crate::gpu_backend::{check_backend_compile_support, GPU_TOPK_MAX};
 use crate::gpu_config::{
@@ -133,7 +133,7 @@ impl Default for SessionOptions {
     }
 }
 
-#[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+#[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
 struct GpuRuntime {
     session: BackendSession,
     offload: GpuOffload,
@@ -154,9 +154,9 @@ pub struct Session<'m, 'g> {
     prefill_batch: usize,
     total_tokens_processed: usize,
     shift_count: usize,
-    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
     gpu: Option<GpuRuntime>,
-    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
     gpu_cand_buf: Vec<(u32, f32)>,
     gpu_synced_pos: usize,
     gpu_synced_shifts: usize,
@@ -234,7 +234,7 @@ impl<'m, 'g> Session<'m, 'g> {
         opts_eff.kv_type = eff_kv_type;
         opts_eff.kvbits = kvbits.clone();
 
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         let (gpu, gpu_fallback_reason) = if opts_eff.device == DeviceMode::Cpu {
             (None, None)
         } else {
@@ -248,7 +248,7 @@ impl<'m, 'g> Session<'m, 'g> {
                 }
             }
         };
-        #[cfg(not(any(feature = "gpu-wgpu", feature = "gpu-vulkan")))]
+        #[cfg(not(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda")))]
         let gpu_fallback_reason: Option<String> = None;
 
         Ok(Self {
@@ -263,9 +263,9 @@ impl<'m, 'g> Session<'m, 'g> {
             prefill_batch: opts_eff.prefill_batch,
             total_tokens_processed: 0,
             shift_count: 0,
-            #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+            #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
             gpu,
-            #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+            #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
             gpu_cand_buf: Vec::with_capacity(GPU_TOPK_MAX),
             gpu_synced_pos: 0,
             gpu_synced_shifts: 0,
@@ -282,7 +282,7 @@ impl<'m, 'g> Session<'m, 'g> {
 
     /// Nhãn backend dùng để báo cáo hiệu năng & CSV (giữ nguyên 14 cột).
     pub fn backend_label(&self) -> String {
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if let Some(ref gpu) = self.gpu {
             return match gpu.offload {
                 GpuOffload::All => gpu.session.backend_tag(),
@@ -299,7 +299,7 @@ impl<'m, 'g> Session<'m, 'g> {
     }
 
     pub fn is_gpu_active(&self) -> bool {
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if self.gpu.is_some() {
             return true;
         }
@@ -307,7 +307,7 @@ impl<'m, 'g> Session<'m, 'g> {
     }
 
     pub fn is_full_gpu(&self) -> bool {
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if let Some(ref g) = self.gpu {
             return matches!(g.offload, GpuOffload::All);
         }
@@ -319,7 +319,7 @@ impl<'m, 'g> Session<'m, 'g> {
     }
 
     pub fn gpu_decode_allocs(&self) -> usize {
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if let Some(ref g) = self.gpu {
             return g.session.decode_gpu_allocs();
         }
@@ -424,7 +424,7 @@ impl<'m, 'g> Session<'m, 'g> {
         }
     }
 
-    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
     fn ensure_slot_full_gpu(&mut self) -> Result<()> {
         if self.pos < self.kv.capacity() {
             return Ok(());
@@ -462,7 +462,7 @@ impl<'m, 'g> Session<'m, 'g> {
             )));
         }
 
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if matches!(self.gpu.as_ref().map(|g| g.offload), Some(GpuOffload::All)) {
             self.ensure_slot_full_gpu()?;
             let pos = self.pos;
@@ -574,7 +574,7 @@ impl<'m, 'g> Session<'m, 'g> {
         allowed_mask: Option<&[u64]>,
         need_full_logits: bool,
     ) -> Result<u32> {
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         {
             let top_k = if sampler.is_greedy() {
                 1usize
@@ -649,7 +649,7 @@ impl<'m, 'g> Session<'m, 'g> {
                 return Ok(sampler.sample_top_candidates(&self.gpu_cand_buf));
             }
         }
-        #[cfg(not(any(feature = "gpu-wgpu", feature = "gpu-vulkan")))]
+        #[cfg(not(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda")))]
         let _ = GPU_TOPK_MAX;
 
         let _ = need_full_logits;
@@ -670,7 +670,7 @@ impl<'m, 'g> Session<'m, 'g> {
         }
         let label = self.backend_label();
 
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if matches!(self.gpu.as_ref().map(|g| g.offload), Some(GpuOffload::All)) {
             self.ensure_slot_full_gpu()?;
             let pos = self.pos;
@@ -779,7 +779,7 @@ impl<'m, 'g> Session<'m, 'g> {
         let label = self.backend_label();
         let d = cfg.d_model;
 
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if let Some(ref gpu) = self.gpu {
             if matches!(gpu.offload, GpuOffload::All) {
                 let chunk_cap = gpu.chunk_size.max(1);
@@ -940,7 +940,7 @@ impl<'m, 'g> Session<'m, 'g> {
             }
         }
 
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if let Some(ref gpu) = self.gpu {
             let use_gpu = match gpu.offload {
                 GpuOffload::All => true,
@@ -1043,7 +1043,7 @@ impl<'m, 'g> Session<'m, 'g> {
         if !self.is_full_gpu() {
             self.kv.truncate(new_len)?;
         }
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if let Some(ref mut gpu) = self.gpu {
             gpu.session.truncate_kv(new_len)?;
         }
@@ -1096,7 +1096,7 @@ impl<'m, 'g> Session<'m, 'g> {
             return self.forward_all(tokens);
         }
         if self.is_full_gpu() {
-            #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+            #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
             {
                 let verify_cap = self
                     .gpu
@@ -1330,12 +1330,12 @@ impl<'m, 'g> Session<'m, 'g> {
     ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
         self.validate_feature_tap(tokens, tap_layers)?;
         let d = self.model.cfg.d_model;
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         let vocab = self.model.cfg.vocab;
         let mut feats = Vec::with_capacity(tokens.len());
 
         if self.is_full_gpu() {
-            #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+            #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
             {
                 let tap_cap = self
                     .gpu
@@ -1560,7 +1560,7 @@ impl<'m, 'g> Session<'m, 'g> {
         let mut all_feats = Vec::with_capacity(tokens.len());
 
         if self.is_full_gpu() {
-            #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+            #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
             {
                 let tap_cap = self
                     .gpu
@@ -1759,7 +1759,7 @@ impl<'m, 'g> Session<'m, 'g> {
 
     /// Kiểm tra backend hiện tại có hỗ trợ EAGLE-3 1-layer draft trực tiếp trên GPU hay không.
     pub fn supports_gpu_eagle_draft(&self) -> bool {
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if self.is_full_gpu() {
             return self
                 .gpu
@@ -1771,7 +1771,7 @@ impl<'m, 'g> Session<'m, 'g> {
 
     /// Kiểm tra backend hiện tại có hỗ trợ GPU Verify Batch Argmax hay không.
     pub fn supports_gpu_batch_argmax(&self) -> bool {
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if self.is_full_gpu() {
             return self
                 .gpu
@@ -1787,7 +1787,7 @@ impl<'m, 'g> Session<'m, 'g> {
         max_ctx: usize,
         quant: crate::eagle3::EagleGpuQuant,
     ) -> Result<()> {
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if let Some(ref mut g) = self.gpu {
             return g.session.init_eagle_draft(weights, max_ctx, quant);
         }
@@ -1796,7 +1796,7 @@ impl<'m, 'g> Session<'m, 'g> {
     }
 
     pub fn gpu_eagle_draft_pos(&self) -> usize {
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if let Some(ref g) = self.gpu {
             return g.session.eagle_draft_pos();
         }
@@ -1804,14 +1804,14 @@ impl<'m, 'g> Session<'m, 'g> {
     }
 
     pub fn gpu_eagle_draft_reset(&mut self) {
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if let Some(ref mut g) = self.gpu {
             g.session.eagle_draft_reset();
         }
     }
 
     pub fn gpu_eagle_draft_truncate(&mut self, new_len: usize) -> Result<()> {
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if let Some(ref mut g) = self.gpu {
             return g.session.eagle_draft_truncate(new_len);
         }
@@ -1825,7 +1825,7 @@ impl<'m, 'g> Session<'m, 'g> {
         tok: u32,
         out: crate::eagle3::EagleGpuStepOut<'_>,
     ) -> Result<()> {
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if let Some(ref mut g) = self.gpu {
             let need_emb = g.session.eagle_draft_needs_cpu_embed();
             if need_emb {
@@ -1856,7 +1856,7 @@ impl<'m, 'g> Session<'m, 'g> {
         let mut all_feats: Option<Vec<Vec<f32>>> =
             read_feats_to_cpu.then(|| Vec::with_capacity(tokens.len()));
 
-        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if self.is_full_gpu() {
             let cap = self
                 .gpu
@@ -1939,7 +1939,7 @@ impl<'m, 'g> Session<'m, 'g> {
         ))
     }
 
-    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
     fn prefill_gpu(&mut self, tokens: &[u32]) -> Result<&mut [f32]> {
         let cfg = &self.model.cfg;
         let w = &self.model.w;
@@ -2329,7 +2329,7 @@ pub fn batched_decode_step(
     Ok(())
 }
 
-#[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+#[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
 fn init_gpu_runtime(
     model: &Model<'_>,
     max_ctx: usize,

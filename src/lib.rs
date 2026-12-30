@@ -3,6 +3,7 @@
 //! Xem `docs/B-v0-spec.md`, `docs/B-v1-spec.md`, `docs/B-v2-spec.md`, `docs/B-v3-spec.md`, `docs/B-v4-spec.md` và `docs/B-v5-spec.md`.
 
 pub mod bench;
+pub mod cuda_build_spec;
 pub mod eagle3;
 pub mod error;
 pub mod gguf;
@@ -10,6 +11,8 @@ pub mod gguf;
 pub mod gpu;
 pub mod gpu_backend;
 pub mod gpu_config;
+#[cfg(feature = "gpu-cuda")]
+pub mod gpu_cuda;
 #[cfg(feature = "gpu-vulkan")]
 pub mod gpu_vk;
 pub mod grammar;

@@ -1,9 +1,9 @@
 [package]
 name = "acme-engine"
-version = "0.9.3"
+version = "0.10.0"
 edition = "2021"
 rust-version = "1.89"
-description = "Zero-dependency Pure Rust + Native Vulkan 1.3 GGUF LLM inference engine (coopmat/dp4a, GPU EAGLE-3, Small-Batch dp4a verify, CPU AVX-512 VNNI/L1D GEMM, XGrammar, OpenAI HTTP/SSE)"
+description = "Zero-dependency Pure Rust + Native Vulkan 1.3 & CUDA sm_75+ GGUF LLM inference engine (coopmat/dp4a, cuBLASLt, CUDA Graphs, GPU EAGLE-3, XGrammar, OpenAI HTTP/SSE)"
 license = "AGPL-3.0-only"
 readme = "README.md"
 repository = "https://github.com/acmeai-vn/acme-engine"
@@ -16,6 +16,7 @@ categories = ["command-line-utilities", "science", "simulation"]
 default = []
 gpu-wgpu = ["dep:wgpu", "dep:pollster"]
 gpu-vulkan = ["dep:ash"]
+gpu-cuda = []
 
 [lib]
 name = "acme_engine"

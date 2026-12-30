@@ -6,7 +6,7 @@
 
 | Field | Value |
 |---|---|
-| Name / Version | **ACME Engine** (`acme-engine` **`0.9.3`**) |
+| Name / Version | **ACME Engine** (`acme-engine` **`0.10.0`**) |
 | License | **`AGPL-3.0-only`** ([`LICENSE`](../LICENSE)) |
 | Minimum Toolchain | Rust **`1.89+`** ([`rust-toolchain.toml`](../rust-toolchain.toml), Edition 2021) |
 | Dependencies (default & Vulkan) | **0 proc-macro crates** (`memmap2`, `half`; plus dynamically loaded `ash` for `gpu-vulkan`) |
@@ -103,8 +103,8 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 | **`v0.9.0`** | Speculative v2: Vulkan 1-submit `VkVerifyBuffers`, **Prompt Lookup N-gram** (`--draft-ngram`), RDNA3 `flash_attn_prefill_coopmat` fix | `--draft-ngram 3` `220.7 tok/s` (`bench`), `247.0 tok/s` (`100%` repeat) | Done |
 | **`v0.9.1`** | 1-layer **EAGLE-3** sidecar (`LlamaForCausalLMEagle3` / `MMEG` v1), 3-layer Vulkan feature tap, HF converter & Colab trainer | `F16` **`35.8 tok/s`** (`+30%`); `Q4_K_M` `61.3%` accept (`K=8`) | Done |
 | **`v0.9.2`** | **`VkEagleDraft`** fully on Vulkan (`Q8_0`/`Q4_0`), **GPU Verify Batch Argmax** (`B × 8 B`), **Auto-Bypass** (`K=0`) | Draft `10.3 →` **`1.63 ms/tok`** (`6.3×`); `Q4_K_M` `103.4`, `F16` **`77.4 tok/s`** (`2.94×`) | Done |
-| **`v0.9.3`** | **Small-Batch `dp4a` Verify** (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, **`56` SPIR-V**) | `bench ngram` **`320.7 tok/s`** (`4.05×`), `EAGLE-3 Q4_K_M` **`131.1 tok/s`** (`1.53×`) | **Current** |
-| **`v0.10.0`** *(planned)* | Zero-dep **Native CUDA (`sm_75+`)** backend modeled on `jepa-rs` (`libcuda` + `libcublasLt`, `.fatbin` + PTX, `CUDA Graphs`) | NVIDIA GPUs from T4 to RTX 50xx | Roadmap |
+| **`v0.9.3`** | **Small-Batch `dp4a` Verify** (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, **`56` SPIR-V**) | `bench ngram` **`320.7 tok/s`** (`4.05×`), `EAGLE-3 Q4_K_M` **`131.1 tok/s`** (`1.53×`) | Done |
+| **`v0.10.0`** | Zero-dep **Native CUDA (`sm_75+`)** backend (`gpu-cuda = []`, `libcuda` + `libcublasLt`, `.fatbin` + PTX, `5` `.cu` modules / `40` kernels, **`CUDA Graphs`**) | Check-only verified locally (`ACME_CUDA_CHECK_ONLY=1`); NVIDIA build via `scripts/build_cuda.sh` | **Current** |
 
 ---
 

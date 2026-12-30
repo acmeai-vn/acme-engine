@@ -10,10 +10,30 @@ use crate::gpu_config::{DeviceMode, GpuBackend};
 use crate::kv_cache::{kv_q8_groups_per_head, KvType};
 use crate::model::Model;
 
-#[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+#[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
 use crate::kv_cache::KvCache;
-#[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+#[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
 use crate::model::SessionOptions;
+
+/// Mapping from row-major `D[m, n] = X[m, k] * W[n, k]^T` to column-major `cuBLASLt`
+/// layout `D^T[n, m] = W_col^T[n, k] * X_col[k, m]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColMajorGemmMapping {
+    pub cm_m: usize,
+    pub cm_n: usize,
+    pub cm_k: usize,
+    pub cm_ld: usize,
+}
+
+#[inline]
+pub fn row_major_gemm_to_col_major(m: usize, n: usize, k: usize) -> ColMajorGemmMapping {
+    ColMajorGemmMapping {
+        cm_m: n,
+        cm_n: m,
+        cm_k: k,
+        cm_ld: n,
+    }
+}
 
 /// Căn lề chuẩn 4 byte cho buffer lưu trữ trên WGSL (`array<u32>`) và SPIR-V.
 pub const GPU_ALIGN: usize = 4;
@@ -201,12 +221,16 @@ pub fn estimate_vram_bytes(
 
 /// Kiểm tra nhanh yêu cầu compile-time feature cho cặp `(DeviceMode, GpuBackend)`.
 pub fn check_backend_compile_support(device: DeviceMode, backend: GpuBackend) -> Result<()> {
+    let has_cuda = cfg!(feature = "gpu-cuda");
     let has_vulkan = cfg!(feature = "gpu-vulkan");
     let has_wgpu = cfg!(feature = "gpu-wgpu");
     if device == DeviceMode::Cpu {
         return Ok(());
     }
     match backend {
+        GpuBackend::Cuda if !has_cuda => Err(AppError::Gpu(
+            "binary hiện tại chưa bật `gpu-cuda` (biên dịch lại với `--features gpu-cuda`)".into(),
+        )),
         GpuBackend::Vulkan if !has_vulkan => Err(AppError::Gpu(
             "binary hiện tại chưa bật `gpu-vulkan` (biên dịch lại với `--features gpu-vulkan`)"
                 .into(),
@@ -214,9 +238,9 @@ pub fn check_backend_compile_support(device: DeviceMode, backend: GpuBackend) ->
         GpuBackend::Wgpu if !has_wgpu => Err(AppError::Gpu(
             "binary hiện tại chưa bật `gpu-wgpu` (biên dịch lại với `--features gpu-wgpu`)".into(),
         )),
-        GpuBackend::Auto if device == DeviceMode::Gpu && !has_vulkan && !has_wgpu => {
+        GpuBackend::Auto if device == DeviceMode::Gpu && !has_cuda && !has_vulkan && !has_wgpu => {
             Err(AppError::Gpu(
-                "binary hiện tại chưa bật GPU backend (cần `--features gpu-vulkan` hoặc `--features gpu-wgpu`)"
+                "binary hiện tại chưa bật GPU backend (cần `--features gpu-cuda`, `--features gpu-vulkan` hoặc `--features gpu-wgpu`)"
                     .into(),
             ))
         }
@@ -224,16 +248,18 @@ pub fn check_backend_compile_support(device: DeviceMode, backend: GpuBackend) ->
     }
 }
 
-/// Phiên thực thi GPU thống nhất (Native Vulkan `ash` hoặc WebGPU `wgpu`).
-#[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+/// Phiên thực thi GPU thống nhất (Native CUDA `libcuda`, Native Vulkan `ash`, hoặc WebGPU `wgpu`).
+#[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
 pub(crate) enum BackendSession {
+    #[cfg(feature = "gpu-cuda")]
+    Cuda(Box<crate::gpu_cuda::CudaSession>),
     #[cfg(feature = "gpu-vulkan")]
     Vulkan(Box<crate::gpu_vk::VkSession>),
     #[cfg(feature = "gpu-wgpu")]
     Wgpu(Box<crate::gpu::GpuSession>),
 }
 
-#[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan"))]
+#[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
 impl BackendSession {
     pub fn init(model: &Model<'_>, max_ctx: usize, opts: &SessionOptions) -> Result<Self> {
         let upload_output = matches!(opts.gpu_offload, crate::gpu_config::GpuOffload::All);
@@ -252,8 +278,40 @@ impl BackendSession {
         };
 
         let mut last_err: Option<AppError> = None;
+        let try_cuda = matches!(opts.gpu_backend, GpuBackend::Auto | GpuBackend::Cuda);
         let try_vulkan = matches!(opts.gpu_backend, GpuBackend::Auto | GpuBackend::Vulkan);
         let try_wgpu = matches!(opts.gpu_backend, GpuBackend::Auto | GpuBackend::Wgpu);
+
+        if try_cuda {
+            #[cfg(feature = "gpu-cuda")]
+            {
+                match crate::gpu_cuda::CudaSession::from_model(
+                    model,
+                    n_gpu_layers,
+                    upload_output,
+                    max_ctx,
+                    opts.kv_type,
+                    opts.kv_mode,
+                    max_batch,
+                    opts.rope_layout,
+                    opts.gpu_adapter.as_deref(),
+                ) {
+                    Ok(sess) => return Ok(Self::Cuda(Box::new(sess))),
+                    Err(e) => {
+                        if opts.gpu_backend == GpuBackend::Cuda {
+                            return Err(e);
+                        }
+                        last_err = Some(e);
+                    }
+                }
+            }
+            #[cfg(not(feature = "gpu-cuda"))]
+            if opts.gpu_backend == GpuBackend::Cuda {
+                return Err(AppError::Gpu(
+                    "binary chưa biên dịch với `--features gpu-cuda`".into(),
+                ));
+            }
+        }
 
         if try_vulkan {
             #[cfg(feature = "gpu-vulkan")]
@@ -323,6 +381,8 @@ impl BackendSession {
 
     pub fn backend_tag(&self) -> String {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(_) => "cuda".to_string(),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(_) => "vulkan".to_string(),
             #[cfg(feature = "gpu-wgpu")]
@@ -332,6 +392,8 @@ impl BackendSession {
 
     pub fn sub_backend_name(&self) -> &str {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(_) => "cuda",
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(_) => "vulkan",
             #[cfg(feature = "gpu-wgpu")]
@@ -341,6 +403,8 @@ impl BackendSession {
 
     pub fn n_gpu_layers(&self) -> usize {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.n_gpu_layers(),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.n_gpu_layers(),
             #[cfg(feature = "gpu-wgpu")]
@@ -350,6 +414,8 @@ impl BackendSession {
 
     pub fn decode_gpu_allocs(&self) -> usize {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.decode_gpu_allocs(),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.decode_gpu_allocs(),
             #[cfg(feature = "gpu-wgpu")]
@@ -359,6 +425,8 @@ impl BackendSession {
 
     pub fn supports_gpu_topk(&self) -> bool {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.supports_gpu_topk(),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.supports_gpu_topk(),
             #[cfg(feature = "gpu-wgpu")]
@@ -368,6 +436,8 @@ impl BackendSession {
 
     pub fn supports_gpu_masked_topk(&self) -> bool {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.supports_gpu_masked_topk(),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.supports_gpu_masked_topk(),
             #[cfg(feature = "gpu-wgpu")]
@@ -377,6 +447,8 @@ impl BackendSession {
 
     pub fn supports_gpu_embed(&self) -> bool {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.supports_gpu_embed(),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.supports_gpu_embed(),
             #[cfg(feature = "gpu-wgpu")]
@@ -386,6 +458,8 @@ impl BackendSession {
 
     pub fn supports_gpu_batched_verify(&self) -> bool {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.supports_gpu_batched_verify(),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.supports_gpu_batched_verify(),
             #[cfg(feature = "gpu-wgpu")]
@@ -395,6 +469,8 @@ impl BackendSession {
 
     pub fn max_verify_batch(&self) -> usize {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.max_verify_batch(),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.max_verify_batch(),
             #[cfg(feature = "gpu-wgpu")]
@@ -409,6 +485,8 @@ impl BackendSession {
         out_logits: &mut [f32],
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.verify_tokens_batch(tokens, start_pos, out_logits),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.verify_tokens_batch(tokens, start_pos, out_logits),
             #[cfg(feature = "gpu-wgpu")]
@@ -427,6 +505,8 @@ impl BackendSession {
         out_logits: &mut [f32],
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.verify_embd_batch(x_in, start_pos, batch, out_logits),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.verify_embd_batch(x_in, start_pos, batch, out_logits),
             #[cfg(feature = "gpu-wgpu")]
@@ -439,6 +519,8 @@ impl BackendSession {
 
     pub fn supports_gpu_feature_tap(&self) -> bool {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.supports_gpu_feature_tap(),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.supports_gpu_feature_tap(),
             #[cfg(feature = "gpu-wgpu")]
@@ -448,6 +530,8 @@ impl BackendSession {
 
     pub fn supports_gpu_batch_argmax(&self) -> bool {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.supports_gpu_batch_argmax(),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.supports_gpu_batch_argmax(),
             #[cfg(feature = "gpu-wgpu")]
@@ -457,6 +541,8 @@ impl BackendSession {
 
     pub fn supports_gpu_eagle_draft(&self) -> bool {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.supports_gpu_eagle_draft(),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.supports_gpu_eagle_draft(),
             #[cfg(feature = "gpu-wgpu")]
@@ -473,6 +559,10 @@ impl BackendSession {
         out_feats: Option<&mut [f32]>,
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.verify_tokens_batch_argmax_with_features(
+                tokens, start_pos, tap_layers, out_argmax, out_feats,
+            ),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.verify_tokens_batch_argmax_with_features(
                 tokens, start_pos, tap_layers, out_argmax, out_feats,
@@ -495,6 +585,10 @@ impl BackendSession {
         out_feats: Option<&mut [f32]>,
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.verify_embd_batch_argmax_with_features(
+                x_in, start_pos, batch, tap_layers, out_argmax, out_feats,
+            ),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.verify_embd_batch_argmax_with_features(
                 x_in, start_pos, batch, tap_layers, out_argmax, out_feats,
@@ -514,6 +608,8 @@ impl BackendSession {
         quant: crate::eagle3::EagleGpuQuant,
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.init_eagle_draft(weights, max_ctx, quant),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.init_eagle_draft(weights, max_ctx, quant),
             #[cfg(feature = "gpu-wgpu")]
@@ -526,6 +622,8 @@ impl BackendSession {
 
     pub fn eagle_draft_pos(&self) -> usize {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.eagle_draft_pos(),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.eagle_draft_pos(),
             #[cfg(feature = "gpu-wgpu")]
@@ -535,6 +633,8 @@ impl BackendSession {
 
     pub fn eagle_draft_reset(&mut self) {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.eagle_draft_reset(),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.eagle_draft_reset(),
             #[cfg(feature = "gpu-wgpu")]
@@ -544,6 +644,8 @@ impl BackendSession {
 
     pub fn eagle_draft_truncate(&mut self, new_len: usize) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.eagle_draft_truncate(new_len),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.eagle_draft_truncate(new_len),
             #[cfg(feature = "gpu-wgpu")]
@@ -556,6 +658,8 @@ impl BackendSession {
 
     pub fn eagle_draft_needs_cpu_embed(&self) -> bool {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.eagle_draft_needs_cpu_embed(),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.eagle_draft_needs_cpu_embed(),
             #[cfg(feature = "gpu-wgpu")]
@@ -571,6 +675,8 @@ impl BackendSession {
         out: crate::eagle3::EagleGpuStepOut<'_>,
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.eagle_draft_step_token(feat, tok, embd_if_untied, out),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.eagle_draft_step_token(feat, tok, embd_if_untied, out),
             #[cfg(feature = "gpu-wgpu")]
@@ -590,6 +696,10 @@ impl BackendSession {
         out_feats: &mut [f32],
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => {
+                s.prefill_tokens_with_features(tokens, start_pos, tap_layers, out_logits, out_feats)
+            }
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => {
                 s.prefill_tokens_with_features(tokens, start_pos, tap_layers, out_logits, out_feats)
@@ -612,6 +722,10 @@ impl BackendSession {
         out_feats: &mut [f32],
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.prefill_embd_with_features(
+                x_in, start_pos, batch, tap_layers, out_logits, out_feats,
+            ),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.prefill_embd_with_features(
                 x_in, start_pos, batch, tap_layers, out_logits, out_feats,
@@ -633,6 +747,10 @@ impl BackendSession {
         out_feats: &mut [f32],
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.verify_tokens_batch_with_features(
+                tokens, start_pos, tap_layers, out_logits, out_feats,
+            ),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.verify_tokens_batch_with_features(
                 tokens, start_pos, tap_layers, out_logits, out_feats,
@@ -655,6 +773,10 @@ impl BackendSession {
         out_feats: &mut [f32],
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.verify_embd_batch_with_features(
+                x_in, start_pos, batch, tap_layers, out_logits, out_feats,
+            ),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.verify_embd_batch_with_features(
                 x_in, start_pos, batch, tap_layers, out_logits, out_feats,
@@ -669,6 +791,8 @@ impl BackendSession {
 
     pub fn shift_kv_if_full(&mut self, current_len: usize) -> Result<usize> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.shift_kv_if_full(current_len),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.shift_kv_if_full(current_len),
             #[cfg(feature = "gpu-wgpu")]
@@ -678,6 +802,8 @@ impl BackendSession {
 
     pub fn truncate_kv(&mut self, new_len: usize) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.kv.truncate(new_len),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.kv.truncate(new_len),
             #[cfg(feature = "gpu-wgpu")]
@@ -687,6 +813,8 @@ impl BackendSession {
 
     pub fn step_gpu(&mut self, embd_row: &[f32], pos: usize, out_logits: &mut [f32]) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.step_gpu(embd_row, pos, out_logits),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.step_gpu(embd_row, pos, out_logits),
             #[cfg(feature = "gpu-wgpu")]
@@ -696,6 +824,8 @@ impl BackendSession {
 
     pub fn step_token_gpu(&mut self, token: u32, pos: usize, out_logits: &mut [f32]) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.step_token_gpu(token, pos, out_logits),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.step_token_gpu(token, pos, out_logits),
             #[cfg(feature = "gpu-wgpu")]
@@ -715,6 +845,8 @@ impl BackendSession {
         out_cands: &mut Vec<(u32, f32)>,
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.step_gpu_topk(embd_row, pos, top_k, mask, out_cands),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.step_gpu_topk(embd_row, pos, top_k, mask, out_cands),
             #[cfg(feature = "gpu-wgpu")]
@@ -729,7 +861,10 @@ impl BackendSession {
         }
     }
 
-    #[cfg_attr(not(feature = "gpu-vulkan"), allow(clippy::ptr_arg))]
+    #[cfg_attr(
+        not(any(feature = "gpu-vulkan", feature = "gpu-cuda")),
+        allow(clippy::ptr_arg)
+    )]
     pub fn step_token_gpu_topk(
         &mut self,
         token: u32,
@@ -739,6 +874,8 @@ impl BackendSession {
         out_cands: &mut Vec<(u32, f32)>,
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.step_token_gpu_topk(token, pos, top_k, mask, out_cands),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.step_token_gpu_topk(token, pos, top_k, mask, out_cands),
             #[cfg(feature = "gpu-wgpu")]
@@ -757,6 +894,8 @@ impl BackendSession {
         out_logits: &mut [f32],
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.prefill_and_read_logits(x_in, start_pos, batch, out_logits),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.prefill_and_read_logits(x_in, start_pos, batch, out_logits),
             #[cfg(feature = "gpu-wgpu")]
@@ -771,6 +910,8 @@ impl BackendSession {
         out_logits: &mut [f32],
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.prefill_tokens_and_read_logits(tokens, start_pos, out_logits),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.prefill_tokens_and_read_logits(tokens, start_pos, out_logits),
             #[cfg(feature = "gpu-wgpu")]
@@ -791,6 +932,8 @@ impl BackendSession {
         compute_lm_head: bool,
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.run_forward_chunk(x_in, start_pos, batch, compute_lm_head),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.run_forward_chunk(x_in, start_pos, batch, compute_lm_head),
             #[cfg(feature = "gpu-wgpu")]
@@ -805,6 +948,8 @@ impl BackendSession {
         compute_lm_head: bool,
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.run_forward_tokens_chunk(tokens, start_pos, compute_lm_head),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.run_forward_tokens_chunk(tokens, start_pos, compute_lm_head),
             #[cfg(feature = "gpu-wgpu")]
@@ -825,6 +970,11 @@ impl BackendSession {
         backend_label: &str,
     ) -> Result<crate::parity::ForwardTrace> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => {
+                let _ = vocab;
+                s.trace_step_gpu(embd_row, pos, backend_label)
+            }
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => {
                 let _ = vocab;
@@ -851,6 +1001,8 @@ impl BackendSession {
         backend_label: &str,
     ) -> Result<crate::parity::ForwardTrace> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.trace_step_token_gpu(token, pos, backend_label),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.trace_step_token_gpu(token, pos, backend_label),
             #[cfg(feature = "gpu-wgpu")]
@@ -873,6 +1025,11 @@ impl BackendSession {
         backend_label: &str,
     ) -> Result<crate::parity::ForwardTrace> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => {
+                let _ = (batch, d_model, vocab);
+                s.trace_prefill_gpu(x_in, start_pos, backend_label)
+            }
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => {
                 let _ = (batch, d_model, vocab);
@@ -900,6 +1057,8 @@ impl BackendSession {
         backend_label: &str,
     ) -> Result<crate::parity::ForwardTrace> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.trace_prefill_tokens_gpu(tokens, start_pos, backend_label),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.trace_prefill_tokens_gpu(tokens, start_pos, backend_label),
             #[cfg(feature = "gpu-wgpu")]
@@ -919,6 +1078,8 @@ impl BackendSession {
         count: usize,
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.download_kv_range(cpu_kv, start_pos, count),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.download_kv_range(cpu_kv, start_pos, count),
             #[cfg(feature = "gpu-wgpu")]
@@ -933,6 +1094,8 @@ impl BackendSession {
         count: usize,
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.upload_kv_range(cpu_kv, start_pos, count),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.upload_kv_range(cpu_kv, start_pos, count),
             #[cfg(feature = "gpu-wgpu")]
@@ -947,6 +1110,8 @@ impl BackendSession {
         out: &mut [f32],
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.read_hidden_range(start_tok, count, out),
             #[cfg(feature = "gpu-vulkan")]
             Self::Vulkan(s) => s.read_hidden_range(start_tok, count, out),
             #[cfg(feature = "gpu-wgpu")]

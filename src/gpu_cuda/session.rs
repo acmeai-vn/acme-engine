@@ -1,0 +1,1735 @@
+//! `CudaSession`: full GGUF inference session on Native NVIDIA CUDA (`sm_75+`)
+//! with `dp4a` decode, `mmq_small_dp4a` verify (`B=2..9`), `cuBLASLt` Tensor Core
+//! prefill (`B>=10`), XGrammar GPU masked Top-K, `NumericBridge` tracing,
+//! GPU EAGLE-3 draft, and **CUDA Graphs (`cuGraphLaunch`)** for `B=1` decode.
+
+use std::ffi::c_void;
+use std::sync::Arc;
+
+use crate::eagle3::{Eagle3Weights, EagleGpuFeatSource, EagleGpuQuant, EagleGpuStepOut};
+use crate::error::{AppError, Result};
+use crate::gguf::{GgmlType, TensorView};
+use crate::gpu_backend::{
+    bytes_to_f32_slice, f32_slice_to_bytes, pack_rows_for_gpu, row_byte_strides,
+    u32_slice_to_bytes, GPU_ARGMAX_MAX_WGS, GPU_TOPK_MAX, Q8_1_BLOCK_BYTES,
+};
+use crate::gpu_cuda::device::{
+    launch_kernel, CudaBuffer, CudaContext, CudaCublasLt, CudaGraphExec, CudaModules, CudaStream,
+};
+use crate::gpu_cuda::eagle::CudaEagleDraft;
+use crate::gpu_cuda::kv_cache::{kv_type_code, CudaKvCache};
+use crate::kv_cache::{KvCache, KvMode, KvType};
+use crate::model::{Model, ModelConfig};
+use crate::ops::RopeLayout;
+use crate::parity::{ForwardTrace, LayerTrace};
+
+const W_F16_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_VERIFY_BATCH: usize = 16;
+
+struct CudaMatrix {
+    buf: CudaBuffer,
+    ty: GgmlType,
+    out_dim: usize,
+    in_dim: usize,
+    row_bytes: usize,
+}
+
+impl CudaMatrix {
+    fn upload(ctx: &Arc<CudaContext>, stream: &CudaStream, tv: &TensorView<'_>) -> Result<Self> {
+        let out_dim = tv.rows();
+        let in_dim = tv.row_elems();
+        let (_, gpu_row) = row_byte_strides(tv.ty, in_dim)?;
+        let packed = pack_rows_for_gpu(tv.ty, in_dim, tv.data, out_dim)?;
+        let buf = CudaBuffer::from_bytes(Arc::clone(ctx), stream, &packed)?;
+        Ok(Self {
+            buf,
+            ty: tv.ty,
+            out_dim,
+            in_dim,
+            row_bytes: gpu_row,
+        })
+    }
+}
+
+struct CudaLayerWeights {
+    attn_norm: CudaBuffer,
+    ffn_norm: CudaBuffer,
+    attn_q_norm: Option<CudaBuffer>,
+    attn_k_norm: Option<CudaBuffer>,
+    attn_q: CudaMatrix,
+    attn_k: CudaMatrix,
+    attn_v: CudaMatrix,
+    attn_out: CudaMatrix,
+    ffn_gate: CudaMatrix,
+    ffn_up: CudaMatrix,
+    ffn_down: CudaMatrix,
+}
+
+pub struct CudaSession {
+    ctx: Arc<CudaContext>,
+    stream: CudaStream,
+    cublas: CudaCublasLt,
+    mods: CudaModules,
+    pub cfg: ModelConfig,
+    pub kv: CudaKvCache,
+    rope_layout: RopeLayout,
+    max_batch: usize,
+    n_gpu_layers: usize,
+    has_output_head: bool,
+    baseline_allocs: usize,
+    graphs_enabled: bool,
+
+    token_embd: CudaMatrix,
+    layers: Vec<CudaLayerWeights>,
+    output_norm: Option<CudaBuffer>,
+    output: Option<CudaMatrix>,
+
+    // Pre-allocated scratch buffers (zero alloc during decode)
+    x_buf: CudaBuffer,
+    h_buf: CudaBuffer,
+    q_buf: CudaBuffer,
+    k_buf: CudaBuffer,
+    v_buf: CudaBuffer,
+    attn_buf: CudaBuffer,
+    proj_buf: CudaBuffer,
+    gate_buf: CudaBuffer,
+    up_buf: CudaBuffer,
+    act_buf: CudaBuffer,
+    q8_buf: CudaBuffer,
+    x_f16_buf: CudaBuffer,
+    w_f16_scratch: CudaBuffer,
+    logits_buf: CudaBuffer,
+    tokens_dev: CudaBuffer,
+    /// `[token_id: u32, pos: u32]` updated before `cuGraphLaunch`.
+    graph_meta_dev: CudaBuffer,
+    part_idx: CudaBuffer,
+    part_val: CudaBuffer,
+    out_idx: CudaBuffer,
+    out_val: CudaBuffer,
+    batch_argmax_buf: CudaBuffer,
+    grammar_mask_buf: CudaBuffer,
+    tap_buf: Option<CudaBuffer>,
+    tap_max_batch: usize,
+    eagle_draft: Option<CudaEagleDraft>,
+
+    // Cached CUDA Graphs for B=1 token decode
+    graph_full_logits: Option<CudaGraphExec>,
+    graph_topk_nomask: Option<(usize, CudaGraphExec)>,
+
+    // Reusable host byte scratch (zero alloc during decode)
+    host_bytes: Vec<u8>,
+    mask_bytes: Vec<u8>,
+    cand_idx_bytes: Vec<u8>,
+    cand_val_bytes: Vec<u8>,
+    batch_argmax_bytes: Vec<u8>,
+    tok_bytes: Vec<u8>,
+}
+
+impl CudaSession {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_model(
+        model: &Model<'_>,
+        n_gpu_layers: usize,
+        upload_output: bool,
+        max_ctx: usize,
+        kv_type: KvType,
+        kv_mode: KvMode,
+        max_batch: usize,
+        rope_layout: RopeLayout,
+        gpu_adapter: Option<&str>,
+    ) -> Result<Self> {
+        let _ = kv_type_code(kv_type)?;
+        let ctx = CudaContext::open(gpu_adapter)?;
+        let stream = CudaStream::new(Arc::clone(&ctx))?;
+        let cublas = CudaCublasLt::new(Arc::clone(&ctx), &stream)?;
+        let mods = CudaModules::load(Arc::clone(&ctx))?;
+
+        let cfg = model.cfg.clone();
+        let take_layers = n_gpu_layers.min(model.w.layers.len());
+        let batch_cap = max_batch.max(MAX_VERIFY_BATCH);
+
+        let upload_f32 = |s: &[f32]| -> Result<CudaBuffer> {
+            let mut b = Vec::with_capacity(s.len() * 4);
+            f32_slice_to_bytes(s, &mut b);
+            CudaBuffer::from_bytes(Arc::clone(&ctx), &stream, &b)
+        };
+
+        let token_embd = CudaMatrix::upload(&ctx, &stream, &model.w.token_embd)?;
+        let mut layers = Vec::with_capacity(take_layers);
+        for lw in model.w.layers.iter().take(take_layers) {
+            let attn_q_norm = match &lw.attn_q_norm {
+                Some(v) => Some(upload_f32(v)?),
+                None => None,
+            };
+            let attn_k_norm = match &lw.attn_k_norm {
+                Some(v) => Some(upload_f32(v)?),
+                None => None,
+            };
+            layers.push(CudaLayerWeights {
+                attn_norm: upload_f32(&lw.attn_norm)?,
+                ffn_norm: upload_f32(&lw.ffn_norm)?,
+                attn_q_norm,
+                attn_k_norm,
+                attn_q: CudaMatrix::upload(&ctx, &stream, &lw.attn_q)?,
+                attn_k: CudaMatrix::upload(&ctx, &stream, &lw.attn_k)?,
+                attn_v: CudaMatrix::upload(&ctx, &stream, &lw.attn_v)?,
+                attn_out: CudaMatrix::upload(&ctx, &stream, &lw.attn_out)?,
+                ffn_gate: CudaMatrix::upload(&ctx, &stream, &lw.ffn_gate)?,
+                ffn_up: CudaMatrix::upload(&ctx, &stream, &lw.ffn_up)?,
+                ffn_down: CudaMatrix::upload(&ctx, &stream, &lw.ffn_down)?,
+            });
+        }
+
+        let (output_norm, output) = if upload_output {
+            (
+                Some(upload_f32(&model.w.output_norm)?),
+                Some(CudaMatrix::upload(&ctx, &stream, &model.w.output)?),
+            )
+        } else {
+            (None, None)
+        };
+
+        let kv = CudaKvCache::new(
+            Arc::clone(&ctx),
+            &stream,
+            &cfg,
+            take_layers.max(1),
+            max_ctx,
+            kv_type,
+            kv_mode,
+        )?;
+
+        let d = cfg.d_model;
+        let q_w = cfg.q_width();
+        let kv_w = cfg.kv_width();
+        let ffn = cfg.ffn_len;
+        let max_in = d.max(q_w).max(ffn);
+        let q8_bytes = batch_cap * (max_in / 32 + 1) * Q8_1_BLOCK_BYTES;
+        let x_f16_bytes = batch_cap * max_in * 2;
+        let logits_rows = if upload_output { batch_cap } else { 1 };
+        let mask_words = cfg.vocab.div_ceil(64).max(1);
+
+        let x_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * d * 4)?;
+        let h_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * d * 4)?;
+        let q_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * q_w * 4)?;
+        let k_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * kv_w * 4)?;
+        let v_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * kv_w * 4)?;
+        let attn_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * q_w * 4)?;
+        let proj_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * d * 4)?;
+        let gate_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * ffn * 4)?;
+        let up_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * ffn * 4)?;
+        let act_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * ffn * 4)?;
+        let q8_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, q8_bytes)?;
+        let x_f16_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, x_f16_bytes)?;
+        let w_f16_scratch = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, W_F16_SCRATCH_BYTES)?;
+        let logits_buf =
+            CudaBuffer::zeroed(Arc::clone(&ctx), &stream, logits_rows * cfg.vocab * 4)?;
+        let tokens_dev = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * 4)?;
+        let graph_meta_dev = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, 8)?;
+        let part_idx = CudaBuffer::zeroed(
+            Arc::clone(&ctx),
+            &stream,
+            GPU_ARGMAX_MAX_WGS * GPU_TOPK_MAX * 4,
+        )?;
+        let part_val = CudaBuffer::zeroed(
+            Arc::clone(&ctx),
+            &stream,
+            GPU_ARGMAX_MAX_WGS * GPU_TOPK_MAX * 4,
+        )?;
+        let out_idx = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, GPU_TOPK_MAX * 4)?;
+        let out_val = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, GPU_TOPK_MAX * 4)?;
+        let batch_argmax_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, MAX_VERIFY_BATCH * 4)?;
+        let grammar_mask_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, mask_words * 8)?;
+
+        let graphs_enabled = std::env::var("ACME_CUDA_GRAPHS")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+        let baseline_allocs = ctx.alloc_count();
+
+        Ok(Self {
+            ctx,
+            stream,
+            cublas,
+            mods,
+            cfg: cfg.clone(),
+            kv,
+            rope_layout,
+            max_batch: batch_cap,
+            n_gpu_layers: take_layers,
+            has_output_head: upload_output,
+            baseline_allocs,
+            graphs_enabled,
+            token_embd,
+            layers,
+            output_norm,
+            output,
+            x_buf,
+            h_buf,
+            q_buf,
+            k_buf,
+            v_buf,
+            attn_buf,
+            proj_buf,
+            gate_buf,
+            up_buf,
+            act_buf,
+            q8_buf,
+            x_f16_buf,
+            w_f16_scratch,
+            logits_buf,
+            tokens_dev,
+            graph_meta_dev,
+            part_idx,
+            part_val,
+            out_idx,
+            out_val,
+            batch_argmax_buf,
+            grammar_mask_buf,
+            tap_buf: None,
+            tap_max_batch: 0,
+            eagle_draft: None,
+            graph_full_logits: None,
+            graph_topk_nomask: None,
+            host_bytes: Vec::with_capacity((cfg.vocab * 4).max(batch_cap * d * 4)),
+            mask_bytes: Vec::with_capacity(mask_words * 8),
+            cand_idx_bytes: vec![0u8; GPU_TOPK_MAX * 4],
+            cand_val_bytes: vec![0u8; GPU_TOPK_MAX * 4],
+            batch_argmax_bytes: vec![0u8; MAX_VERIFY_BATCH * 4],
+            tok_bytes: Vec::with_capacity(batch_cap * 4),
+        })
+    }
+
+    pub fn n_gpu_layers(&self) -> usize {
+        self.n_gpu_layers
+    }
+
+    pub fn decode_gpu_allocs(&self) -> usize {
+        self.ctx.alloc_count().saturating_sub(self.baseline_allocs)
+    }
+
+    pub fn supports_gpu_topk(&self) -> bool {
+        self.has_output_head
+    }
+
+    pub fn supports_gpu_masked_topk(&self) -> bool {
+        self.has_output_head
+    }
+
+    pub fn supports_gpu_embed(&self) -> bool {
+        true
+    }
+
+    pub fn supports_gpu_batched_verify(&self) -> bool {
+        self.has_output_head
+    }
+
+    pub fn max_verify_batch(&self) -> usize {
+        MAX_VERIFY_BATCH
+    }
+
+    pub fn supports_gpu_feature_tap(&self) -> bool {
+        self.has_output_head
+    }
+
+    pub fn supports_gpu_batch_argmax(&self) -> bool {
+        self.has_output_head
+    }
+
+    pub fn supports_gpu_eagle_draft(&self) -> bool {
+        self.has_output_head
+    }
+
+    fn ensure_tap_buf(&mut self, min_batch: usize) -> Result<()> {
+        let want_b = min_batch.max(MAX_VERIFY_BATCH);
+        if self.tap_buf.is_some() && self.tap_max_batch >= want_b {
+            return Ok(());
+        }
+        let bytes = 3 * want_b * self.cfg.d_model * 4;
+        self.tap_buf = Some(CudaBuffer::zeroed(
+            Arc::clone(&self.ctx),
+            &self.stream,
+            bytes,
+        )?);
+        self.tap_max_batch = want_b;
+        Ok(())
+    }
+
+    fn launch_embed(
+        &self,
+        use_dev_token: bool,
+        token_imm: u32,
+        batch: usize,
+        tokens_ptr: u64,
+    ) -> Result<()> {
+        let mut tbl = self.token_embd.buf.ptr();
+        let mut dev_t = tokens_ptr;
+        let mut tok_i = token_imm;
+        let mut use_d = u32::from(use_dev_token);
+        let mut wty = self.token_embd.ty.as_u32();
+        let mut rb = self.token_embd.row_bytes as u32;
+        let mut d_u = self.cfg.d_model as u32;
+        let mut v_u = self.cfg.vocab as u32;
+        let mut b_u = batch as u32;
+        let mut out_p = self.x_buf.ptr();
+        let mut params: [*mut c_void; 10] = [
+            &mut tbl as *mut _ as *mut c_void,
+            &mut dev_t as *mut _ as *mut c_void,
+            &mut tok_i as *mut _ as *mut c_void,
+            &mut use_d as *mut _ as *mut c_void,
+            &mut wty as *mut _ as *mut c_void,
+            &mut rb as *mut _ as *mut c_void,
+            &mut d_u as *mut _ as *mut c_void,
+            &mut v_u as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+            &mut out_p as *mut _ as *mut c_void,
+        ];
+        let gx = (self.cfg.d_model as u32).div_ceil(256).max(1);
+        // SAFETY: Args match `acme_embed_tokens`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.mods.embed_tokens,
+                (gx, batch as u32, 1),
+                (256, 1, 1),
+                &mut params,
+                "acme_embed_tokens",
+            )
+        }
+    }
+
+    fn launch_rmsnorm_q8_1(
+        &self,
+        x_buf: &CudaBuffer,
+        w_buf: &CudaBuffer,
+        y_f32: &CudaBuffer,
+        batch: usize,
+        write_f32: bool,
+    ) -> Result<()> {
+        let mut x_p = x_buf.ptr();
+        let mut w_p = w_buf.ptr();
+        let mut y_p = y_f32.ptr();
+        let mut q8_p = self.q8_buf.ptr();
+        let mut d_u = self.cfg.d_model as u32;
+        let mut b_u = batch as u32;
+        let mut wf = u32::from(write_f32);
+        let mut eps = self.cfg.rms_eps;
+        let mut params: [*mut c_void; 8] = [
+            &mut x_p as *mut _ as *mut c_void,
+            &mut w_p as *mut _ as *mut c_void,
+            &mut y_p as *mut _ as *mut c_void,
+            &mut q8_p as *mut _ as *mut c_void,
+            &mut d_u as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+            &mut wf as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        // SAFETY: Args match `acme_rmsnorm_q8_1`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.mods.rmsnorm_q8_1,
+                (batch as u32, 1, 1),
+                (256, 1, 1),
+                &mut params,
+                "acme_rmsnorm_q8_1",
+            )
+        }
+    }
+
+    fn launch_quantize_q8_1(&self, x_buf: &CudaBuffer, n_elems: usize) -> Result<()> {
+        let total_blocks = (n_elems / 32) as u32;
+        let mut x_p = x_buf.ptr();
+        let mut q8_p = self.q8_buf.ptr();
+        let mut tb = total_blocks;
+        let mut params: [*mut c_void; 3] = [
+            &mut x_p as *mut _ as *mut c_void,
+            &mut q8_p as *mut _ as *mut c_void,
+            &mut tb as *mut _ as *mut c_void,
+        ];
+        let gx = total_blocks.div_ceil(8).max(1);
+        // SAFETY: Args match `acme_quantize_q8_1`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.mods.quantize_q8_1,
+                (gx, 1, 1),
+                (256, 1, 1),
+                &mut params,
+                "acme_quantize_q8_1",
+            )
+        }
+    }
+
+    fn launch_linear(
+        &self,
+        mat: &CudaMatrix,
+        x_f32: &CudaBuffer,
+        y_out: &CudaBuffer,
+        batch: usize,
+        accum_y: bool,
+    ) -> Result<()> {
+        if batch == 1 {
+            let f = self.mods.matvec_fn(mat.ty)?;
+            let mut w_p = mat.buf.ptr();
+            let mut x_p = match mat.ty {
+                GgmlType::F16 | GgmlType::F32 => x_f32.ptr(),
+                _ => self.q8_buf.ptr(),
+            };
+            let mut y_p = y_out.ptr();
+            let mut in_u = mat.in_dim as u32;
+            let mut out_u = mat.out_dim as u32;
+            let mut acc_u = u32::from(accum_y);
+            let mut params: [*mut c_void; 6] = [
+                &mut w_p as *mut _ as *mut c_void,
+                &mut x_p as *mut _ as *mut c_void,
+                &mut y_p as *mut _ as *mut c_void,
+                &mut in_u as *mut _ as *mut c_void,
+                &mut out_u as *mut _ as *mut c_void,
+                &mut acc_u as *mut _ as *mut c_void,
+            ];
+            let gx = (mat.out_dim as u32).div_ceil(4).max(1);
+            // SAFETY: Args match `acme_matvec_*`.
+            return unsafe {
+                launch_kernel(
+                    &self.stream,
+                    f,
+                    (gx, 1, 1),
+                    (128, 1, 1),
+                    &mut params,
+                    "acme_matvec",
+                )
+            };
+        }
+
+        if batch <= 9 {
+            let f = self.mods.mmq_small_fn(mat.ty)?;
+            let mut w_p = mat.buf.ptr();
+            let mut x_p = match mat.ty {
+                GgmlType::F16 | GgmlType::F32 => x_f32.ptr(),
+                _ => self.q8_buf.ptr(),
+            };
+            let mut y_p = y_out.ptr();
+            let mut in_u = mat.in_dim as u32;
+            let mut out_u = mat.out_dim as u32;
+            let mut b_u = batch as u32;
+            let mut acc_u = u32::from(accum_y);
+            let mut params: [*mut c_void; 7] = [
+                &mut w_p as *mut _ as *mut c_void,
+                &mut x_p as *mut _ as *mut c_void,
+                &mut y_p as *mut _ as *mut c_void,
+                &mut in_u as *mut _ as *mut c_void,
+                &mut out_u as *mut _ as *mut c_void,
+                &mut b_u as *mut _ as *mut c_void,
+                &mut acc_u as *mut _ as *mut c_void,
+            ];
+            let gx = (mat.out_dim as u32).div_ceil(4).max(1);
+            // SAFETY: Args match `acme_mmq_small_*`.
+            return unsafe {
+                launch_kernel(
+                    &self.stream,
+                    f,
+                    (gx, 1, 1),
+                    (128, 1, 1),
+                    &mut params,
+                    "acme_mmq_small",
+                )
+            };
+        }
+
+        // Prefill `batch >= 10`: convert X to FP16 and run `cuBLASLt` Tensor Core GEMM.
+        let n_x = (batch * mat.in_dim) as u32;
+        {
+            let mut src_p = x_f32.ptr();
+            let mut dst_p = self.x_f16_buf.ptr();
+            let mut n_u = n_x;
+            let mut params: [*mut c_void; 3] = [
+                &mut src_p as *mut _ as *mut c_void,
+                &mut dst_p as *mut _ as *mut c_void,
+                &mut n_u as *mut _ as *mut c_void,
+            ];
+            let gx = n_x.div_ceil(256).max(1);
+            // SAFETY: Args match `acme_f32_to_f16`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.mods.f32_to_f16,
+                    (gx, 1, 1),
+                    (256, 1, 1),
+                    &mut params,
+                    "acme_f32_to_f16",
+                )?;
+            }
+        }
+
+        let beta = if accum_y { 1.0f32 } else { 0.0f32 };
+        if let Some(dq_fn) = self.mods.dequant_f16_fn(mat.ty)? {
+            let max_rows_per_tile = (W_F16_SCRATCH_BYTES / (mat.in_dim * 2)).max(1);
+            let mut r0 = 0usize;
+            while r0 < mat.out_dim {
+                let n_rows = (mat.out_dim - r0).min(max_rows_per_tile);
+                let mut w_p = mat.buf.ptr();
+                let mut dst_p = self.w_f16_scratch.ptr();
+                let mut in_u = mat.in_dim as u32;
+                let mut r0_u = r0 as u32;
+                let mut nr_u = n_rows as u32;
+                let mut params: [*mut c_void; 5] = [
+                    &mut w_p as *mut _ as *mut c_void,
+                    &mut dst_p as *mut _ as *mut c_void,
+                    &mut in_u as *mut _ as *mut c_void,
+                    &mut r0_u as *mut _ as *mut c_void,
+                    &mut nr_u as *mut _ as *mut c_void,
+                ];
+                let gx = (mat.in_dim as u32).div_ceil(256).max(1);
+                // SAFETY: Args match `acme_dequant_f16_*`.
+                unsafe {
+                    launch_kernel(
+                        &self.stream,
+                        dq_fn,
+                        (gx, n_rows as u32, 1),
+                        (256, 1, 1),
+                        &mut params,
+                        "acme_dequant_f16",
+                    )?;
+                }
+                if r0 == 0 && n_rows == mat.out_dim {
+                    self.cublas.gemm_f16_nt_to_f32(
+                        &self.stream,
+                        batch,
+                        n_rows,
+                        mat.in_dim,
+                        self.x_f16_buf.ptr(),
+                        self.w_f16_scratch.ptr(),
+                        y_out.ptr(),
+                        1.0,
+                        beta,
+                    )?;
+                } else {
+                    // Tiled output: launch 1 row-slice per batch row so stride matches `mat.out_dim`.
+                    for b in 0..batch {
+                        let d_ptr = y_out.ptr() + ((b * mat.out_dim + r0) * 4) as u64;
+                        let x_ptr = self.x_f16_buf.ptr() + (b * mat.in_dim * 2) as u64;
+                        self.cublas.gemm_f16_nt_to_f32(
+                            &self.stream,
+                            1,
+                            n_rows,
+                            mat.in_dim,
+                            x_ptr,
+                            self.w_f16_scratch.ptr(),
+                            d_ptr,
+                            1.0,
+                            beta,
+                        )?;
+                    }
+                }
+                r0 += n_rows;
+            }
+            Ok(())
+        } else {
+            self.cublas.gemm_f16_nt_to_f32(
+                &self.stream,
+                batch,
+                mat.out_dim,
+                mat.in_dim,
+                self.x_f16_buf.ptr(),
+                mat.buf.ptr(),
+                y_out.ptr(),
+                1.0,
+                beta,
+            )
+        }
+    }
+
+    fn launch_add_inplace(&self, y: &CudaBuffer, x: &CudaBuffer, n_elems: usize) -> Result<()> {
+        let mut y_p = y.ptr();
+        let mut x_p = x.ptr();
+        let mut n_u = n_elems as u32;
+        let mut params: [*mut c_void; 3] = [
+            &mut y_p as *mut _ as *mut c_void,
+            &mut x_p as *mut _ as *mut c_void,
+            &mut n_u as *mut _ as *mut c_void,
+        ];
+        let gx = (n_elems as u32).div_ceil(256).max(1);
+        // SAFETY: Args match `acme_add_inplace`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.mods.add_inplace,
+                (gx, 1, 1),
+                (256, 1, 1),
+                &mut params,
+                "acme_add_inplace",
+            )
+        }
+    }
+
+    fn launch_swiglu(&self, batch: usize, need_f32: bool, need_q8: bool) -> Result<()> {
+        let n_elems = batch * self.cfg.ffn_len;
+        let mut g_p = self.gate_buf.ptr();
+        let mut u_p = self.up_buf.ptr();
+        let mut a_p = self.act_buf.ptr();
+        let mut q8_p = self.q8_buf.ptr();
+        let mut wf = u32::from(need_f32);
+        let mut wq = u32::from(need_q8);
+        let mut n_u = n_elems as u32;
+        let mut params: [*mut c_void; 7] = [
+            &mut g_p as *mut _ as *mut c_void,
+            &mut u_p as *mut _ as *mut c_void,
+            &mut a_p as *mut _ as *mut c_void,
+            &mut q8_p as *mut _ as *mut c_void,
+            &mut wf as *mut _ as *mut c_void,
+            &mut wq as *mut _ as *mut c_void,
+            &mut n_u as *mut _ as *mut c_void,
+        ];
+        let gx = (n_elems as u32).div_ceil(256).max(1);
+        // SAFETY: Args match `acme_swiglu`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.mods.swiglu,
+                (gx, 1, 1),
+                (256, 1, 1),
+                &mut params,
+                "acme_swiglu",
+            )
+        }
+    }
+
+    fn launch_layer(
+        &self,
+        layer: usize,
+        start_pos: usize,
+        batch: usize,
+        use_pos_dev: bool,
+        tap_layers: Option<[usize; 3]>,
+        mut trace_out: Option<&mut Vec<LayerTrace>>,
+    ) -> Result<()> {
+        let lw = &self.layers[layer];
+        let d = self.cfg.d_model;
+        let kv_ty = kv_type_code(self.kv.kv_type)?;
+        let need_f32_attn = batch >= 10
+            || matches!(lw.attn_q.ty, GgmlType::F16 | GgmlType::F32)
+            || matches!(lw.attn_k.ty, GgmlType::F16 | GgmlType::F32)
+            || matches!(lw.attn_v.ty, GgmlType::F16 | GgmlType::F32);
+        self.launch_rmsnorm_q8_1(
+            &self.x_buf,
+            &lw.attn_norm,
+            &self.h_buf,
+            batch,
+            need_f32_attn,
+        )?;
+        self.launch_linear(&lw.attn_q, &self.h_buf, &self.q_buf, batch, false)?;
+        self.launch_linear(&lw.attn_k, &self.h_buf, &self.k_buf, batch, false)?;
+        self.launch_linear(&lw.attn_v, &self.h_buf, &self.v_buf, batch, false)?;
+
+        // QK-norm + RoPE + KV append
+        {
+            let mut q_p = self.q_buf.ptr();
+            let mut k_p = self.k_buf.ptr();
+            let mut v_p = self.v_buf.ptr();
+            let mut qn_p = lw.attn_q_norm.as_ref().map_or(0, CudaBuffer::ptr);
+            let mut kn_p = lw.attn_k_norm.as_ref().map_or(0, CudaBuffer::ptr);
+            let mut kc_p = self.kv.k_buf.ptr();
+            let mut vc_p = self.kv.v_buf.ptr();
+            let mut ks_p = self.kv.k_scales.ptr();
+            let mut vs_p = self.kv.v_scales.ptr();
+            let mut meta_p = self.graph_meta_dev.ptr();
+            let mut sp_u = start_pos as u32;
+            let mut up_u = u32::from(use_pos_dev);
+            let mut layer_u = layer as u32;
+            let mut n_ctx_u = self.kv.n_ctx as u32;
+            let mut nh_u = self.cfg.n_heads as u32;
+            let mut nkvh_u = self.cfg.n_kv_heads as u32;
+            let mut hd_u = self.cfg.head_dim as u32;
+            let mut rdim_u = self.cfg.rope_dim as u32;
+            let mut ilv_u = u32::from(self.rope_layout == RopeLayout::Interleaved);
+            let mut has_qkn = u32::from(lw.attn_q_norm.is_some() && lw.attn_k_norm.is_some());
+            let mut kv_ty_u = kv_ty;
+            let mut grp_u = self.kv.q8_group_size as u32;
+            let mut b_u = batch as u32;
+            let mut theta = self.cfg.rope_theta;
+            let mut eps = self.cfg.rms_eps;
+            let mut params: [*mut c_void; 25] = [
+                &mut q_p as *mut _ as *mut c_void,
+                &mut k_p as *mut _ as *mut c_void,
+                &mut v_p as *mut _ as *mut c_void,
+                &mut qn_p as *mut _ as *mut c_void,
+                &mut kn_p as *mut _ as *mut c_void,
+                &mut kc_p as *mut _ as *mut c_void,
+                &mut vc_p as *mut _ as *mut c_void,
+                &mut ks_p as *mut _ as *mut c_void,
+                &mut vs_p as *mut _ as *mut c_void,
+                &mut meta_p as *mut _ as *mut c_void,
+                &mut sp_u as *mut _ as *mut c_void,
+                &mut up_u as *mut _ as *mut c_void,
+                &mut layer_u as *mut _ as *mut c_void,
+                &mut n_ctx_u as *mut _ as *mut c_void,
+                &mut nh_u as *mut _ as *mut c_void,
+                &mut nkvh_u as *mut _ as *mut c_void,
+                &mut hd_u as *mut _ as *mut c_void,
+                &mut rdim_u as *mut _ as *mut c_void,
+                &mut ilv_u as *mut _ as *mut c_void,
+                &mut has_qkn as *mut _ as *mut c_void,
+                &mut kv_ty_u as *mut _ as *mut c_void,
+                &mut grp_u as *mut _ as *mut c_void,
+                &mut b_u as *mut _ as *mut c_void,
+                &mut theta as *mut _ as *mut c_void,
+                &mut eps as *mut _ as *mut c_void,
+            ];
+            // SAFETY: Args match `acme_qk_norm_rope_kv_append`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.mods.qk_norm_rope_kv_append,
+                    (
+                        (self.cfg.n_heads + self.cfg.n_kv_heads) as u32,
+                        batch as u32,
+                        1,
+                    ),
+                    (32, 1, 1),
+                    &mut params,
+                    "acme_qk_norm_rope_kv_append",
+                )?;
+            }
+        }
+
+        // FlashAttention (decode B==1 vs prefill/verify B>=1)
+        let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
+        if batch == 1 {
+            let mut q_p = self.q_buf.ptr();
+            let mut kc_p = self.kv.k_buf.ptr();
+            let mut vc_p = self.kv.v_buf.ptr();
+            let mut ks_p = self.kv.k_scales.ptr();
+            let mut vs_p = self.kv.v_scales.ptr();
+            let mut out_p = self.attn_buf.ptr();
+            let mut meta_p = self.graph_meta_dev.ptr();
+            let mut sp_u = start_pos as u32;
+            let mut up_u = u32::from(use_pos_dev);
+            let mut layer_u = layer as u32;
+            let mut n_ctx_u = self.kv.n_ctx as u32;
+            let mut nh_u = self.cfg.n_heads as u32;
+            let mut nkvh_u = self.cfg.n_kv_heads as u32;
+            let mut hd_u = self.cfg.head_dim as u32;
+            let mut kv_ty_u = kv_ty;
+            let mut grp_u = self.kv.q8_group_size as u32;
+            let mut sc = scale;
+            let mut params: [*mut c_void; 17] = [
+                &mut q_p as *mut _ as *mut c_void,
+                &mut kc_p as *mut _ as *mut c_void,
+                &mut vc_p as *mut _ as *mut c_void,
+                &mut ks_p as *mut _ as *mut c_void,
+                &mut vs_p as *mut _ as *mut c_void,
+                &mut out_p as *mut _ as *mut c_void,
+                &mut meta_p as *mut _ as *mut c_void,
+                &mut sp_u as *mut _ as *mut c_void,
+                &mut up_u as *mut _ as *mut c_void,
+                &mut layer_u as *mut _ as *mut c_void,
+                &mut n_ctx_u as *mut _ as *mut c_void,
+                &mut nh_u as *mut _ as *mut c_void,
+                &mut nkvh_u as *mut _ as *mut c_void,
+                &mut hd_u as *mut _ as *mut c_void,
+                &mut kv_ty_u as *mut _ as *mut c_void,
+                &mut grp_u as *mut _ as *mut c_void,
+                &mut sc as *mut _ as *mut c_void,
+            ];
+            // SAFETY: Args match `acme_flash_attn_decode`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.mods.flash_attn_decode,
+                    (self.cfg.n_heads as u32, 1, 1),
+                    (32, 1, 1),
+                    &mut params,
+                    "acme_flash_attn_decode",
+                )?;
+            }
+        } else {
+            let mut q_p = self.q_buf.ptr();
+            let mut kc_p = self.kv.k_buf.ptr();
+            let mut vc_p = self.kv.v_buf.ptr();
+            let mut ks_p = self.kv.k_scales.ptr();
+            let mut vs_p = self.kv.v_scales.ptr();
+            let mut out_p = self.attn_buf.ptr();
+            let mut layer_u = layer as u32;
+            let mut n_ctx_u = self.kv.n_ctx as u32;
+            let mut nh_u = self.cfg.n_heads as u32;
+            let mut nkvh_u = self.cfg.n_kv_heads as u32;
+            let mut hd_u = self.cfg.head_dim as u32;
+            let mut kv_ty_u = kv_ty;
+            let mut grp_u = self.kv.q8_group_size as u32;
+            let mut sp_u = start_pos as u32;
+            let mut b_u = batch as u32;
+            let mut sc = scale;
+            let mut params: [*mut c_void; 16] = [
+                &mut q_p as *mut _ as *mut c_void,
+                &mut kc_p as *mut _ as *mut c_void,
+                &mut vc_p as *mut _ as *mut c_void,
+                &mut ks_p as *mut _ as *mut c_void,
+                &mut vs_p as *mut _ as *mut c_void,
+                &mut out_p as *mut _ as *mut c_void,
+                &mut layer_u as *mut _ as *mut c_void,
+                &mut n_ctx_u as *mut _ as *mut c_void,
+                &mut nh_u as *mut _ as *mut c_void,
+                &mut nkvh_u as *mut _ as *mut c_void,
+                &mut hd_u as *mut _ as *mut c_void,
+                &mut kv_ty_u as *mut _ as *mut c_void,
+                &mut grp_u as *mut _ as *mut c_void,
+                &mut sp_u as *mut _ as *mut c_void,
+                &mut b_u as *mut _ as *mut c_void,
+                &mut sc as *mut _ as *mut c_void,
+            ];
+            // SAFETY: Args match `acme_flash_attn_prefill`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.mods.flash_attn_prefill,
+                    (self.cfg.n_heads as u32, batch as u32, 1),
+                    (32, 1, 1),
+                    &mut params,
+                    "acme_flash_attn_prefill",
+                )?;
+            }
+        }
+
+        if batch <= 9 && !matches!(lw.attn_out.ty, GgmlType::F16 | GgmlType::F32) {
+            self.launch_quantize_q8_1(&self.attn_buf, batch * self.cfg.q_width())?;
+        }
+        self.launch_linear(&lw.attn_out, &self.attn_buf, &self.proj_buf, batch, false)?;
+        self.launch_add_inplace(&self.x_buf, &self.proj_buf, batch * d)?;
+
+        let post_attn = if trace_out.is_some() {
+            let mut b = vec![0u8; d * 4];
+            let last_off = (batch - 1) * d * 4;
+            self.x_buf.download_bytes(&self.stream, last_off, &mut b)?;
+            self.stream.sync()?;
+            let mut v = vec![0.0f32; d];
+            bytes_to_f32_slice(&b, &mut v)?;
+            Some(v)
+        } else {
+            None
+        };
+
+        let need_f32_ffn = batch >= 10
+            || matches!(lw.ffn_gate.ty, GgmlType::F16 | GgmlType::F32)
+            || matches!(lw.ffn_up.ty, GgmlType::F16 | GgmlType::F32);
+        self.launch_rmsnorm_q8_1(&self.x_buf, &lw.ffn_norm, &self.h_buf, batch, need_f32_ffn)?;
+        self.launch_linear(&lw.ffn_gate, &self.h_buf, &self.gate_buf, batch, false)?;
+        self.launch_linear(&lw.ffn_up, &self.h_buf, &self.up_buf, batch, false)?;
+        let down_f32 = batch >= 10 || matches!(lw.ffn_down.ty, GgmlType::F16 | GgmlType::F32);
+        let down_q8 = batch <= 9 && !matches!(lw.ffn_down.ty, GgmlType::F16 | GgmlType::F32);
+        self.launch_swiglu(batch, down_f32, down_q8)?;
+        self.launch_linear(&lw.ffn_down, &self.act_buf, &self.x_buf, batch, true)?;
+
+        if let (Some(taps), Some(ref tap_buf)) = (tap_layers, &self.tap_buf) {
+            for (slot, &tl) in taps.iter().enumerate() {
+                if tl == layer {
+                    let mut src_p = self.x_buf.ptr();
+                    let mut tb_p = tap_buf.ptr();
+                    let mut slot_u = slot as u32;
+                    let mut mb_u = self.tap_max_batch as u32;
+                    let mut b_u = batch as u32;
+                    let mut d_u = d as u32;
+                    let mut params: [*mut c_void; 6] = [
+                        &mut src_p as *mut _ as *mut c_void,
+                        &mut tb_p as *mut _ as *mut c_void,
+                        &mut slot_u as *mut _ as *mut c_void,
+                        &mut mb_u as *mut _ as *mut c_void,
+                        &mut b_u as *mut _ as *mut c_void,
+                        &mut d_u as *mut _ as *mut c_void,
+                    ];
+                    let gx = ((batch * d) as u32).div_ceil(256).max(1);
+                    // SAFETY: Args match `acme_copy_tap_feature`.
+                    unsafe {
+                        launch_kernel(
+                            &self.stream,
+                            self.mods.copy_tap_feature,
+                            (gx, 1, 1),
+                            (256, 1, 1),
+                            &mut params,
+                            "acme_copy_tap_feature",
+                        )?;
+                    }
+                }
+            }
+        }
+
+        if let Some(traces) = trace_out.as_mut() {
+            let mut b = vec![0u8; d * 4];
+            let last_off = (batch - 1) * d * 4;
+            self.x_buf.download_bytes(&self.stream, last_off, &mut b)?;
+            self.stream.sync()?;
+            let mut post_ffn = vec![0.0f32; d];
+            bytes_to_f32_slice(&b, &mut post_ffn)?;
+            traces.push(LayerTrace {
+                layer,
+                post_attn: post_attn.unwrap_or_default(),
+                post_ffn,
+            });
+        }
+        Ok(())
+    }
+
+    fn launch_lm_head(&self, batch: usize) -> Result<()> {
+        let norm = self.output_norm.as_ref().ok_or_else(|| {
+            AppError::Gpu("CUDA session thiếu output_norm (cần --gpu-offload all)".into())
+        })?;
+        let head = self.output.as_ref().ok_or_else(|| {
+            AppError::Gpu("CUDA session thiếu output lm_head (cần --gpu-offload all)".into())
+        })?;
+        let need_f32 = batch >= 10 || matches!(head.ty, GgmlType::F16 | GgmlType::F32);
+        self.launch_rmsnorm_q8_1(&self.x_buf, norm, &self.h_buf, batch, need_f32)?;
+        self.launch_linear(head, &self.h_buf, &self.logits_buf, batch, false)
+    }
+
+    fn launch_topk(&self, top_k: usize, use_mask: bool) -> Result<()> {
+        let k = top_k.clamp(1, GPU_TOPK_MAX);
+        let vocab = self.cfg.vocab;
+        let num_wgs = (vocab.div_ceil(256 * 16)).clamp(1, GPU_ARGMAX_MAX_WGS) as u32;
+        let mut l_p = self.logits_buf.ptr();
+        let mut m_p = self.grammar_mask_buf.ptr();
+        let mut pi_p = self.part_idx.ptr();
+        let mut pv_p = self.part_val.ptr();
+        let mut v_u = vocab as u32;
+        let mut k_u = k as u32;
+        let mut um_u = u32::from(use_mask);
+        let mut p1: [*mut c_void; 7] = [
+            &mut l_p as *mut _ as *mut c_void,
+            &mut m_p as *mut _ as *mut c_void,
+            &mut pi_p as *mut _ as *mut c_void,
+            &mut pv_p as *mut _ as *mut c_void,
+            &mut v_u as *mut _ as *mut c_void,
+            &mut k_u as *mut _ as *mut c_void,
+            &mut um_u as *mut _ as *mut c_void,
+        ];
+        // SAFETY: Args match `acme_argmax_topk_pass1`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.mods.argmax_topk_pass1,
+                (num_wgs, 1, 1),
+                (256, 1, 1),
+                &mut p1,
+                "acme_argmax_topk_pass1",
+            )?;
+        }
+        let mut oi_p = self.out_idx.ptr();
+        let mut ov_p = self.out_val.ptr();
+        let mut nw_u = num_wgs;
+        let mut p2: [*mut c_void; 6] = [
+            &mut pi_p as *mut _ as *mut c_void,
+            &mut pv_p as *mut _ as *mut c_void,
+            &mut oi_p as *mut _ as *mut c_void,
+            &mut ov_p as *mut _ as *mut c_void,
+            &mut nw_u as *mut _ as *mut c_void,
+            &mut k_u as *mut _ as *mut c_void,
+        ];
+        // SAFETY: Args match `acme_argmax_topk_pass2`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.mods.argmax_topk_pass2,
+                (1, 1, 1),
+                (256, 1, 1),
+                &mut p2,
+                "acme_argmax_topk_pass2",
+            )
+        }
+    }
+
+    fn run_forward_internal(
+        &self,
+        start_pos: usize,
+        batch: usize,
+        compute_lm_head: bool,
+        use_dev_meta: bool,
+        tap_layers: Option<[usize; 3]>,
+        mut trace_out: Option<&mut Vec<LayerTrace>>,
+    ) -> Result<()> {
+        for layer in 0..self.n_gpu_layers {
+            self.launch_layer(
+                layer,
+                start_pos,
+                batch,
+                use_dev_meta,
+                tap_layers,
+                trace_out.as_deref_mut(),
+            )?;
+        }
+        if compute_lm_head {
+            self.launch_lm_head(batch)?;
+        }
+        Ok(())
+    }
+
+    fn update_graph_meta(&self, token: u32, pos: usize) -> Result<()> {
+        let mut buf = [0u8; 8];
+        buf[0..4].copy_from_slice(&token.to_le_bytes());
+        buf[4..8].copy_from_slice(&(pos as u32).to_le_bytes());
+        self.graph_meta_dev.upload_bytes(&self.stream, 0, &buf)
+    }
+
+    pub fn shift_kv_if_full(&mut self, current_len: usize) -> Result<usize> {
+        self.kv.shift_if_full(
+            &self.stream,
+            &self.mods,
+            &self.cfg,
+            self.rope_layout,
+            current_len,
+        )
+    }
+
+    pub fn run_forward_chunk(
+        &mut self,
+        x_in: &[f32],
+        start_pos: usize,
+        batch: usize,
+        compute_lm_head: bool,
+    ) -> Result<()> {
+        f32_slice_to_bytes(x_in, &mut self.host_bytes);
+        self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
+        self.run_forward_internal(start_pos, batch, compute_lm_head, false, None, None)?;
+        self.kv.kv_len = self.kv.kv_len.max(start_pos + batch);
+        self.stream.sync()
+    }
+
+    pub fn run_forward_tokens_chunk(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        compute_lm_head: bool,
+    ) -> Result<()> {
+        let batch = tokens.len();
+        u32_slice_to_bytes(tokens, &mut self.tok_bytes);
+        self.tokens_dev
+            .upload_bytes(&self.stream, 0, &self.tok_bytes)?;
+        self.launch_embed(true, 0, batch, self.tokens_dev.ptr())?;
+        self.run_forward_internal(start_pos, batch, compute_lm_head, false, None, None)?;
+        self.kv.kv_len = self.kv.kv_len.max(start_pos + batch);
+        self.stream.sync()
+    }
+
+    pub fn step_gpu(&mut self, embd_row: &[f32], pos: usize, out_logits: &mut [f32]) -> Result<()> {
+        f32_slice_to_bytes(embd_row, &mut self.host_bytes);
+        self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
+        self.run_forward_internal(pos, 1, true, false, None, None)?;
+        self.host_bytes.resize(self.cfg.vocab * 4, 0);
+        self.logits_buf
+            .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
+        self.stream.sync()?;
+        self.kv.kv_len = pos + 1;
+        bytes_to_f32_slice(&self.host_bytes, out_logits)
+    }
+
+    pub fn step_token_gpu(&mut self, token: u32, pos: usize, out_logits: &mut [f32]) -> Result<()> {
+        self.update_graph_meta(token, pos)?;
+        if self.graphs_enabled {
+            if self.graph_full_logits.is_none() {
+                self.stream.begin_capture()?;
+                self.launch_embed(true, 0, 1, self.graph_meta_dev.ptr())?;
+                self.run_forward_internal(0, 1, true, true, None, None)?;
+                let exec = self.stream.end_capture_instantiate()?;
+                self.graph_full_logits = Some(exec);
+            }
+            if let Some(ref exec) = self.graph_full_logits {
+                self.stream.launch_graph(exec)?;
+            }
+        } else {
+            self.launch_embed(true, 0, 1, self.graph_meta_dev.ptr())?;
+            self.run_forward_internal(0, 1, true, true, None, None)?;
+        }
+        self.host_bytes.resize(self.cfg.vocab * 4, 0);
+        self.logits_buf
+            .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
+        self.stream.sync()?;
+        self.kv.kv_len = pos + 1;
+        bytes_to_f32_slice(&self.host_bytes, out_logits)
+    }
+
+    fn read_topk_candidates(&mut self, k: usize, out_cands: &mut Vec<(u32, f32)>) -> Result<()> {
+        self.out_idx
+            .download_bytes(&self.stream, 0, &mut self.cand_idx_bytes[..k * 4])?;
+        self.out_val
+            .download_bytes(&self.stream, 0, &mut self.cand_val_bytes[..k * 4])?;
+        self.stream.sync()?;
+        out_cands.clear();
+        for i in 0..k {
+            let idx = u32::from_le_bytes([
+                self.cand_idx_bytes[i * 4],
+                self.cand_idx_bytes[i * 4 + 1],
+                self.cand_idx_bytes[i * 4 + 2],
+                self.cand_idx_bytes[i * 4 + 3],
+            ]);
+            let val = f32::from_le_bytes([
+                self.cand_val_bytes[i * 4],
+                self.cand_val_bytes[i * 4 + 1],
+                self.cand_val_bytes[i * 4 + 2],
+                self.cand_val_bytes[i * 4 + 3],
+            ]);
+            out_cands.push((idx, val));
+        }
+        Ok(())
+    }
+
+    fn upload_mask(&mut self, mask: &[u64]) -> Result<()> {
+        self.mask_bytes.clear();
+        self.mask_bytes.reserve(mask.len() * 8);
+        for &w in mask {
+            self.mask_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        self.grammar_mask_buf
+            .upload_bytes(&self.stream, 0, &self.mask_bytes)
+    }
+
+    pub fn step_gpu_topk(
+        &mut self,
+        embd_row: &[f32],
+        pos: usize,
+        top_k: usize,
+        mask: Option<&[u64]>,
+        out_cands: &mut Vec<(u32, f32)>,
+    ) -> Result<()> {
+        let k = top_k.clamp(1, GPU_TOPK_MAX);
+        if let Some(m) = mask {
+            self.upload_mask(m)?;
+        }
+        f32_slice_to_bytes(embd_row, &mut self.host_bytes);
+        self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
+        self.run_forward_internal(pos, 1, true, false, None, None)?;
+        self.launch_topk(k, mask.is_some())?;
+        self.kv.kv_len = pos + 1;
+        self.read_topk_candidates(k, out_cands)
+    }
+
+    pub fn step_token_gpu_topk(
+        &mut self,
+        token: u32,
+        pos: usize,
+        top_k: usize,
+        mask: Option<&[u64]>,
+        out_cands: &mut Vec<(u32, f32)>,
+    ) -> Result<()> {
+        let k = top_k.clamp(1, GPU_TOPK_MAX);
+        if let Some(m) = mask {
+            self.upload_mask(m)?;
+        }
+        self.update_graph_meta(token, pos)?;
+        if self.graphs_enabled && mask.is_none() {
+            let need_capture = !matches!(self.graph_topk_nomask, Some((ck, _)) if ck == k);
+            if need_capture {
+                self.stream.begin_capture()?;
+                self.launch_embed(true, 0, 1, self.graph_meta_dev.ptr())?;
+                self.run_forward_internal(0, 1, true, true, None, None)?;
+                self.launch_topk(k, false)?;
+                let exec = self.stream.end_capture_instantiate()?;
+                self.graph_topk_nomask = Some((k, exec));
+            }
+            if let Some((_, ref exec)) = self.graph_topk_nomask {
+                self.stream.launch_graph(exec)?;
+            }
+        } else {
+            self.launch_embed(true, 0, 1, self.graph_meta_dev.ptr())?;
+            self.run_forward_internal(0, 1, true, true, None, None)?;
+            self.launch_topk(k, mask.is_some())?;
+        }
+        self.kv.kv_len = pos + 1;
+        self.read_topk_candidates(k, out_cands)
+    }
+
+    pub fn prefill_and_read_logits(
+        &mut self,
+        x_in: &[f32],
+        start_pos: usize,
+        batch: usize,
+        out_logits: &mut [f32],
+    ) -> Result<()> {
+        f32_slice_to_bytes(x_in, &mut self.host_bytes);
+        self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
+        self.run_forward_internal(start_pos, batch, true, false, None, None)?;
+        let last_off = (batch - 1) * self.cfg.vocab * 4;
+        self.host_bytes.resize(self.cfg.vocab * 4, 0);
+        self.logits_buf
+            .download_bytes(&self.stream, last_off, &mut self.host_bytes)?;
+        self.stream.sync()?;
+        self.kv.kv_len = start_pos + batch;
+        bytes_to_f32_slice(&self.host_bytes, out_logits)
+    }
+
+    pub fn prefill_tokens_and_read_logits(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        out_logits: &mut [f32],
+    ) -> Result<()> {
+        let batch = tokens.len();
+        u32_slice_to_bytes(tokens, &mut self.tok_bytes);
+        self.tokens_dev
+            .upload_bytes(&self.stream, 0, &self.tok_bytes)?;
+        self.launch_embed(true, 0, batch, self.tokens_dev.ptr())?;
+        self.run_forward_internal(start_pos, batch, true, false, None, None)?;
+        let last_off = (batch - 1) * self.cfg.vocab * 4;
+        self.host_bytes.resize(self.cfg.vocab * 4, 0);
+        self.logits_buf
+            .download_bytes(&self.stream, last_off, &mut self.host_bytes)?;
+        self.stream.sync()?;
+        self.kv.kv_len = start_pos + batch;
+        bytes_to_f32_slice(&self.host_bytes, out_logits)
+    }
+
+    pub fn verify_tokens_batch(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        out_logits: &mut [f32],
+    ) -> Result<()> {
+        let batch = tokens.len();
+        u32_slice_to_bytes(tokens, &mut self.tok_bytes);
+        self.tokens_dev
+            .upload_bytes(&self.stream, 0, &self.tok_bytes)?;
+        self.launch_embed(true, 0, batch, self.tokens_dev.ptr())?;
+        self.run_forward_internal(start_pos, batch, true, false, None, None)?;
+        let n_bytes = batch * self.cfg.vocab * 4;
+        self.host_bytes.resize(n_bytes, 0);
+        self.logits_buf
+            .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
+        self.stream.sync()?;
+        self.kv.kv_len = start_pos + batch;
+        bytes_to_f32_slice(&self.host_bytes, out_logits)
+    }
+
+    pub fn verify_embd_batch(
+        &mut self,
+        x_in: &[f32],
+        start_pos: usize,
+        batch: usize,
+        out_logits: &mut [f32],
+    ) -> Result<()> {
+        f32_slice_to_bytes(x_in, &mut self.host_bytes);
+        self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
+        self.run_forward_internal(start_pos, batch, true, false, None, None)?;
+        let n_bytes = batch * self.cfg.vocab * 4;
+        self.host_bytes.resize(n_bytes, 0);
+        self.logits_buf
+            .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
+        self.stream.sync()?;
+        self.kv.kv_len = start_pos + batch;
+        bytes_to_f32_slice(&self.host_bytes, out_logits)
+    }
+
+    fn download_tap_features(&mut self, batch: usize, out_feats: &mut [f32]) -> Result<()> {
+        let Some(ref tap_buf) = self.tap_buf else {
+            return Ok(());
+        };
+        let d = self.cfg.d_model;
+        let slot_stride_bytes = self.tap_max_batch * d * 4;
+        let row_bytes = batch * d * 4;
+        self.host_bytes.resize(row_bytes, 0);
+        for slot in 0..3 {
+            tap_buf.download_bytes(&self.stream, slot * slot_stride_bytes, &mut self.host_bytes)?;
+            self.stream.sync()?;
+            bytes_to_f32_slice(
+                &self.host_bytes,
+                &mut out_feats[slot * batch * d..(slot + 1) * batch * d],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_batch_argmax(&mut self, batch: usize, out_argmax: &mut [u32]) -> Result<()> {
+        let mut l_p = self.logits_buf.ptr();
+        let mut o_p = self.batch_argmax_buf.ptr();
+        let mut v_u = self.cfg.vocab as u32;
+        let mut b_u = batch as u32;
+        let mut params: [*mut c_void; 4] = [
+            &mut l_p as *mut _ as *mut c_void,
+            &mut o_p as *mut _ as *mut c_void,
+            &mut v_u as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+        ];
+        // SAFETY: Args match `acme_batch_argmax`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.mods.batch_argmax,
+                (batch as u32, 1, 1),
+                (256, 1, 1),
+                &mut params,
+                "acme_batch_argmax",
+            )?;
+        }
+        self.batch_argmax_buf.download_bytes(
+            &self.stream,
+            0,
+            &mut self.batch_argmax_bytes[..batch * 4],
+        )?;
+        self.stream.sync()?;
+        for (i, slot) in out_argmax.iter_mut().take(batch).enumerate() {
+            *slot = u32::from_le_bytes([
+                self.batch_argmax_bytes[i * 4],
+                self.batch_argmax_bytes[i * 4 + 1],
+                self.batch_argmax_bytes[i * 4 + 2],
+                self.batch_argmax_bytes[i * 4 + 3],
+            ]);
+        }
+        Ok(())
+    }
+
+    pub fn verify_tokens_batch_argmax_with_features(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        tap_layers: [usize; 3],
+        out_argmax: &mut [u32],
+        out_feats: Option<&mut [f32]>,
+    ) -> Result<()> {
+        let batch = tokens.len();
+        self.ensure_tap_buf(batch)?;
+        u32_slice_to_bytes(tokens, &mut self.tok_bytes);
+        self.tokens_dev
+            .upload_bytes(&self.stream, 0, &self.tok_bytes)?;
+        self.launch_embed(true, 0, batch, self.tokens_dev.ptr())?;
+        self.run_forward_internal(start_pos, batch, true, false, Some(tap_layers), None)?;
+        self.kv.kv_len = start_pos + batch;
+        self.run_batch_argmax(batch, out_argmax)?;
+        if let Some(feats) = out_feats {
+            self.download_tap_features(batch, feats)?;
+        }
+        Ok(())
+    }
+
+    pub fn verify_embd_batch_argmax_with_features(
+        &mut self,
+        x_in: &[f32],
+        start_pos: usize,
+        batch: usize,
+        tap_layers: [usize; 3],
+        out_argmax: &mut [u32],
+        out_feats: Option<&mut [f32]>,
+    ) -> Result<()> {
+        self.ensure_tap_buf(batch)?;
+        f32_slice_to_bytes(x_in, &mut self.host_bytes);
+        self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
+        self.run_forward_internal(start_pos, batch, true, false, Some(tap_layers), None)?;
+        self.kv.kv_len = start_pos + batch;
+        self.run_batch_argmax(batch, out_argmax)?;
+        if let Some(feats) = out_feats {
+            self.download_tap_features(batch, feats)?;
+        }
+        Ok(())
+    }
+
+    pub fn prefill_tokens_with_features(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        tap_layers: [usize; 3],
+        out_logits: &mut [f32],
+        out_feats: &mut [f32],
+    ) -> Result<()> {
+        let batch = tokens.len();
+        self.ensure_tap_buf(batch)?;
+        u32_slice_to_bytes(tokens, &mut self.tok_bytes);
+        self.tokens_dev
+            .upload_bytes(&self.stream, 0, &self.tok_bytes)?;
+        self.launch_embed(true, 0, batch, self.tokens_dev.ptr())?;
+        self.run_forward_internal(start_pos, batch, true, false, Some(tap_layers), None)?;
+        let last_off = (batch - 1) * self.cfg.vocab * 4;
+        self.host_bytes.resize(self.cfg.vocab * 4, 0);
+        self.logits_buf
+            .download_bytes(&self.stream, last_off, &mut self.host_bytes)?;
+        self.stream.sync()?;
+        self.kv.kv_len = start_pos + batch;
+        bytes_to_f32_slice(&self.host_bytes, out_logits)?;
+        self.download_tap_features(batch, out_feats)
+    }
+
+    pub fn prefill_embd_with_features(
+        &mut self,
+        x_in: &[f32],
+        start_pos: usize,
+        batch: usize,
+        tap_layers: [usize; 3],
+        out_logits: &mut [f32],
+        out_feats: &mut [f32],
+    ) -> Result<()> {
+        self.ensure_tap_buf(batch)?;
+        f32_slice_to_bytes(x_in, &mut self.host_bytes);
+        self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
+        self.run_forward_internal(start_pos, batch, true, false, Some(tap_layers), None)?;
+        let last_off = (batch - 1) * self.cfg.vocab * 4;
+        self.host_bytes.resize(self.cfg.vocab * 4, 0);
+        self.logits_buf
+            .download_bytes(&self.stream, last_off, &mut self.host_bytes)?;
+        self.stream.sync()?;
+        self.kv.kv_len = start_pos + batch;
+        bytes_to_f32_slice(&self.host_bytes, out_logits)?;
+        self.download_tap_features(batch, out_feats)
+    }
+
+    pub fn verify_tokens_batch_with_features(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        tap_layers: [usize; 3],
+        out_logits: &mut [f32],
+        out_feats: &mut [f32],
+    ) -> Result<()> {
+        let batch = tokens.len();
+        self.ensure_tap_buf(batch)?;
+        u32_slice_to_bytes(tokens, &mut self.tok_bytes);
+        self.tokens_dev
+            .upload_bytes(&self.stream, 0, &self.tok_bytes)?;
+        self.launch_embed(true, 0, batch, self.tokens_dev.ptr())?;
+        self.run_forward_internal(start_pos, batch, true, false, Some(tap_layers), None)?;
+        let n_bytes = batch * self.cfg.vocab * 4;
+        self.host_bytes.resize(n_bytes, 0);
+        self.logits_buf
+            .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
+        self.stream.sync()?;
+        self.kv.kv_len = start_pos + batch;
+        bytes_to_f32_slice(&self.host_bytes, out_logits)?;
+        self.download_tap_features(batch, out_feats)
+    }
+
+    pub fn verify_embd_batch_with_features(
+        &mut self,
+        x_in: &[f32],
+        start_pos: usize,
+        batch: usize,
+        tap_layers: [usize; 3],
+        out_logits: &mut [f32],
+        out_feats: &mut [f32],
+    ) -> Result<()> {
+        self.ensure_tap_buf(batch)?;
+        f32_slice_to_bytes(x_in, &mut self.host_bytes);
+        self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
+        self.run_forward_internal(start_pos, batch, true, false, Some(tap_layers), None)?;
+        let n_bytes = batch * self.cfg.vocab * 4;
+        self.host_bytes.resize(n_bytes, 0);
+        self.logits_buf
+            .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
+        self.stream.sync()?;
+        self.kv.kv_len = start_pos + batch;
+        bytes_to_f32_slice(&self.host_bytes, out_logits)?;
+        self.download_tap_features(batch, out_feats)
+    }
+
+    pub fn init_eagle_draft(
+        &mut self,
+        weights: &Eagle3Weights,
+        max_ctx: usize,
+        quant: EagleGpuQuant,
+    ) -> Result<()> {
+        self.ensure_tap_buf(self.max_batch)?;
+        let draft = CudaEagleDraft::from_weights(
+            &self.ctx,
+            &self.stream,
+            weights,
+            &self.cfg,
+            max_ctx,
+            self.rope_layout,
+            quant,
+        )?;
+        self.eagle_draft = Some(draft);
+        Ok(())
+    }
+
+    pub fn eagle_draft_pos(&self) -> usize {
+        self.eagle_draft.as_ref().map_or(0, |d| d.kv_pos)
+    }
+
+    pub fn eagle_draft_reset(&mut self) {
+        if let Some(d) = self.eagle_draft.as_mut() {
+            d.reset();
+        }
+    }
+
+    pub fn eagle_draft_truncate(&mut self, new_len: usize) -> Result<()> {
+        if let Some(d) = self.eagle_draft.as_mut() {
+            d.truncate(new_len)?;
+        }
+        Ok(())
+    }
+
+    pub fn eagle_draft_needs_cpu_embed(&self) -> bool {
+        false
+    }
+
+    pub fn eagle_draft_step_token(
+        &mut self,
+        feat: EagleGpuFeatSource<'_>,
+        tok: u32,
+        _embd_if_untied: Option<&[f32]>,
+        out: EagleGpuStepOut<'_>,
+    ) -> Result<()> {
+        let draft = self
+            .eagle_draft
+            .as_mut()
+            .ok_or_else(|| AppError::Gpu("CUDA EAGLE-3 draft chưa được khởi tạo".into()))?;
+        draft.step_token(
+            &self.stream,
+            &self.mods,
+            &self.token_embd.buf,
+            self.token_embd.ty,
+            self.token_embd.row_bytes,
+            self.tap_buf.as_ref(),
+            self.tap_max_batch,
+            feat,
+            tok,
+            out,
+        )
+    }
+
+    pub fn trace_step_gpu(
+        &mut self,
+        embd_row: &[f32],
+        pos: usize,
+        backend_label: &str,
+    ) -> Result<ForwardTrace> {
+        f32_slice_to_bytes(embd_row, &mut self.host_bytes);
+        self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
+        let mut layers = Vec::with_capacity(self.n_gpu_layers);
+        self.run_forward_internal(pos, 1, true, false, None, Some(&mut layers))?;
+        self.host_bytes.resize(self.cfg.vocab * 4, 0);
+        self.logits_buf
+            .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
+        self.stream.sync()?;
+        self.kv.kv_len = pos + 1;
+        let mut logits = vec![0.0f32; self.cfg.vocab];
+        bytes_to_f32_slice(&self.host_bytes, &mut logits)?;
+        Ok(ForwardTrace {
+            embed: embd_row.to_vec(),
+            layers,
+            logits,
+            backend_label: backend_label.to_string(),
+        })
+    }
+
+    pub fn trace_step_token_gpu(
+        &mut self,
+        token: u32,
+        pos: usize,
+        backend_label: &str,
+    ) -> Result<ForwardTrace> {
+        self.launch_embed(false, token, 1, 0)?;
+        let mut eb = vec![0u8; self.cfg.d_model * 4];
+        self.x_buf.download_bytes(&self.stream, 0, &mut eb)?;
+        self.stream.sync()?;
+        let mut embed = vec![0.0f32; self.cfg.d_model];
+        bytes_to_f32_slice(&eb, &mut embed)?;
+        let mut layers = Vec::with_capacity(self.n_gpu_layers);
+        self.run_forward_internal(pos, 1, true, false, None, Some(&mut layers))?;
+        self.host_bytes.resize(self.cfg.vocab * 4, 0);
+        self.logits_buf
+            .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
+        self.stream.sync()?;
+        self.kv.kv_len = pos + 1;
+        let mut logits = vec![0.0f32; self.cfg.vocab];
+        bytes_to_f32_slice(&self.host_bytes, &mut logits)?;
+        Ok(ForwardTrace {
+            embed,
+            layers,
+            logits,
+            backend_label: backend_label.to_string(),
+        })
+    }
+
+    pub fn trace_prefill_gpu(
+        &mut self,
+        x_in: &[f32],
+        start_pos: usize,
+        backend_label: &str,
+    ) -> Result<ForwardTrace> {
+        let d = self.cfg.d_model;
+        let batch = x_in.len() / d;
+        f32_slice_to_bytes(x_in, &mut self.host_bytes);
+        self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
+        let mut layers = Vec::with_capacity(self.n_gpu_layers);
+        self.run_forward_internal(start_pos, batch, true, false, None, Some(&mut layers))?;
+        let last_off = (batch - 1) * self.cfg.vocab * 4;
+        self.host_bytes.resize(self.cfg.vocab * 4, 0);
+        self.logits_buf
+            .download_bytes(&self.stream, last_off, &mut self.host_bytes)?;
+        self.stream.sync()?;
+        self.kv.kv_len = start_pos + batch;
+        let mut logits = vec![0.0f32; self.cfg.vocab];
+        bytes_to_f32_slice(&self.host_bytes, &mut logits)?;
+        let embed = x_in[(batch - 1) * d..batch * d].to_vec();
+        Ok(ForwardTrace {
+            embed,
+            layers,
+            logits,
+            backend_label: backend_label.to_string(),
+        })
+    }
+
+    pub fn trace_prefill_tokens_gpu(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        backend_label: &str,
+    ) -> Result<ForwardTrace> {
+        let batch = tokens.len();
+        let d = self.cfg.d_model;
+        u32_slice_to_bytes(tokens, &mut self.tok_bytes);
+        self.tokens_dev
+            .upload_bytes(&self.stream, 0, &self.tok_bytes)?;
+        self.launch_embed(true, 0, batch, self.tokens_dev.ptr())?;
+        let mut eb = vec![0u8; d * 4];
+        self.x_buf
+            .download_bytes(&self.stream, (batch - 1) * d * 4, &mut eb)?;
+        self.stream.sync()?;
+        let mut embed = vec![0.0f32; d];
+        bytes_to_f32_slice(&eb, &mut embed)?;
+        let mut layers = Vec::with_capacity(self.n_gpu_layers);
+        self.run_forward_internal(start_pos, batch, true, false, None, Some(&mut layers))?;
+        let last_off = (batch - 1) * self.cfg.vocab * 4;
+        self.host_bytes.resize(self.cfg.vocab * 4, 0);
+        self.logits_buf
+            .download_bytes(&self.stream, last_off, &mut self.host_bytes)?;
+        self.stream.sync()?;
+        self.kv.kv_len = start_pos + batch;
+        let mut logits = vec![0.0f32; self.cfg.vocab];
+        bytes_to_f32_slice(&self.host_bytes, &mut logits)?;
+        Ok(ForwardTrace {
+            embed,
+            layers,
+            logits,
+            backend_label: backend_label.to_string(),
+        })
+    }
+
+    pub fn download_kv_range(
+        &mut self,
+        cpu_kv: &mut KvCache,
+        start_pos: usize,
+        count: usize,
+    ) -> Result<()> {
+        self.kv
+            .download_kv_range(&self.stream, cpu_kv, start_pos, count)
+    }
+
+    pub fn upload_kv_range(
+        &mut self,
+        cpu_kv: &KvCache,
+        start_pos: usize,
+        count: usize,
+    ) -> Result<()> {
+        self.kv
+            .upload_kv_range(&self.stream, cpu_kv, start_pos, count)
+    }
+
+    pub fn read_hidden_range(
+        &mut self,
+        start_tok: usize,
+        count: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let d = self.cfg.d_model;
+        let off = start_tok * d * 4;
+        let len = count * d * 4;
+        self.host_bytes.resize(len, 0);
+        self.x_buf
+            .download_bytes(&self.stream, off, &mut self.host_bytes)?;
+        self.stream.sync()?;
+        bytes_to_f32_slice(&self.host_bytes, out)
+    }
+}
