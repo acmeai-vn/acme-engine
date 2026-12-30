@@ -30,3 +30,7 @@ rustc-ice-*.txt
 models/
 bench/*.json
 bench/*.csv
+
+# Python bytecode
+__pycache__/
+*.pyc
