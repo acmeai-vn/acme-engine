@@ -1,17 +1,18 @@
 #include "common.cuh"
 
 // ---------------------------------------------------------------------------
-// Dot-product helpers for GPU-padded block formats x Q8_1 (40 B / 32 elems)
+// Aligned dot-product helpers for 32-elem GPU-padded block formats x Q8_1
+// Every GPU-padded block is 4-byte aligned (20 B, 36 B, 24 B, 20 B).
 // ---------------------------------------------------------------------------
 
 __device__ __forceinline__ float dot_blk_q4_0_q8_1(const uint8_t* bp, const uint32_t* xq) {
-    const float d_w = acme_f16_bits_to_f32(acme_rd_u16_le(bp));
+    const uint32_t* w32 = reinterpret_cast<const uint32_t*>(bp);
+    const float d_w = acme_f16_bits_to_f32(static_cast<uint16_t>(w32[0] & 0xFFFFu));
     const float d_x = __uint_as_float(xq[0]);
-    const uint8_t* qs = bp + 2u;
     int acc = 0;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const uint32_t w4 = acme_rd_u32_le(qs + k * 4);
+        const uint32_t w4 = __funnelshift_r(w32[k], w32[k + 1], 16u);
         const int lo = acme_pack_i8x4(
             static_cast<int>((w4 >> 0u) & 0x0Fu) - 8,
             static_cast<int>((w4 >> 8u) & 0x0Fu) - 8,
@@ -31,27 +32,27 @@ __device__ __forceinline__ float dot_blk_q4_0_q8_1(const uint8_t* bp, const uint
 }
 
 __device__ __forceinline__ float dot_blk_q8_0_q8_1(const uint8_t* bp, const uint32_t* xq) {
-    const float d_w = acme_f16_bits_to_f32(acme_rd_u16_le(bp));
+    const uint32_t* w32 = reinterpret_cast<const uint32_t*>(bp);
+    const float d_w = acme_f16_bits_to_f32(static_cast<uint16_t>(w32[0] & 0xFFFFu));
     const float d_x = __uint_as_float(xq[0]);
-    const uint8_t* qs = bp + 2u;
     int acc = 0;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        const int w4 = static_cast<int>(acme_rd_u32_le(qs + k * 4));
+        const int w4 = static_cast<int>(__funnelshift_r(w32[k], w32[k + 1], 16u));
         acc = acme_dp4a(w4, static_cast<int>(xq[2 + k]), acc);
     }
     return (d_w * d_x) * static_cast<float>(acc);
 }
 
 __device__ __forceinline__ float dot_blk_q5_0_q8_1(const uint8_t* bp, const uint32_t* xq) {
-    const float d_w = acme_f16_bits_to_f32(acme_rd_u16_le(bp));
+    const uint32_t* w32 = reinterpret_cast<const uint32_t*>(bp);
+    const float d_w = acme_f16_bits_to_f32(static_cast<uint16_t>(w32[0] & 0xFFFFu));
     const float d_x = __uint_as_float(xq[0]);
-    const uint32_t qh = acme_rd_u32_le(bp + 2u);
-    const uint8_t* qs = bp + 6u;
+    const uint32_t qh = __funnelshift_r(w32[0], w32[1], 16u);
     int acc = 0;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const uint32_t w4 = acme_rd_u32_le(qs + k * 4);
+        const uint32_t w4 = __funnelshift_r(w32[1 + k], w32[2 + k], 16u);
         const uint32_t b_lo = static_cast<uint32_t>(k * 4);
         const uint32_t b_hi = b_lo + 16u;
         const int lo = acme_pack_i8x4(
@@ -73,13 +74,13 @@ __device__ __forceinline__ float dot_blk_q5_0_q8_1(const uint8_t* bp, const uint
 }
 
 __device__ __forceinline__ float dot_blk_iq4_nl_q8_1(const uint8_t* bp, const uint32_t* xq) {
-    const float d_w = acme_f16_bits_to_f32(acme_rd_u16_le(bp));
+    const uint32_t* w32 = reinterpret_cast<const uint32_t*>(bp);
+    const float d_w = acme_f16_bits_to_f32(static_cast<uint16_t>(w32[0] & 0xFFFFu));
     const float d_x = __uint_as_float(xq[0]);
-    const uint8_t* qs = bp + 2u;
     int acc = 0;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const uint32_t w4 = acme_rd_u32_le(qs + k * 4);
+        const uint32_t w4 = __funnelshift_r(w32[k], w32[k + 1], 16u);
         const int lo = acme_pack_i8x4(
             ACME_IQ4_LUT[(w4 >> 0u) & 0x0Fu],
             ACME_IQ4_LUT[(w4 >> 8u) & 0x0Fu],
@@ -98,91 +99,153 @@ __device__ __forceinline__ float dot_blk_iq4_nl_q8_1(const uint8_t* bp, const ui
     return (d_w * d_x) * static_cast<float>(acc);
 }
 
-__device__ __forceinline__ float dot_blk_q4_k_q8_1(const uint8_t* bp, const uint32_t* xq_sb) {
-    const float d = acme_f16_bits_to_f32(acme_rd_u16_le(bp));
-    const float dmin = acme_f16_bits_to_f32(acme_rd_u16_le(bp + 2u));
-    const uint8_t* scales = bp + 4u;
-    const uint8_t* qs = bp + 16u;
-    float sum = 0.0f;
-#pragma unroll
-    for (uint32_t pair = 0u; pair < 4u; ++pair) {
+// ---------------------------------------------------------------------------
+// 32/32-lane coalesced Q4_K / Q6_K Decode GEMV (B = 1)
+// All 32 lanes cooperate on each super-block (144 B / 212 B) -> 100% active.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ float q4k_lane_dot_tok(
+    int q_lo,
+    int q_hi,
+    float ds0,
+    float dm0,
+    float ds1,
+    float dm1,
+    const uint32_t* x_sb,
+    uint32_t pair,
+    uint32_t k
+) {
+    const uint32_t* x0 = x_sb + (pair * 2u + 0u) * ACME_Q8_1_WORDS;
+    const uint32_t* x1 = x_sb + (pair * 2u + 1u) * ACME_Q8_1_WORDS;
+    const float dx0 = __uint_as_float(x0[0]);
+    const float dx1 = __uint_as_float(x1[0]);
+    const int i0 = acme_dp4a(q_lo, static_cast<int>(x0[2u + k]), 0);
+    const int i1 = acme_dp4a(q_hi, static_cast<int>(x1[2u + k]), 0);
+    float term = dx0 * ds0 * static_cast<float>(i0)
+               + dx1 * ds1 * static_cast<float>(i1);
+    if (k == 0u) {
+        const int bsum0 = acme_q8_1_bsum_lo(x0[1]) + acme_q8_1_bsum_hi(x0[1]);
+        const int bsum1 = acme_q8_1_bsum_lo(x1[1]) + acme_q8_1_bsum_hi(x1[1]);
+        term -= dx0 * dm0 * static_cast<float>(bsum0);
+        term -= dx1 * dm1 * static_cast<float>(bsum1);
+    }
+    return term;
+}
+
+extern "C" __global__ void acme_matvec_q4_k_dp4a(
+    const uint8_t* w,
+    const uint32_t* x_q8,
+    float* y_out,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    uint32_t accum_y
+) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp;
+    if (row >= out_dim) return;
+    const uint32_t nb = in_dim >> 8u;
+    const uint32_t pair = lane >> 3u;
+    const uint32_t k = lane & 7u;
+    const uint8_t* wr = w + static_cast<size_t>(row) * nb * 144u;
+    float acc = 0.0f;
+    for (uint32_t sb = 0u; sb < nb; ++sb) {
+        const uint32_t* bp32 = reinterpret_cast<const uint32_t*>(wr + static_cast<size_t>(sb) * 144u);
+        const float2 dd = acme_unpack_f16x2(bp32[0]);
+        const uint8_t* scales = reinterpret_cast<const uint8_t*>(bp32 + 1u);
         uint32_t sc0 = 0u, m0 = 0u, sc1 = 0u, m1 = 0u;
         acme_q4k_scale_min(pair * 2u + 0u, scales, &sc0, &m0);
         acme_q4k_scale_min(pair * 2u + 1u, scales, &sc1, &m1);
-        const uint32_t* x0 = xq_sb + (pair * 2u + 0u) * ACME_Q8_1_WORDS;
-        const uint32_t* x1 = xq_sb + (pair * 2u + 1u) * ACME_Q8_1_WORDS;
-        const float dx0 = __uint_as_float(x0[0]);
-        const float dx1 = __uint_as_float(x1[0]);
-        const int bsum0 = acme_q8_1_bsum_lo(x0[1]) + acme_q8_1_bsum_hi(x0[1]);
-        const int bsum1 = acme_q8_1_bsum_lo(x1[1]) + acme_q8_1_bsum_hi(x1[1]);
-        int i0 = 0, i1 = 0;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const uint32_t w4 = acme_rd_u32_le(qs + pair * 32u + k * 4);
-            i0 = acme_dp4a(static_cast<int>(w4 & 0x0F0F0F0Fu), static_cast<int>(x0[2 + k]), i0);
-            i1 = acme_dp4a(static_cast<int>((w4 >> 4u) & 0x0F0F0F0Fu), static_cast<int>(x1[2 + k]), i1);
-        }
-        sum += dx0 * (d * static_cast<float>(sc0) * static_cast<float>(i0)
-                    - dmin * static_cast<float>(m0) * static_cast<float>(bsum0));
-        sum += dx1 * (d * static_cast<float>(sc1) * static_cast<float>(i1)
-                    - dmin * static_cast<float>(m1) * static_cast<float>(bsum1));
+        const uint32_t qs_w = bp32[4u + lane];
+        const int q_lo = static_cast<int>(qs_w & 0x0F0F0F0Fu);
+        const int q_hi = static_cast<int>((qs_w >> 4u) & 0x0F0F0F0Fu);
+        const float ds0 = dd.x * static_cast<float>(sc0);
+        const float dm0 = dd.y * static_cast<float>(m0);
+        const float ds1 = dd.x * static_cast<float>(sc1);
+        const float dm1 = dd.y * static_cast<float>(m1);
+        acc += q4k_lane_dot_tok(q_lo, q_hi, ds0, dm0, ds1, dm1, x_q8 + static_cast<size_t>(sb) * 80u, pair, k);
     }
-    return sum;
+    acc = acme_warp_sum(acc);
+    if (lane == 0u) {
+        if (accum_y != 0u) y_out[row] += acc;
+        else y_out[row] = acc;
+    }
 }
 
-__device__ __forceinline__ float dot_blk_q6_k_q8_1(const uint8_t* bp, const uint32_t* xq_sb) {
-    const uint8_t* ql = bp;
-    const uint8_t* qh = bp + 128u;
-    const int8_t* sc = reinterpret_cast<const int8_t*>(bp + 192u);
-    const float d = acme_f16_bits_to_f32(acme_rd_u16_le(bp + 208u));
-    float sum = 0.0f;
-#pragma unroll
-    for (uint32_t n_half = 0u; n_half < 2u; ++n_half) {
-        const uint8_t* qlp = ql + n_half * 64u;
-        const uint8_t* qhp = qh + n_half * 32u;
-        const int8_t* scp = sc + n_half * 8u;
-        const uint32_t* xbase = xq_sb + n_half * 4u * ACME_Q8_1_WORDS;
-#pragma unroll
-        for (uint32_t quad = 0u; quad < 4u; ++quad) {
-            const uint32_t* xq = xbase + quad * ACME_Q8_1_WORDS;
-            const float dx = __uint_as_float(xq[0]);
-            const uint32_t ql_off = (quad & 1u) * 32u;
-            const uint32_t ql_sh = (quad >= 2u) ? 4u : 0u;
-            const uint32_t qh_sh = quad * 2u;
-            int i_lo = 0, i_hi = 0;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint32_t ql4 = (acme_rd_u32_le(qlp + ql_off + k * 4) >> ql_sh) & 0x0F0F0F0Fu;
-                const uint32_t qh4 = (acme_rd_u32_le(qhp + k * 4) >> qh_sh) & 0x03030303u;
-                const int w4 = acme_pack_i8x4(
-                    static_cast<int>(((ql4 >> 0u) & 0x0Fu) | (((qh4 >> 0u) & 3u) << 4u)) - 32,
-                    static_cast<int>(((ql4 >> 8u) & 0x0Fu) | (((qh4 >> 8u) & 3u) << 4u)) - 32,
-                    static_cast<int>(((ql4 >> 16u) & 0x0Fu) | (((qh4 >> 16u) & 3u) << 4u)) - 32,
-                    static_cast<int>(((ql4 >> 24u) & 0x0Fu) | (((qh4 >> 24u) & 3u) << 4u)) - 32
-                );
-                i_lo = acme_dp4a(w4, static_cast<int>(xq[2 + k]), i_lo);
-            }
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint32_t ql4 = (acme_rd_u32_le(qlp + ql_off + 16 + k * 4) >> ql_sh) & 0x0F0F0F0Fu;
-                const uint32_t qh4 = (acme_rd_u32_le(qhp + 16 + k * 4) >> qh_sh) & 0x03030303u;
-                const int w4 = acme_pack_i8x4(
-                    static_cast<int>(((ql4 >> 0u) & 0x0Fu) | (((qh4 >> 0u) & 3u) << 4u)) - 32,
-                    static_cast<int>(((ql4 >> 8u) & 0x0Fu) | (((qh4 >> 8u) & 3u) << 4u)) - 32,
-                    static_cast<int>(((ql4 >> 16u) & 0x0Fu) | (((qh4 >> 16u) & 3u) << 4u)) - 32,
-                    static_cast<int>(((ql4 >> 24u) & 0x0Fu) | (((qh4 >> 24u) & 3u) << 4u)) - 32
-                );
-                i_hi = acme_dp4a(w4, static_cast<int>(xq[6 + k]), i_hi);
-            }
-            sum += d * dx * (static_cast<float>(scp[quad * 2u + 0u]) * static_cast<float>(i_lo)
-                           + static_cast<float>(scp[quad * 2u + 1u]) * static_cast<float>(i_hi));
-        }
+__device__ __forceinline__ int q6k_pack4(uint32_t ql4, uint32_t qh4) {
+    return acme_pack_i8x4(
+        static_cast<int>(((ql4 >> 0u) & 0x0Fu) | (((qh4 >> 0u) & 3u) << 4u)) - 32,
+        static_cast<int>(((ql4 >> 8u) & 0x0Fu) | (((qh4 >> 8u) & 3u) << 4u)) - 32,
+        static_cast<int>(((ql4 >> 16u) & 0x0Fu) | (((qh4 >> 16u) & 3u) << 4u)) - 32,
+        static_cast<int>(((ql4 >> 24u) & 0x0Fu) | (((qh4 >> 24u) & 3u) << 4u)) - 32
+    );
+}
+
+__device__ __forceinline__ float q6k_lane_dot_tok(
+    int w4_lo,
+    int w4_hi,
+    float d_sc_lo,
+    float d_sc_hi,
+    const uint32_t* x_sb,
+    uint32_t n_half,
+    uint32_t quad,
+    uint32_t k
+) {
+    const uint32_t* xq = x_sb + (n_half * 4u + quad) * ACME_Q8_1_WORDS;
+    const float dx = __uint_as_float(xq[0]);
+    const int i_lo = acme_dp4a(w4_lo, static_cast<int>(xq[2u + k]), 0);
+    const int i_hi = acme_dp4a(w4_hi, static_cast<int>(xq[6u + k]), 0);
+    return dx * (d_sc_lo * static_cast<float>(i_lo) + d_sc_hi * static_cast<float>(i_hi));
+}
+
+extern "C" __global__ void acme_matvec_q6_k_dp4a(
+    const uint8_t* w,
+    const uint32_t* x_q8,
+    float* y_out,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    uint32_t accum_y
+) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp;
+    if (row >= out_dim) return;
+    const uint32_t nb = in_dim >> 8u;
+    const uint32_t n_half = lane >> 4u;
+    const uint32_t quad = (lane >> 2u) & 3u;
+    const uint32_t k = lane & 3u;
+    const uint32_t ql_off_w = n_half * 16u + (quad & 1u) * 8u;
+    const uint32_t ql_sh = (quad >= 2u) ? 4u : 0u;
+    const uint32_t qh_sh = quad * 2u;
+    const uint32_t sc_idx = n_half * 8u + quad * 2u;
+    const uint8_t* wr = w + static_cast<size_t>(row) * nb * 212u;
+    float acc = 0.0f;
+    for (uint32_t sb = 0u; sb < nb; ++sb) {
+        const uint8_t* bp = wr + static_cast<size_t>(sb) * 212u;
+        const uint32_t* bp32 = reinterpret_cast<const uint32_t*>(bp);
+        const uint32_t* ql32 = bp32;
+        const uint32_t* qh32 = bp32 + 32u;
+        const int8_t* sc = reinterpret_cast<const int8_t*>(bp + 192u);
+        const float d = acme_f16_bits_to_f32(static_cast<uint16_t>(bp32[52] & 0xFFFFu));
+        const uint32_t ql_lo = (ql32[ql_off_w + k] >> ql_sh) & 0x0F0F0F0Fu;
+        const uint32_t qh_lo = (qh32[n_half * 8u + k] >> qh_sh) & 0x03030303u;
+        const uint32_t ql_hi = (ql32[ql_off_w + 4u + k] >> ql_sh) & 0x0F0F0F0Fu;
+        const uint32_t qh_hi = (qh32[n_half * 8u + 4u + k] >> qh_sh) & 0x03030303u;
+        const int w4_lo = q6k_pack4(ql_lo, qh_lo);
+        const int w4_hi = q6k_pack4(ql_hi, qh_hi);
+        const float d_sc_lo = d * static_cast<float>(sc[sc_idx + 0u]);
+        const float d_sc_hi = d * static_cast<float>(sc[sc_idx + 1u]);
+        acc += q6k_lane_dot_tok(w4_lo, w4_hi, d_sc_lo, d_sc_hi, x_q8 + static_cast<size_t>(sb) * 80u, n_half, quad, k);
     }
-    return sum;
+    acc = acme_warp_sum(acc);
+    if (lane == 0u) {
+        if (accum_y != 0u) y_out[row] += acc;
+        else y_out[row] = acc;
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Generic macro: Decode GEMV (B = 1, 4 warps/block = 4 rows/block)
+// Generic macro: 32-elem block Decode GEMV (B = 1, 4 warps/block = 4 rows/block)
 // ---------------------------------------------------------------------------
 
 #define DEFINE_MATVEC_Q(NAME, BLK_ELEMS, BLK_BYTES, DOT_FN) \
@@ -213,8 +276,6 @@ extern "C" __global__ void NAME( \
     } \
 }
 
-DEFINE_MATVEC_Q(acme_matvec_q4_k_dp4a, 256u, 144u, dot_blk_q4_k_q8_1)
-DEFINE_MATVEC_Q(acme_matvec_q6_k_dp4a, 256u, 212u, dot_blk_q6_k_q8_1)
 DEFINE_MATVEC_Q(acme_matvec_q4_0_dp4a, 32u, 20u, dot_blk_q4_0_q8_1)
 DEFINE_MATVEC_Q(acme_matvec_q8_0_dp4a, 32u, 36u, dot_blk_q8_0_q8_1)
 DEFINE_MATVEC_Q(acme_matvec_q5_0_dp4a, 32u, 24u, dot_blk_q5_0_q8_1)
@@ -234,8 +295,19 @@ extern "C" __global__ void acme_matvec_f16(
     if (row >= out_dim) return;
     const uint16_t* wr = w + static_cast<size_t>(row) * in_dim;
     float acc = 0.0f;
-    for (uint32_t c = lane; c < in_dim; c += 32u) {
-        acc += acme_f16_bits_to_f32(wr[c]) * x[c];
+    if ((in_dim & 1u) == 0u) {
+        const uint32_t* w2 = reinterpret_cast<const uint32_t*>(wr);
+        const float2* x2 = reinterpret_cast<const float2*>(x);
+        const uint32_t n2 = in_dim >> 1u;
+        for (uint32_t c = lane; c < n2; c += 32u) {
+            const float2 wf = acme_unpack_f16x2(w2[c]);
+            const float2 xf = x2[c];
+            acc += wf.x * xf.x + wf.y * xf.y;
+        }
+    } else {
+        for (uint32_t c = lane; c < in_dim; c += 32u) {
+            acc += acme_f16_bits_to_f32(wr[c]) * x[c];
+        }
     }
     acc = acme_warp_sum(acc);
     if (lane == 0u) {
@@ -269,8 +341,164 @@ extern "C" __global__ void acme_matvec_f32(
 }
 
 // ---------------------------------------------------------------------------
-// Generic macro: Small-Batch Verify MMQ (2 <= B <= 9, weight loaded once per row)
-// Flat scalar accumulators `acc0..acc8` avoid local-memory register spills.
+// 32/32-lane coalesced Q4_K / Q6_K Small-Batch Verify MMQ (2 <= B <= 9)
+// Reuses unpacked weights & scales across all `batch` tokens in flat scalars.
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void acme_mmq_small_q4_k_dp4a(
+    const uint8_t* w,
+    const uint32_t* x_q8,
+    float* y_out,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    uint32_t batch,
+    uint32_t accum_y
+) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp;
+    if (row >= out_dim) return;
+    const uint32_t nb = in_dim >> 8u;
+    const uint32_t pair = lane >> 3u;
+    const uint32_t k = lane & 7u;
+    const size_t x_row_stride = static_cast<size_t>(nb) * 80u;
+    const uint8_t* wr = w + static_cast<size_t>(row) * nb * 144u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+    float a5 = 0.0f, a6 = 0.0f, a7 = 0.0f, a8 = 0.0f;
+    for (uint32_t sb = 0u; sb < nb; ++sb) {
+        const uint32_t* bp32 = reinterpret_cast<const uint32_t*>(wr + static_cast<size_t>(sb) * 144u);
+        const float2 dd = acme_unpack_f16x2(bp32[0]);
+        const uint8_t* scales = reinterpret_cast<const uint8_t*>(bp32 + 1u);
+        uint32_t sc0 = 0u, m0 = 0u, sc1 = 0u, m1 = 0u;
+        acme_q4k_scale_min(pair * 2u + 0u, scales, &sc0, &m0);
+        acme_q4k_scale_min(pair * 2u + 1u, scales, &sc1, &m1);
+        const uint32_t qs_w = bp32[4u + lane];
+        const int q_lo = static_cast<int>(qs_w & 0x0F0F0F0Fu);
+        const int q_hi = static_cast<int>((qs_w >> 4u) & 0x0F0F0F0Fu);
+        const float ds0 = dd.x * static_cast<float>(sc0);
+        const float dm0 = dd.y * static_cast<float>(m0);
+        const float ds1 = dd.x * static_cast<float>(sc1);
+        const float dm1 = dd.y * static_cast<float>(m1);
+        const uint32_t* xb = x_q8 + static_cast<size_t>(sb) * 80u;
+        if (batch > 0u) a0 += q4k_lane_dot_tok(q_lo, q_hi, ds0, dm0, ds1, dm1, xb + 0u * x_row_stride, pair, k);
+        if (batch > 1u) a1 += q4k_lane_dot_tok(q_lo, q_hi, ds0, dm0, ds1, dm1, xb + 1u * x_row_stride, pair, k);
+        if (batch > 2u) a2 += q4k_lane_dot_tok(q_lo, q_hi, ds0, dm0, ds1, dm1, xb + 2u * x_row_stride, pair, k);
+        if (batch > 3u) a3 += q4k_lane_dot_tok(q_lo, q_hi, ds0, dm0, ds1, dm1, xb + 3u * x_row_stride, pair, k);
+        if (batch > 4u) a4 += q4k_lane_dot_tok(q_lo, q_hi, ds0, dm0, ds1, dm1, xb + 4u * x_row_stride, pair, k);
+        if (batch > 5u) a5 += q4k_lane_dot_tok(q_lo, q_hi, ds0, dm0, ds1, dm1, xb + 5u * x_row_stride, pair, k);
+        if (batch > 6u) a6 += q4k_lane_dot_tok(q_lo, q_hi, ds0, dm0, ds1, dm1, xb + 6u * x_row_stride, pair, k);
+        if (batch > 7u) a7 += q4k_lane_dot_tok(q_lo, q_hi, ds0, dm0, ds1, dm1, xb + 7u * x_row_stride, pair, k);
+        if (batch > 8u) a8 += q4k_lane_dot_tok(q_lo, q_hi, ds0, dm0, ds1, dm1, xb + 8u * x_row_stride, pair, k);
+    }
+    a0 = acme_warp_sum(a0); a1 = acme_warp_sum(a1); a2 = acme_warp_sum(a2);
+    a3 = acme_warp_sum(a3); a4 = acme_warp_sum(a4); a5 = acme_warp_sum(a5);
+    a6 = acme_warp_sum(a6); a7 = acme_warp_sum(a7); a8 = acme_warp_sum(a8);
+    if (lane == 0u) {
+        if (accum_y != 0u) {
+            if (batch > 0u) y_out[0u * out_dim + row] += a0;
+            if (batch > 1u) y_out[1u * out_dim + row] += a1;
+            if (batch > 2u) y_out[2u * out_dim + row] += a2;
+            if (batch > 3u) y_out[3u * out_dim + row] += a3;
+            if (batch > 4u) y_out[4u * out_dim + row] += a4;
+            if (batch > 5u) y_out[5u * out_dim + row] += a5;
+            if (batch > 6u) y_out[6u * out_dim + row] += a6;
+            if (batch > 7u) y_out[7u * out_dim + row] += a7;
+            if (batch > 8u) y_out[8u * out_dim + row] += a8;
+        } else {
+            if (batch > 0u) y_out[0u * out_dim + row] = a0;
+            if (batch > 1u) y_out[1u * out_dim + row] = a1;
+            if (batch > 2u) y_out[2u * out_dim + row] = a2;
+            if (batch > 3u) y_out[3u * out_dim + row] = a3;
+            if (batch > 4u) y_out[4u * out_dim + row] = a4;
+            if (batch > 5u) y_out[5u * out_dim + row] = a5;
+            if (batch > 6u) y_out[6u * out_dim + row] = a6;
+            if (batch > 7u) y_out[7u * out_dim + row] = a7;
+            if (batch > 8u) y_out[8u * out_dim + row] = a8;
+        }
+    }
+}
+
+extern "C" __global__ void acme_mmq_small_q6_k_dp4a(
+    const uint8_t* w,
+    const uint32_t* x_q8,
+    float* y_out,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    uint32_t batch,
+    uint32_t accum_y
+) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp;
+    if (row >= out_dim) return;
+    const uint32_t nb = in_dim >> 8u;
+    const uint32_t n_half = lane >> 4u;
+    const uint32_t quad = (lane >> 2u) & 3u;
+    const uint32_t k = lane & 3u;
+    const uint32_t ql_off_w = n_half * 16u + (quad & 1u) * 8u;
+    const uint32_t ql_sh = (quad >= 2u) ? 4u : 0u;
+    const uint32_t qh_sh = quad * 2u;
+    const uint32_t sc_idx = n_half * 8u + quad * 2u;
+    const size_t x_row_stride = static_cast<size_t>(nb) * 80u;
+    const uint8_t* wr = w + static_cast<size_t>(row) * nb * 212u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+    float a5 = 0.0f, a6 = 0.0f, a7 = 0.0f, a8 = 0.0f;
+    for (uint32_t sb = 0u; sb < nb; ++sb) {
+        const uint8_t* bp = wr + static_cast<size_t>(sb) * 212u;
+        const uint32_t* bp32 = reinterpret_cast<const uint32_t*>(bp);
+        const uint32_t* ql32 = bp32;
+        const uint32_t* qh32 = bp32 + 32u;
+        const int8_t* sc = reinterpret_cast<const int8_t*>(bp + 192u);
+        const float d = acme_f16_bits_to_f32(static_cast<uint16_t>(bp32[52] & 0xFFFFu));
+        const uint32_t ql_lo = (ql32[ql_off_w + k] >> ql_sh) & 0x0F0F0F0Fu;
+        const uint32_t qh_lo = (qh32[n_half * 8u + k] >> qh_sh) & 0x03030303u;
+        const uint32_t ql_hi = (ql32[ql_off_w + 4u + k] >> ql_sh) & 0x0F0F0F0Fu;
+        const uint32_t qh_hi = (qh32[n_half * 8u + 4u + k] >> qh_sh) & 0x03030303u;
+        const int w4_lo = q6k_pack4(ql_lo, qh_lo);
+        const int w4_hi = q6k_pack4(ql_hi, qh_hi);
+        const float d_sc_lo = d * static_cast<float>(sc[sc_idx + 0u]);
+        const float d_sc_hi = d * static_cast<float>(sc[sc_idx + 1u]);
+        const uint32_t* xb = x_q8 + static_cast<size_t>(sb) * 80u;
+        if (batch > 0u) a0 += q6k_lane_dot_tok(w4_lo, w4_hi, d_sc_lo, d_sc_hi, xb + 0u * x_row_stride, n_half, quad, k);
+        if (batch > 1u) a1 += q6k_lane_dot_tok(w4_lo, w4_hi, d_sc_lo, d_sc_hi, xb + 1u * x_row_stride, n_half, quad, k);
+        if (batch > 2u) a2 += q6k_lane_dot_tok(w4_lo, w4_hi, d_sc_lo, d_sc_hi, xb + 2u * x_row_stride, n_half, quad, k);
+        if (batch > 3u) a3 += q6k_lane_dot_tok(w4_lo, w4_hi, d_sc_lo, d_sc_hi, xb + 3u * x_row_stride, n_half, quad, k);
+        if (batch > 4u) a4 += q6k_lane_dot_tok(w4_lo, w4_hi, d_sc_lo, d_sc_hi, xb + 4u * x_row_stride, n_half, quad, k);
+        if (batch > 5u) a5 += q6k_lane_dot_tok(w4_lo, w4_hi, d_sc_lo, d_sc_hi, xb + 5u * x_row_stride, n_half, quad, k);
+        if (batch > 6u) a6 += q6k_lane_dot_tok(w4_lo, w4_hi, d_sc_lo, d_sc_hi, xb + 6u * x_row_stride, n_half, quad, k);
+        if (batch > 7u) a7 += q6k_lane_dot_tok(w4_lo, w4_hi, d_sc_lo, d_sc_hi, xb + 7u * x_row_stride, n_half, quad, k);
+        if (batch > 8u) a8 += q6k_lane_dot_tok(w4_lo, w4_hi, d_sc_lo, d_sc_hi, xb + 8u * x_row_stride, n_half, quad, k);
+    }
+    a0 = acme_warp_sum(a0); a1 = acme_warp_sum(a1); a2 = acme_warp_sum(a2);
+    a3 = acme_warp_sum(a3); a4 = acme_warp_sum(a4); a5 = acme_warp_sum(a5);
+    a6 = acme_warp_sum(a6); a7 = acme_warp_sum(a7); a8 = acme_warp_sum(a8);
+    if (lane == 0u) {
+        if (accum_y != 0u) {
+            if (batch > 0u) y_out[0u * out_dim + row] += a0;
+            if (batch > 1u) y_out[1u * out_dim + row] += a1;
+            if (batch > 2u) y_out[2u * out_dim + row] += a2;
+            if (batch > 3u) y_out[3u * out_dim + row] += a3;
+            if (batch > 4u) y_out[4u * out_dim + row] += a4;
+            if (batch > 5u) y_out[5u * out_dim + row] += a5;
+            if (batch > 6u) y_out[6u * out_dim + row] += a6;
+            if (batch > 7u) y_out[7u * out_dim + row] += a7;
+            if (batch > 8u) y_out[8u * out_dim + row] += a8;
+        } else {
+            if (batch > 0u) y_out[0u * out_dim + row] = a0;
+            if (batch > 1u) y_out[1u * out_dim + row] = a1;
+            if (batch > 2u) y_out[2u * out_dim + row] = a2;
+            if (batch > 3u) y_out[3u * out_dim + row] = a3;
+            if (batch > 4u) y_out[4u * out_dim + row] = a4;
+            if (batch > 5u) y_out[5u * out_dim + row] = a5;
+            if (batch > 6u) y_out[6u * out_dim + row] = a6;
+            if (batch > 7u) y_out[7u * out_dim + row] = a7;
+            if (batch > 8u) y_out[8u * out_dim + row] = a8;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic macro: 32-elem block Small-Batch Verify MMQ (2 <= B <= 9)
 // ---------------------------------------------------------------------------
 
 #define DEFINE_MMQ_SMALL_Q(NAME, BLK_ELEMS, BLK_BYTES, DOT_FN) \
@@ -334,8 +562,6 @@ extern "C" __global__ void NAME( \
     } \
 }
 
-DEFINE_MMQ_SMALL_Q(acme_mmq_small_q4_k_dp4a, 256u, 144u, dot_blk_q4_k_q8_1)
-DEFINE_MMQ_SMALL_Q(acme_mmq_small_q6_k_dp4a, 256u, 212u, dot_blk_q6_k_q8_1)
 DEFINE_MMQ_SMALL_Q(acme_mmq_small_q4_0_dp4a, 32u, 20u, dot_blk_q4_0_q8_1)
 DEFINE_MMQ_SMALL_Q(acme_mmq_small_q8_0_dp4a, 32u, 36u, dot_blk_q8_0_q8_1)
 DEFINE_MMQ_SMALL_Q(acme_mmq_small_q5_0_dp4a, 32u, 24u, dot_blk_q5_0_q8_1)

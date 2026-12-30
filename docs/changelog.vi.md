@@ -401,3 +401,13 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`m
   - Bổ sung **notebook Colab 1-click** [`notebooks/acme_engine_cuda_colab.ipynb`](../notebooks/acme_engine_cuda_colab.ipynb), [`scripts/build_cuda.sh`](../scripts/build_cuda.sh) và [`tests/cuda_parity.rs`](../tests/cuda_parity.rs) (`MM_REQUIRE_CUDA=1`, kèm test `KVBits`).
 - **Lưu ý kiểm chứng:** Máy phát triển cục bộ dùng GPU AMD (không có `nvcc`/`nvidia-smi`), nên đã xác minh bằng `ACME_CUDA_CHECK_ONLY=1` trên **7 target `clippy`**, `PROC_MACRO_CUDA=0`, kiểm đếm tĩnh **54/54 ký hiệu kernel**, kiểm tra JSON/flag notebook, unit test và toàn bộ test hồi quy Vulkan. Mở notebook Colab (T4/L4/A100) hoặc chạy `./scripts/build_cuda.sh` trên máy NVIDIA GPU để biên dịch `.fatbin` và đo benchmark phần cứng thật.
 - **Giới hạn đã biết ở `v0.10.0`:** `KVBits` trên CUDA hiện chỉ hỗ trợ `--kv-mode strict` (chưa hỗ trợ `shift`); `profile-kernels` báo lỗi rõ ràng nếu truyền `--gpu-backend cuda`.
+
+---
+
+### `v0.10.1` — Gói 4 tối ưu hiệu năng CUDA (`32/32` lane `dp4a`, Split-K & FA prefill tiled GQA, WMMA `BK=64`, `lm_head` token cuối)
+- **Số đo thật đầu tiên trên Colab NVIDIA (`v0.10.0`, `Qwen3-0.6B Q4_K_M`):** Split-K tăng decode `kv=q8` `3.26×` (`15.6 → 50.8 tok/s`), WMMA MMQ vượt `cuBLASLt` `1.7×` (`721.0 vs 422.5 tok/s`), và **`KVBits r=64` (`4.4 MB` KV, nén `56.9×`)** đạt **`893.0 / 58.3 tok/s`** ở `pp2048` (`2.6× / 2.16×` nhanh hơn `kv=q8` `340.4 / 27.0 tok/s`). Toàn bộ `5/5` test phần cứng `cuda_parity` PASS.
+- **4 nút thắt đã xử lý:**
+  1. **`mmq_dp4a.cu`:** Viết lại decode & `mmq_small` cho `Q4_K`/`Q6_K` dùng đủ **`32/32` lane/super-block** với load `uint32_t` coalesced (xóa nghẽn `4/32` lane); thêm `__funnelshift_r` căn lề cho `Q4_0`/`Q8_0`/`Q5_0`/`IQ4_NL` và `half2` cho `F16`.
+  2. **`flash_attn.cu`:** Nâng cấp Split-K decode lên **`4` warp/block + GQA-grouped** dùng `int32` + `__dp4a` trực tiếp cho `Q8_G` (`head_dim=128`, lượng tử `q` 8-lane, không chia `scales[]`) và `uint2` cho `F16`; nâng cấp prefill lên **FlashAttention-2 tiled GQA** (`sK/sV[32][128]` = `16 KB` LDS, 8 token × 2 head GQA tái sử dụng tới `16×`).
+  3. **`lm_head` chỉ tính token cuối & cache `cuBLASLt`:** Prefill chỉ chạy `lm_head` (`151.936 × 1.024`) cho đúng token cuối (`LmHeadMode::LastToken`) thay vì cả `512` token (cắt `99.8%` việc thừa); `CudaCublasLt` cache `desc`, `pref` và thuật toán heuristic theo kích thước ma trận.
+  4. **`prefill_gemm.cu`:** Nâng cấp WMMA MMQ lên **`BK=64` (`22.5 KB` LDS)** với load `float4` cho `sA`, giải nén cặp `Q4_K`/`Q6_K` đọc `1` lần ra `64` cột `sB`, copy thẳng `F16`, và tối ưu `acme_dequant_f16_{q4_k,q6_k}` cho nhánh đối chiếu `cuBLASLt`.

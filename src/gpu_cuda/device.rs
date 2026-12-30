@@ -1,6 +1,8 @@
 //! RAII wrappers for CUDA contexts, streams, device buffers, `cuBLASLt`,
 //! embedded `.fatbin` modules, and **CUDA Graphs**.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,9 +24,9 @@ use crate::gpu_cuda::ffi::{
     cublasLtMatmulDescSetAttribute, cublasLtMatmulPreferenceCreate,
     cublasLtMatmulPreferenceDestroy, cublasLtMatmulPreferenceSetAttribute,
     cublasLtMatrixLayoutCreate, cublasLtMatrixLayoutDestroy, CUcontext, CUdevice, CUdeviceptr,
-    CUfunction, CUgraph, CUgraphExec, CUmodule, CUstream, CublasLtHandle, CublasLtMatmulDesc,
-    CublasLtMatmulHeuristicResult, CublasLtMatmulPreference, CublasLtMatrixLayout,
-    CUBLASLT_MATMUL_DESC_TRANSA, CUBLASLT_MATMUL_DESC_TRANSB,
+    CUfunction, CUgraph, CUgraphExec, CUmodule, CUstream, CublasLtHandle, CublasLtMatmulAlgo,
+    CublasLtMatmulDesc, CublasLtMatmulHeuristicResult, CublasLtMatmulPreference,
+    CublasLtMatrixLayout, CUBLASLT_MATMUL_DESC_TRANSA, CUBLASLT_MATMUL_DESC_TRANSB,
     CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, CUBLAS_COMPUTE_32F, CUBLAS_OP_N, CUBLAS_OP_T,
     CUDA_R_16F, CUDA_R_32F, CUDA_SUCCESS, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
@@ -517,10 +519,17 @@ impl Drop for CudaBuffer {
     }
 }
 
-/// Wrapper around `cuBLASLt` for FP16-input -> FP32-output Tensor Core GEMMs.
+type CublasAlgoKey = (usize, usize, usize);
+type CublasAlgoEntry = Option<(CublasLtMatmulAlgo, usize)>;
+
+/// Wrapper around `cuBLASLt` for FP16-input -> FP32-output Tensor Core GEMMs,
+/// caching descriptor, preference, and per-shape heuristic algorithms.
 pub struct CudaCublasLt {
     handle: CublasLtHandle,
+    desc: CublasLtMatmulDesc,
+    pref: CublasLtMatmulPreference,
     workspace: CudaBuffer,
+    algo_cache: RefCell<HashMap<CublasAlgoKey, CublasAlgoEntry>>,
     ctx: Arc<CudaContext>,
 }
 
@@ -536,9 +545,44 @@ impl CudaCublasLt {
         // SAFETY: Context is current and `handle` is writable.
         check_cublas(unsafe { cublasLtCreate(&mut handle) }, "cublasLtCreate")?;
         let workspace = CudaBuffer::zeroed(Arc::clone(&ctx), stream, Self::WORKSPACE_BYTES)?;
+
+        let mut desc: CublasLtMatmulDesc = ptr::null_mut();
+        let mut pref: CublasLtMatmulPreference = ptr::null_mut();
+        // SAFETY: Created once and destroyed in `Drop` before `cublasLtDestroy`.
+        unsafe {
+            check_cublas(
+                cublasLtMatmulDescCreate(&mut desc, CUBLAS_COMPUTE_32F, CUDA_R_32F),
+                "cublasLtMatmulDescCreate",
+            )?;
+            let trans_a = CUBLAS_OP_T;
+            let trans_b = CUBLAS_OP_N;
+            let _ = cublasLtMatmulDescSetAttribute(
+                desc,
+                CUBLASLT_MATMUL_DESC_TRANSA,
+                &trans_a as *const i32 as *const c_void,
+                std::mem::size_of::<i32>(),
+            );
+            let _ = cublasLtMatmulDescSetAttribute(
+                desc,
+                CUBLASLT_MATMUL_DESC_TRANSB,
+                &trans_b as *const i32 as *const c_void,
+                std::mem::size_of::<i32>(),
+            );
+            check_cublas(cublasLtMatmulPreferenceCreate(&mut pref), "prefCreate")?;
+            let max_ws = workspace.bytes();
+            let _ = cublasLtMatmulPreferenceSetAttribute(
+                pref,
+                CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                &max_ws as *const usize as *const c_void,
+                std::mem::size_of::<usize>(),
+            );
+        }
         Ok(Self {
             handle,
+            desc,
+            pref,
             workspace,
+            algo_cache: RefCell::new(HashMap::new()),
             ctx,
         })
     }
@@ -561,33 +605,13 @@ impl CudaCublasLt {
     ) -> Result<()> {
         self.ctx.make_current()?;
         let map = row_major_gemm_to_col_major(m, n, k);
-        let mut desc: CublasLtMatmulDesc = ptr::null_mut();
         let mut a_desc: CublasLtMatrixLayout = ptr::null_mut();
         let mut b_desc: CublasLtMatrixLayout = ptr::null_mut();
         let mut c_desc: CublasLtMatrixLayout = ptr::null_mut();
-        let mut pref: CublasLtMatmulPreference = ptr::null_mut();
+        let max_ws = self.workspace.bytes();
 
-        // SAFETY: All descriptors created and destroyed cleanly before returning.
+        // SAFETY: Layouts created and destroyed cleanly before returning; `self.desc`/`self.pref` live until `Drop`.
         unsafe {
-            check_cublas(
-                cublasLtMatmulDescCreate(&mut desc, CUBLAS_COMPUTE_32F, CUDA_R_32F),
-                "cublasLtMatmulDescCreate",
-            )?;
-            let trans_a = CUBLAS_OP_T;
-            let trans_b = CUBLAS_OP_N;
-            let _ = cublasLtMatmulDescSetAttribute(
-                desc,
-                CUBLASLT_MATMUL_DESC_TRANSA,
-                &trans_a as *const i32 as *const c_void,
-                std::mem::size_of::<i32>(),
-            );
-            let _ = cublasLtMatmulDescSetAttribute(
-                desc,
-                CUBLASLT_MATMUL_DESC_TRANSB,
-                &trans_b as *const i32 as *const c_void,
-                std::mem::size_of::<i32>(),
-            );
-
             // Column-major view:
             // D^T[n, m] = W_col^T[n, k] * X_col[k, m] where W is stored row-major [n, k] => col-major [k, n].
             check_cublas(
@@ -608,34 +632,41 @@ impl CudaCublasLt {
                 ),
                 "layout C",
             )?;
-            check_cublas(cublasLtMatmulPreferenceCreate(&mut pref), "prefCreate")?;
-            let max_ws = self.workspace.bytes();
-            let _ = cublasLtMatmulPreferenceSetAttribute(
-                pref,
-                CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                &max_ws as *const usize as *const c_void,
-                std::mem::size_of::<usize>(),
-            );
 
-            let mut heuristic = CublasLtMatmulHeuristicResult::default();
-            let mut returned = 0i32;
-            let h_status = cublasLtMatmulAlgoGetHeuristic(
-                self.handle,
-                desc,
-                a_desc,
-                b_desc,
-                c_desc,
-                c_desc,
-                pref,
-                1,
-                &mut heuristic,
-                &mut returned,
-            );
-            let run_res = if h_status == 0 && returned > 0 {
+            let cached = {
+                let mut cache = self.algo_cache.borrow_mut();
+                if let Some(&entry) = cache.get(&(m, n, k)) {
+                    entry
+                } else {
+                    let mut heuristic = CublasLtMatmulHeuristicResult::default();
+                    let mut returned = 0i32;
+                    let h_status = cublasLtMatmulAlgoGetHeuristic(
+                        self.handle,
+                        self.desc,
+                        a_desc,
+                        b_desc,
+                        c_desc,
+                        c_desc,
+                        self.pref,
+                        1,
+                        &mut heuristic,
+                        &mut returned,
+                    );
+                    let entry = if h_status == 0 && returned > 0 {
+                        Some((heuristic.algo, heuristic.workspace_size.min(max_ws)))
+                    } else {
+                        None
+                    };
+                    cache.insert((m, n, k), entry);
+                    entry
+                }
+            };
+
+            let run_res = if let Some((algo, ws_bytes)) = cached {
                 check_cublas(
                     cublasLtMatmul(
                         self.handle,
-                        desc,
+                        self.desc,
                         &alpha as *const f32 as *const c_void,
                         w_f16 as *const c_void,
                         a_desc,
@@ -646,9 +677,9 @@ impl CudaCublasLt {
                         c_desc,
                         d_f32 as *mut c_void,
                         c_desc,
-                        &heuristic.algo,
+                        &algo,
                         self.workspace.ptr() as *mut c_void,
-                        heuristic.workspace_size.min(max_ws),
+                        ws_bytes,
                         stream.raw(),
                     ),
                     "cublasLtMatmul",
@@ -657,7 +688,7 @@ impl CudaCublasLt {
                 check_cublas(
                     cublasLtMatmul(
                         self.handle,
-                        desc,
+                        self.desc,
                         &alpha as *const f32 as *const c_void,
                         w_f16 as *const c_void,
                         a_desc,
@@ -677,11 +708,9 @@ impl CudaCublasLt {
                 )
             };
 
-            let _ = cublasLtMatmulPreferenceDestroy(pref);
             let _ = cublasLtMatrixLayoutDestroy(c_desc);
             let _ = cublasLtMatrixLayoutDestroy(b_desc);
             let _ = cublasLtMatrixLayoutDestroy(a_desc);
-            let _ = cublasLtMatmulDescDestroy(desc);
             run_res
         }
     }
@@ -693,6 +722,14 @@ impl Drop for CudaCublasLt {
             // SAFETY: Context is still alive via `self.ctx`.
             unsafe {
                 let _ = cuCtxSetCurrent(self.ctx.ctx);
+                if !self.pref.is_null() {
+                    let _ = cublasLtMatmulPreferenceDestroy(self.pref);
+                    self.pref = ptr::null_mut();
+                }
+                if !self.desc.is_null() {
+                    let _ = cublasLtMatmulDescDestroy(self.desc);
+                    self.desc = ptr::null_mut();
+                }
                 let _ = cublasLtDestroy(self.handle);
             }
             self.handle = ptr::null_mut();

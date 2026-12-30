@@ -34,6 +34,13 @@ enum CudaPrefillMode {
     Cublas,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LmHeadMode {
+    None,
+    LastToken,
+    AllTokens,
+}
+
 impl CudaPrefillMode {
     fn from_env() -> Self {
         match std::env::var("ACME_CUDA_PREFILL_MODE")
@@ -574,7 +581,18 @@ impl CudaSession {
         batch: usize,
         write_f32: bool,
     ) -> Result<()> {
-        let mut x_p = x_buf.ptr();
+        self.launch_rmsnorm_q8_1_ptr(x_buf.ptr(), w_buf, y_f32, batch, write_f32)
+    }
+
+    fn launch_rmsnorm_q8_1_ptr(
+        &self,
+        x_ptr: u64,
+        w_buf: &CudaBuffer,
+        y_f32: &CudaBuffer,
+        batch: usize,
+        write_f32: bool,
+    ) -> Result<()> {
+        let mut x_p = x_ptr;
         let mut w_p = w_buf.ptr();
         let mut y_p = y_f32.ptr();
         let mut q8_p = self.q8_buf.ptr();
@@ -1243,8 +1261,8 @@ impl CudaSession {
                 launch_kernel(
                     &self.stream,
                     self.mods.flash_attn_decode_splitk_part,
-                    (self.cfg.n_heads as u32, FA_MAX_SPLITS as u32, 1),
-                    (32, 1, 1),
+                    (self.cfg.n_kv_heads as u32, FA_MAX_SPLITS as u32, 1),
+                    (32, 4, 1),
                     &mut p1,
                     "acme_flash_attn_decode_splitk_part",
                 )?;
@@ -1354,11 +1372,12 @@ impl CudaSession {
             ];
             // SAFETY: Args match `acme_flash_attn_prefill`.
             unsafe {
+                let gy = (batch as u32).div_ceil(8).max(1);
                 launch_kernel(
                     &self.stream,
                     self.mods.flash_attn_prefill,
-                    (self.cfg.n_heads as u32, batch as u32, 1),
-                    (32, 1, 1),
+                    (self.cfg.n_kv_heads as u32, gy, 1),
+                    (32, 8, 1),
                     &mut params,
                     "acme_flash_attn_prefill",
                 )?;
@@ -1446,13 +1465,22 @@ impl CudaSession {
         Ok(())
     }
 
-    fn launch_lm_head(&self, batch: usize) -> Result<()> {
+    fn launch_lm_head(&self, batch: usize, mode: LmHeadMode) -> Result<()> {
+        if mode == LmHeadMode::None {
+            return Ok(());
+        }
         let norm = self.output_norm.as_ref().ok_or_else(|| {
             AppError::Gpu("CUDA session thiếu output_norm (cần --gpu-offload all)".into())
         })?;
         let head = self.output.as_ref().ok_or_else(|| {
             AppError::Gpu("CUDA session thiếu output lm_head (cần --gpu-offload all)".into())
         })?;
+        if mode == LmHeadMode::LastToken || batch == 1 {
+            let x_ptr = self.x_buf.ptr() + ((batch - 1) * self.cfg.d_model * 4) as u64;
+            let need_f32 = matches!(head.ty, GgmlType::F16 | GgmlType::F32);
+            self.launch_rmsnorm_q8_1_ptr(x_ptr, norm, &self.h_buf, 1, need_f32)?;
+            return self.launch_linear(head, &self.h_buf, &self.logits_buf, 1, false);
+        }
         let need_f32 = batch >= 10 || matches!(head.ty, GgmlType::F16 | GgmlType::F32);
         self.launch_rmsnorm_q8_1(&self.x_buf, norm, &self.h_buf, batch, need_f32)?;
         self.launch_linear(head, &self.h_buf, &self.logits_buf, batch, false)
@@ -1517,7 +1545,7 @@ impl CudaSession {
         &self,
         start_pos: usize,
         batch: usize,
-        compute_lm_head: bool,
+        lm_head_mode: LmHeadMode,
         use_dev_meta: bool,
         tap_layers: Option<[usize; 3]>,
         mut trace_out: Option<&mut Vec<LayerTrace>>,
@@ -1532,9 +1560,7 @@ impl CudaSession {
                 trace_out.as_deref_mut(),
             )?;
         }
-        if compute_lm_head {
-            self.launch_lm_head(batch)?;
-        }
+        self.launch_lm_head(batch, lm_head_mode)?;
         Ok(())
     }
 
@@ -1564,7 +1590,12 @@ impl CudaSession {
     ) -> Result<()> {
         f32_slice_to_bytes(x_in, &mut self.host_bytes);
         self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
-        self.run_forward_internal(start_pos, batch, compute_lm_head, false, None, None)?;
+        let mode = if compute_lm_head {
+            LmHeadMode::AllTokens
+        } else {
+            LmHeadMode::None
+        };
+        self.run_forward_internal(start_pos, batch, mode, false, None, None)?;
         self.kv.kv_len = self.kv.kv_len.max(start_pos + batch);
         self.stream.sync()
     }
@@ -1580,7 +1611,12 @@ impl CudaSession {
         self.tokens_dev
             .upload_bytes(&self.stream, 0, &self.tok_bytes)?;
         self.launch_embed(true, 0, batch, self.tokens_dev.ptr())?;
-        self.run_forward_internal(start_pos, batch, compute_lm_head, false, None, None)?;
+        let mode = if compute_lm_head {
+            LmHeadMode::AllTokens
+        } else {
+            LmHeadMode::None
+        };
+        self.run_forward_internal(start_pos, batch, mode, false, None, None)?;
         self.kv.kv_len = self.kv.kv_len.max(start_pos + batch);
         self.stream.sync()
     }
@@ -1588,7 +1624,7 @@ impl CudaSession {
     pub fn step_gpu(&mut self, embd_row: &[f32], pos: usize, out_logits: &mut [f32]) -> Result<()> {
         f32_slice_to_bytes(embd_row, &mut self.host_bytes);
         self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
-        self.run_forward_internal(pos, 1, true, false, None, None)?;
+        self.run_forward_internal(pos, 1, LmHeadMode::LastToken, false, None, None)?;
         self.host_bytes.resize(self.cfg.vocab * 4, 0);
         self.logits_buf
             .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
@@ -1603,7 +1639,7 @@ impl CudaSession {
             if self.graph_full_logits.is_none() {
                 self.stream.begin_capture()?;
                 self.launch_embed(true, 0, 1, self.graph_meta_dev.ptr())?;
-                self.run_forward_internal(0, 1, true, true, None, None)?;
+                self.run_forward_internal(0, 1, LmHeadMode::LastToken, true, None, None)?;
                 let exec = self.stream.end_capture_instantiate()?;
                 self.graph_full_logits = Some(exec);
             }
@@ -1612,7 +1648,7 @@ impl CudaSession {
             }
         } else {
             self.launch_embed(true, 0, 1, self.graph_meta_dev.ptr())?;
-            self.run_forward_internal(0, 1, true, true, None, None)?;
+            self.run_forward_internal(0, 1, LmHeadMode::LastToken, true, None, None)?;
         }
         self.host_bytes.resize(self.cfg.vocab * 4, 0);
         self.logits_buf
@@ -1671,7 +1707,7 @@ impl CudaSession {
         }
         f32_slice_to_bytes(embd_row, &mut self.host_bytes);
         self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
-        self.run_forward_internal(pos, 1, true, false, None, None)?;
+        self.run_forward_internal(pos, 1, LmHeadMode::LastToken, false, None, None)?;
         self.launch_topk(k, mask.is_some())?;
         self.kv.kv_len = pos + 1;
         self.read_topk_candidates(k, out_cands)
@@ -1695,7 +1731,7 @@ impl CudaSession {
             if need_capture {
                 self.stream.begin_capture()?;
                 self.launch_embed(true, 0, 1, self.graph_meta_dev.ptr())?;
-                self.run_forward_internal(0, 1, true, true, None, None)?;
+                self.run_forward_internal(0, 1, LmHeadMode::LastToken, true, None, None)?;
                 self.launch_topk(k, false)?;
                 let exec = self.stream.end_capture_instantiate()?;
                 self.graph_topk_nomask = Some((k, exec));
@@ -1705,7 +1741,7 @@ impl CudaSession {
             }
         } else {
             self.launch_embed(true, 0, 1, self.graph_meta_dev.ptr())?;
-            self.run_forward_internal(0, 1, true, true, None, None)?;
+            self.run_forward_internal(0, 1, LmHeadMode::LastToken, true, None, None)?;
             self.launch_topk(k, mask.is_some())?;
         }
         self.kv.kv_len = pos + 1;
@@ -1721,11 +1757,10 @@ impl CudaSession {
     ) -> Result<()> {
         f32_slice_to_bytes(x_in, &mut self.host_bytes);
         self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
-        self.run_forward_internal(start_pos, batch, true, false, None, None)?;
-        let last_off = (batch - 1) * self.cfg.vocab * 4;
+        self.run_forward_internal(start_pos, batch, LmHeadMode::LastToken, false, None, None)?;
         self.host_bytes.resize(self.cfg.vocab * 4, 0);
         self.logits_buf
-            .download_bytes(&self.stream, last_off, &mut self.host_bytes)?;
+            .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
         self.stream.sync()?;
         self.kv.kv_len = start_pos + batch;
         bytes_to_f32_slice(&self.host_bytes, out_logits)
@@ -1742,11 +1777,10 @@ impl CudaSession {
         self.tokens_dev
             .upload_bytes(&self.stream, 0, &self.tok_bytes)?;
         self.launch_embed(true, 0, batch, self.tokens_dev.ptr())?;
-        self.run_forward_internal(start_pos, batch, true, false, None, None)?;
-        let last_off = (batch - 1) * self.cfg.vocab * 4;
+        self.run_forward_internal(start_pos, batch, LmHeadMode::LastToken, false, None, None)?;
         self.host_bytes.resize(self.cfg.vocab * 4, 0);
         self.logits_buf
-            .download_bytes(&self.stream, last_off, &mut self.host_bytes)?;
+            .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
         self.stream.sync()?;
         self.kv.kv_len = start_pos + batch;
         bytes_to_f32_slice(&self.host_bytes, out_logits)
@@ -1763,7 +1797,7 @@ impl CudaSession {
         self.tokens_dev
             .upload_bytes(&self.stream, 0, &self.tok_bytes)?;
         self.launch_embed(true, 0, batch, self.tokens_dev.ptr())?;
-        self.run_forward_internal(start_pos, batch, true, false, None, None)?;
+        self.run_forward_internal(start_pos, batch, LmHeadMode::AllTokens, false, None, None)?;
         let n_bytes = batch * self.cfg.vocab * 4;
         self.host_bytes.resize(n_bytes, 0);
         self.logits_buf
@@ -1782,7 +1816,7 @@ impl CudaSession {
     ) -> Result<()> {
         f32_slice_to_bytes(x_in, &mut self.host_bytes);
         self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
-        self.run_forward_internal(start_pos, batch, true, false, None, None)?;
+        self.run_forward_internal(start_pos, batch, LmHeadMode::AllTokens, false, None, None)?;
         let n_bytes = batch * self.cfg.vocab * 4;
         self.host_bytes.resize(n_bytes, 0);
         self.logits_buf
@@ -1864,7 +1898,14 @@ impl CudaSession {
         self.tokens_dev
             .upload_bytes(&self.stream, 0, &self.tok_bytes)?;
         self.launch_embed(true, 0, batch, self.tokens_dev.ptr())?;
-        self.run_forward_internal(start_pos, batch, true, false, Some(tap_layers), None)?;
+        self.run_forward_internal(
+            start_pos,
+            batch,
+            LmHeadMode::AllTokens,
+            false,
+            Some(tap_layers),
+            None,
+        )?;
         self.kv.kv_len = start_pos + batch;
         self.run_batch_argmax(batch, out_argmax)?;
         if let Some(feats) = out_feats {
@@ -1885,7 +1926,14 @@ impl CudaSession {
         self.ensure_tap_buf(batch)?;
         f32_slice_to_bytes(x_in, &mut self.host_bytes);
         self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
-        self.run_forward_internal(start_pos, batch, true, false, Some(tap_layers), None)?;
+        self.run_forward_internal(
+            start_pos,
+            batch,
+            LmHeadMode::AllTokens,
+            false,
+            Some(tap_layers),
+            None,
+        )?;
         self.kv.kv_len = start_pos + batch;
         self.run_batch_argmax(batch, out_argmax)?;
         if let Some(feats) = out_feats {
@@ -1908,11 +1956,17 @@ impl CudaSession {
         self.tokens_dev
             .upload_bytes(&self.stream, 0, &self.tok_bytes)?;
         self.launch_embed(true, 0, batch, self.tokens_dev.ptr())?;
-        self.run_forward_internal(start_pos, batch, true, false, Some(tap_layers), None)?;
-        let last_off = (batch - 1) * self.cfg.vocab * 4;
+        self.run_forward_internal(
+            start_pos,
+            batch,
+            LmHeadMode::LastToken,
+            false,
+            Some(tap_layers),
+            None,
+        )?;
         self.host_bytes.resize(self.cfg.vocab * 4, 0);
         self.logits_buf
-            .download_bytes(&self.stream, last_off, &mut self.host_bytes)?;
+            .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
         self.stream.sync()?;
         self.kv.kv_len = start_pos + batch;
         bytes_to_f32_slice(&self.host_bytes, out_logits)?;
@@ -1931,11 +1985,17 @@ impl CudaSession {
         self.ensure_tap_buf(batch)?;
         f32_slice_to_bytes(x_in, &mut self.host_bytes);
         self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
-        self.run_forward_internal(start_pos, batch, true, false, Some(tap_layers), None)?;
-        let last_off = (batch - 1) * self.cfg.vocab * 4;
+        self.run_forward_internal(
+            start_pos,
+            batch,
+            LmHeadMode::LastToken,
+            false,
+            Some(tap_layers),
+            None,
+        )?;
         self.host_bytes.resize(self.cfg.vocab * 4, 0);
         self.logits_buf
-            .download_bytes(&self.stream, last_off, &mut self.host_bytes)?;
+            .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
         self.stream.sync()?;
         self.kv.kv_len = start_pos + batch;
         bytes_to_f32_slice(&self.host_bytes, out_logits)?;
@@ -1956,7 +2016,14 @@ impl CudaSession {
         self.tokens_dev
             .upload_bytes(&self.stream, 0, &self.tok_bytes)?;
         self.launch_embed(true, 0, batch, self.tokens_dev.ptr())?;
-        self.run_forward_internal(start_pos, batch, true, false, Some(tap_layers), None)?;
+        self.run_forward_internal(
+            start_pos,
+            batch,
+            LmHeadMode::AllTokens,
+            false,
+            Some(tap_layers),
+            None,
+        )?;
         let n_bytes = batch * self.cfg.vocab * 4;
         self.host_bytes.resize(n_bytes, 0);
         self.logits_buf
@@ -1979,7 +2046,14 @@ impl CudaSession {
         self.ensure_tap_buf(batch)?;
         f32_slice_to_bytes(x_in, &mut self.host_bytes);
         self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
-        self.run_forward_internal(start_pos, batch, true, false, Some(tap_layers), None)?;
+        self.run_forward_internal(
+            start_pos,
+            batch,
+            LmHeadMode::AllTokens,
+            false,
+            Some(tap_layers),
+            None,
+        )?;
         let n_bytes = batch * self.cfg.vocab * 4;
         self.host_bytes.resize(n_bytes, 0);
         self.logits_buf
@@ -2065,7 +2139,14 @@ impl CudaSession {
         f32_slice_to_bytes(embd_row, &mut self.host_bytes);
         self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
         let mut layers = Vec::with_capacity(self.n_gpu_layers);
-        self.run_forward_internal(pos, 1, true, false, None, Some(&mut layers))?;
+        self.run_forward_internal(
+            pos,
+            1,
+            LmHeadMode::LastToken,
+            false,
+            None,
+            Some(&mut layers),
+        )?;
         self.host_bytes.resize(self.cfg.vocab * 4, 0);
         self.logits_buf
             .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
@@ -2094,7 +2175,14 @@ impl CudaSession {
         let mut embed = vec![0.0f32; self.cfg.d_model];
         bytes_to_f32_slice(&eb, &mut embed)?;
         let mut layers = Vec::with_capacity(self.n_gpu_layers);
-        self.run_forward_internal(pos, 1, true, false, None, Some(&mut layers))?;
+        self.run_forward_internal(
+            pos,
+            1,
+            LmHeadMode::LastToken,
+            false,
+            None,
+            Some(&mut layers),
+        )?;
         self.host_bytes.resize(self.cfg.vocab * 4, 0);
         self.logits_buf
             .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
@@ -2121,11 +2209,17 @@ impl CudaSession {
         f32_slice_to_bytes(x_in, &mut self.host_bytes);
         self.x_buf.upload_bytes(&self.stream, 0, &self.host_bytes)?;
         let mut layers = Vec::with_capacity(self.n_gpu_layers);
-        self.run_forward_internal(start_pos, batch, true, false, None, Some(&mut layers))?;
-        let last_off = (batch - 1) * self.cfg.vocab * 4;
+        self.run_forward_internal(
+            start_pos,
+            batch,
+            LmHeadMode::LastToken,
+            false,
+            None,
+            Some(&mut layers),
+        )?;
         self.host_bytes.resize(self.cfg.vocab * 4, 0);
         self.logits_buf
-            .download_bytes(&self.stream, last_off, &mut self.host_bytes)?;
+            .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
         self.stream.sync()?;
         self.kv.kv_len = start_pos + batch;
         let mut logits = vec![0.0f32; self.cfg.vocab];
@@ -2158,11 +2252,17 @@ impl CudaSession {
         let mut embed = vec![0.0f32; d];
         bytes_to_f32_slice(&eb, &mut embed)?;
         let mut layers = Vec::with_capacity(self.n_gpu_layers);
-        self.run_forward_internal(start_pos, batch, true, false, None, Some(&mut layers))?;
-        let last_off = (batch - 1) * self.cfg.vocab * 4;
+        self.run_forward_internal(
+            start_pos,
+            batch,
+            LmHeadMode::LastToken,
+            false,
+            None,
+            Some(&mut layers),
+        )?;
         self.host_bytes.resize(self.cfg.vocab * 4, 0);
         self.logits_buf
-            .download_bytes(&self.stream, last_off, &mut self.host_bytes)?;
+            .download_bytes(&self.stream, 0, &mut self.host_bytes)?;
         self.stream.sync()?;
         self.kv.kv_len = start_pos + batch;
         let mut logits = vec![0.0f32; self.cfg.vocab];
