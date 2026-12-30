@@ -40,10 +40,10 @@
 
 - [README (English)](https://github.com/acmeai-vn/acme-engine/blob/main/README.md)
 - [README (Vietnamese)](https://github.com/acmeai-vn/acme-engine/blob/main/README.vi.md)
-- [Changelog (VI)](https://github.com/acmeai-vn/acme-engine/blob/main/docs/changelog.vi.md)
-- [Technical Manual (VI)](https://github.com/acmeai-vn/acme-engine/blob/main/docs/manual.vi.md)
-- [Architecture Overview (VI)](https://github.com/acmeai-vn/acme-engine/blob/main/docs/architecture.vi.md)
-- [Specs (v0–v7 & ILP)](https://github.com/acmeai-vn/acme-engine/tree/main/docs/specs)
+- [Architecture Overview (English)](https://github.com/acmeai-vn/acme-engine/blob/main/docs/architecture.md) · [Vietnamese](https://github.com/acmeai-vn/acme-engine/blob/main/docs/architecture.vi.md)
+- [Changelog (English)](https://github.com/acmeai-vn/acme-engine/blob/main/docs/changelog.md) · [Vietnamese](https://github.com/acmeai-vn/acme-engine/blob/main/docs/changelog.vi.md)
+- [Technical Manual (English)](https://github.com/acmeai-vn/acme-engine/blob/main/docs/manual.md) · [Vietnamese](https://github.com/acmeai-vn/acme-engine/blob/main/docs/manual.vi.md)
+- [Specs (v0–v7 & ILP, VI)](https://github.com/acmeai-vn/acme-engine/tree/main/docs/specs)
 
 ## Roadmap
 

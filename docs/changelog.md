@@ -1,0 +1,351 @@
+<p align="center">
+  <a href="changelog.md">English</a> | <a href="changelog.vi.md">Tiếng Việt</a>
+</p>
+
+# Version & Technology History — ACME Engine (`acme-engine`)
+
+This document tracks every release of **ACME Engine (`acme-engine`, originally developed as Engine B / `minimind-engine`)** from `v0.0.0` through **`v0.9.3`**. Each milestone documents:
+1. **Technologies & techniques applied** (with upstream paper/documentation links and internal specs/code).
+2. **Bottlenecks or problems solved**.
+3. **Measured results** (on reference hardware `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics`, models `Qwen3-0.6B` and `MiniMind-3`).
+
+> Competitor baseline: **`llama.cpp b13141`** (Vulkan `-ngl 99 -fa 1` on `qwen3-0.6b-q4_k_m-pad.gguf`): `pp512 / tg128` = **`2393.88 / 79.79 tok/s`** (`kv=q8_0`), **`2594.68 / 79.94 tok/s`** (`kv=f16`).
+
+---
+
+## Evolution Overview (`v0` → `v0.9.3`)
+
+| Version | Commit / Status | `Qwen3-0.6B` `pp512 / tg128` | Key Milestone |
+|---|---|---:|---|
+| **`v0.0.0` (`v0`)** | foundation | `1.5 / 1.4` *(1T `scalar` `F16`, 16/16)* | First pure-Rust GGUF inference run, `0` proc-macros |
+| **`v0.1.0` (`v1`)** | threads + SIMD | `45.6 / 33.3` *(8T `avx2` `Q4_0`)* | `Q8_0`/`Q4_0`, `ThreadPool`, `AVX2`/`NEON`, chat CLI |
+| **`v0.2.0` (`v2`)** | K-quants + CPU FA | `167.4 / 26.4` *(8T `avx512` `Q4_K_M + q8`)* | `Q4_K_M`/`Q6_K`, `AVX-512`, `KV q8`/`shift`, CPU Flash-Attention |
+| **`v0.3.0` (`v3`)** | first `wgpu` GPU | `474.0 / 51.5` *(Full-GPU `wgpu`)* | Hybrid/Full-GPU via WebGPU (`WGSL`), `2.83×` CPU prefill |
+| **`v0.4.0` (`v4`)** | Serving & Speculative | `468.4 / 51.6` *(Full-GPU `wgpu`)* | OpenAI HTTP/SSE, Grammar/`VocabTrie`, Tool Calling, Speculative, Continuous Batching |
+| **`v0.5.0` (`v5`)** | Major CPU/GPU jump | `759.9 / 66.5` *(GPU)* · `558.6 / 63.5` *(CPU)* | `Repacked4x4`, 1-submit `wgpu`, `KV Q8_G`, **CPU `q8` decode `+71.7%` vs `llama.cpp`** |
+| **`v0.6.0` (`v6`)** | VNNI & Split-K | `746.2 / 62.8` *(Win Balanced)* | Fused norm/swiglu+quant, `Repacked8x8`, Split-K `wgpu`, `vec4` GEMV |
+| **`v0.6.1` (`v6.1`)** | CPU bottleneck fix | `792.9 / 71.6` *(GPU)* · `522.5 / 70.4` *(CPU)* | Dynamic stealing grain `[1..16]`, GQA KV-sharing, L1D `MT=8`, `2.6×` faster load |
+| **`v0.7.0` (`v7`)** | `b5d3940` | `1567.4 / 78.7` *(Native Vulkan)* | Native Vulkan 1.3 (`ash`, `coopmat` + `dp4a`), **`2.04×` `wgpu` prefill** |
+| **`v0.7.1` (`v7.1`)** | `620eb78` | `2428.2 / 76.3` *(Vulkan `Q4_K_M q8`)* | `coopmat_128` `128×64`, group-8 `uvec4`, fused RoPE/KV — **prefill `+2.0%` vs `llama.cpp`** |
+| **`v0.7.2`** *(ILP P1)* | `5931436` | — *(quantization pipeline)* | Two-constraint True-Fisher ILP Phase 1 (`profile-kernels`, `--plan`) |
+| **`v0.8.0`** *(ILP P2 + 3 proposals)* | `6d6a80b` | `2410.0 / 75.7` *(`Q4_K_M`)* · **`2358.0 / 82.6`** *(`ilp-fast+AquaPIC`)* | `Q5_0`/`IQ4_NL`, `AquaPIC` GPTQ, Stage 2 kernels, `KVBits` `MMKV` v1 (**`57.3×` KV compression**) |
+| **`v0.8.1`** *(Pack 1)* | verified | `2432.9 / 80.7` *(`Q4_K_M q8`)* · **`2346.7 / 84.8`** *(`ilp-fast+AquaPIC`)* | `Q6_K` 8-block `105×uvec4` zero-pad, 4-row pair-interleaved `matvec`, `kv=f16` zero-conv FA, `coopmat_128` `XBuf uvec4` |
+| **`v0.8.2`** *(Pack 2)* | `3a8050b` | **`KVBits r=64`**: `1753.6 / 69.5` *(`pp512`)* · `1004.8 / 62.0` *(`pp2048`)* | Transposed `f16x2` `E/D`, Split-K + GQA + `uvec4` + `dp4a` + fused `Q8_1` (**`2.29×–4.46×` faster decode**) |
+| **`v0.8.3`** *(XGrammar)* | `b805a41` | **`Qwen3-0.6B` JSON Schema**: **`82.68` vs `82.29 tok/s`** *(~100% free decode)* | XGrammar adaptive mask cache (`6.083 →` **`0.014 ms/tok`**), server `GrammarCache`, Vulkan GPU masked Top-K |
+| **`v0.8.4`** *(NumericBridge)* | `6d9a1c4` | — *(diagnostic harness, `0` hot-path overhead)* | Per-layer cross-backend trace + auto-bisect (`acme-engine parity`, `tests/parity_bridge.rs`), pinpoints `Q8_G` `L0` noise on `Qwen3` |
+| **`v0.9.0`** *(Speculative v2)* | `ec6d85a` | **`247.0 tok/s`** *(repeat `100%`)* · **`220.7 tok/s`** *(`bench`)* · **`40.8 tok/s`** *(`F16+Q4_K_M`)* | Vulkan 1-submit Batched Verify (`VkVerifyBuffers`), Prompt Lookup N-gram (`--draft-ngram`, 0 draft model), RDNA3 `flash_attn_prefill_coopmat` fix |
+| **`v0.9.1`** *(EAGLE-3 sidecar)* | `a02691b` | **`F16` + SpecForge**: **`35.8 tok/s`** *(`+30%` vs `27.5`)* · **`Q4_K_M`**: `61.3%` accept (`K=8`) | **`LlamaForCausalLMEagle3`** sidecar (`MMEG` v1), HF converter (`convert_hf_eagle3.py`), Colab GPU trainer (`train_eagle3.py`), 3-layer Vulkan feature tap (`0` shader edits) |
+| **`v0.9.2`** *(EAGLE-3 GPU Draft)* | `7ab805e` | **`Q4_K_M`**: **`103.4 tok/s`** *(`+26.6%` vs `81.7`)* · **`F16`**: **`77.4 tok/s`** *(`2.94×` vs `26.3`)* | `VkEagleDraft` 1-layer GPU Vulkan (`0` `.spv` edits, `Q8_0` default, `Q4_0` via `MM_EAGLE3_GPU_QUANT=q4`), GPU Verify Batch Argmax (`B × 8 B`), Auto-Bypass `K=0` (draft `10.3 → 1.63 ms/tok`, **`6.3×`**) |
+| **`v0.9.3`** *(Small-Batch `dp4a`)* | current | **`bench ngram`**: **`320.7 tok/s`** *(`4.05×`)* · **`E3 Q4_K_M`**: **`131.1 tok/s`** *(`1.53×`)* | 4 shaders `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, `0` shared mem, `0` spill), **`56` SPIR-V shaders**, verify `~25 → ~15.5 ms`, 5-tok prefill `47.9 → 18.2 ms` |
+
+---
+
+## Detailed Release Notes
+
+### `v0.0.0` (`v0`) — Minimal Pure-Rust Foundation
+- **Spec:** [`B-v0-spec.md`](specs/B-v0-spec.md)
+- **Technologies / techniques applied:**
+  - Zero-copy [GGUF v2/v3](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) reader via [`memmap2`](https://docs.rs/memmap2/0.9.5/memmap2/).
+  - Decoder-only Transformer blocks: [RMSNorm (`arXiv:1910.07467`)](https://arxiv.org/abs/1910.07467), [RoPE (`arXiv:2104.09864`)](https://arxiv.org/abs/2104.09864), [SwiGLU (`arXiv:2002.05202`)](https://arxiv.org/abs/2002.05202), [GQA (`arXiv:2305.13245`)](https://arxiv.org/abs/2305.13245).
+  - GPT-2 byte-level BPE ([Radford et al., 2019](https://cdn.openai.com/better-language-models/language_models_are_unsupervised_multitask_learners.pdf)) and deterministic [ChaCha20 (RFC 8439)](https://datatracker.ietf.org/doc/html/rfc8439) RNG.
+  - **0 proc-macro crates**, hand-written `AppError`, CLI parser, and zero-heap-alloc decode hot path (static `Scratch`).
+- **Problem solved:** Establish a fully self-contained Rust inference engine that builds/checks even without a C/MSVC linker and runs `F32`/`F16` checkpoints as an exact numerical baseline.
+- **Result:** `Qwen3-0.6B F16` (1T `scalar`, 16/16): **`1.5 / 1.4 tok/s`**, `1,200 MB` RSS — a clean numerical oracle for all later versions.
+
+---
+
+### `v0.1.0` (`v1`) — Multithreaded CPU, SIMD & `Q8_0`/`Q4_0`
+- **Spec:** [`B-v1-spec.md`](specs/B-v1-spec.md)
+- **Technologies / techniques applied:**
+  - 32-element block quantization [`Q8_0` / `Q4_0`](https://github.com/ggml-org/ggml/blob/master/ggml/src/ggml-quants.c) with dynamic `Q8_0` activations.
+  - Runtime SIMD dispatch: [Intel AVX2 + FMA + F16C](https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html) and [ARM NEON / `sdot` (`dotprod`)](https://developer.arm.com/architectures/instruction-sets/intrinsics/).
+  - Hand-rolled fixed `ThreadPool` (`spin-then-park` avoiding OS mutex overhead) + `mmap` prefetch (`PrefetchVirtualMemory` / `posix_fadvise`).
+- **Problem solved:** Overcome `v0`'s slow `1.4 tok/s` single-threaded scalar speed and high RAM footprint.
+- **Result:**
+  - `Qwen3-0.6B` (8T `avx2`): `F16` `31.3 / 25.1` (**~20×** `v0`), `Q8_0` `40.8 / 30.8`, **`Q4_0` `45.6 / 33.3 tok/s`** (`730 MB` RSS).
+  - `MiniMind-3` (64M, 8T `avx2`): `Q4_0` **`370.2 / 268.8 tok/s`** (`63 MB` RSS).
+
+---
+
+### `v0.2.0` (`v2`) — `Q4_K_M`/`Q6_K`, AVX-512, CPU Flash-Attention & `KV shift`
+- **Spec:** [`B-v2-spec.md`](specs/B-v2-spec.md)
+- **Technologies / techniques applied:**
+  - K-quants [`Q4_K` / `Q4_K_M` / `Q6_K`](https://github.com/ggml-org/llama.cpp/pull/1684) (`QK_K = 256`, super-block scales/mins).
+  - [Intel AVX-512 F/BW/VL + VNNI](https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html) for `i8×u8` dot products.
+  - [FlashAttention-2 (`arXiv:2307.08691`)](https://arxiv.org/abs/2307.08691) online-softmax tiling (`Bk = 64`) on CPU (never allocates `T×T` matrix).
+  - [StreamingLLM Attention Sinks (`arXiv:2309.17453`)](https://arxiv.org/abs/2309.17453) for `--kv-mode shift` + `KV f16`/`q8` with in-place RoPE re-rotation.
+- **Problem solved:** Higher compression with better quality than `Q4_0`, batched GEMM prefill, long conversations beyond `ctx` without `ContextOverflow` crashes, and smaller KV RAM.
+- **Result:**
+  - `Qwen3-0.6B Q4_K_M + KV q8` (8T `avx512`): **`167.4 / 26.4 tok/s`** (**`3.67×`** `v1` prefill), RSS down to **`474 MB`**.
+  - `MiniMind-3 Q4_K_M + KV q8` (8T `avx512`): **`1253.2 / 301.7 tok/s`** (`54 MB` RSS).
+  - Quantization quality: `Q8_0` ΔPPL `0.44%–1.13%`; `Q4_K_M` Top-1 agreement `76.64%–80.74%`.
+
+---
+
+### `v0.3.0` (`v3`) — Cross-Platform GPU Compute via `wgpu` (`WGSL`)
+- **Spec:** [`B-v3-spec.md`](specs/B-v3-spec.md)
+- **Technologies / techniques applied:**
+  - [WebGPU / WGSL](https://www.w3.org/TR/webgpu/) via [`wgpu =24.0.5`](https://docs.rs/wgpu/24.0.5/wgpu/) (`Vulkan`/`DX12`/`Metal`, **0 `unsafe`** inside `src/gpu/`).
+  - Hybrid (`prefill` GPU + `decode` CPU) and Full-GPU (`--gpu-offload all`) modes, chunked via `--gpu-prefill-chunk` to avoid Windows TDR (`WATCHDOG 141`).
+  - GPU-side `argmax` to avoid transferring full logits back to CPU.
+- **Problem solved:** Harness parallel iGPU/GPU compute (especially for long prompt prefill) without requiring a CUDA SDK.
+- **Result:**
+  - `Qwen3-0.6B Q4_K_M + KV q8` (Radeon 780M): Hybrid **`460.4 / 24.5 tok/s`** (**`2.75×`** CPU `v2`); Full-GPU **`474.0 / 51.5 tok/s`** (**`2.83×`** prefill, **`1.95×`** decode vs CPU `v2`).
+  - `MiniMind-3` Full-GPU: **`2811.0 / 250.5 tok/s`**.
+
+---
+
+### `v0.4.0` (`v4`) — OpenAI HTTP Server, Grammar, Speculative & Continuous Batching
+- **Spec:** [`B-v4-spec.md`](specs/B-v4-spec.md)
+- **Technologies / techniques applied:**
+  - Pure-`std` JSON parser ([RFC 8259](https://datatracker.ietf.org/doc/html/rfc8259)) and HTTP/1.1 + SSE ([WHATWG SSE](https://html.spec.whatwg.org/multipage/server-sent-events.html)) (`0` `serde`, `0` `tokio`, `0` `unsafe`).
+  - Pushdown Grammar / JSON Schema / [GBNF](https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md) + `VocabTrie` (`0` heap alloc during mask computation) and Tool Calling.
+  - Lossless [Speculative Decoding (`arXiv:2211.17192`)](https://arxiv.org/abs/2211.17192) (Leviathan et al., adaptive `K` + `KvCache::truncate`).
+  - [Orca Continuous Batching (OSDI'22)](https://www.usenix.org/conference/osdi22/presentation/yu) and Prefix Caching for shared KV prefixes.
+- **Problem solved:** Move from CLI experiments to an OpenAI-compatible serving engine supporting strict JSON schemas, draft-model acceleration, and multi-user concurrency.
+- **Result:**
+  - `VocabTrie compute_mask`: `0.012 ms/tok` (`Part A 78M`), `6.134 ms/tok` (`Qwen3-0.6B`, `vocab=151,643`).
+  - 4-slot Continuous Batching: **`250.1 tok/s`** (**`1.49×`** vs 1 slot `167.5 tok/s`).
+  - Prefix Caching: **`-76.2%` TTFT** (`291.1 ms → 69.2 ms`).
+  - Speculative (`Qwen3 F16` + `Q4_K_M`): `accept_rate = 97.4%`, decode `1.06×` (gains increase with smaller drafts).
+
+---
+
+### `v0.5.0` (`v5`) — Major CPU & `wgpu` Breakthrough (`Repacked4x4`, 1-Submit, `Q8_G`)
+- **Spec:** [`B-v5-spec.md`](specs/B-v5-spec.md)
+- **Technologies / techniques applied:**
+  - CPU: compact offset-0 4-row `RepackedWeights` (`align(16)`) + fused `QKV`/`GateUp`, L2-blocked 16-token SIMD GEMM panels, SIMD `axpy_f16`/`f32`, dynamic `AtomicUsize` work-stealing `ThreadPool`.
+  - KV Cache: sub-group quantization **`Q8_G`** (`G=32` for `head_dim=128/96`, `G=16` for `head_dim=80`) reducing K-outlier error.
+  - GPU `wgpu`: single **`CommandEncoder` + single `ComputePass` + single `queue.submit`**, `argmax_topk.wgsl` readback capped at `1,024 B`, `vec4<f32>` tiled GEMM (`16 KB` LDS).
+- **Problem solved:** Eliminate per-layer `queue.submit` overhead on GPU, eliminate strided weight reads & repeated dequantization on CPU, and dramatically boost `KV q8` accuracy.
+- **Result:**
+  - **CPU `Qwen3-0.6B Q4_K_M + KV q8`:** `558.6 /` **`63.5 tok/s`** (**`+71.7%` faster than `llama.cpp` `36.98 tok/s`**!); `KV f16`: **`721.1 / 73.0 tok/s`** (**`6.93× / 5.70×`** `v0.4.0`).
+  - **Full-GPU `wgpu` `Qwen3-0.6B Q4_K_M`:** `783.4 / 66.6` (`kv=f16`), `759.9 / 66.5` (`kv=q8`) — reaching **81–87% of `llama.cpp` Vulkan decode** despite `WGSL` limits.
+  - Top-1 agreement `Qwen3 Q4_K_M + KV q8`: `66.09%` (`v2`) → **`77.78%`**.
+  - `MiniMind-3`: CPU 8T **`4685.7 / 544.8`**, GPU **`3797.2 / 409.8 tok/s`**.
+
+---
+
+### `v0.6.0` (`v6`) — 512-bit VNNI, `Repacked8x8` & Split-K `wgpu`
+- **Spec:** [`B-v6-spec.md`](specs/B-v6-spec.md)
+- **Technologies / techniques applied:**
+  - CPU: fused `rmsnorm_quantize_*` / `swiglu_quantize_*`, `gemv_4rows_{q6k,q8_0}_vnni512`, `dot_i8_i8_vnni512` (64 elems/iter), `--repack-width <4|8|auto>` (`Repacked8x8` `align(32)`), guarded `_mm_prefetch`.
+  - GPU `wgpu`: `matvec_*_subgroup.wgsl` (`vec4<f32>`), Split-K Flash-Decoding (`flash_attn_decode_splitk.wgsl` with `subgroupShuffleXor` for `n_kv >= 128`), fused `qk_norm_rope.wgsl`, `8×4` `matmul_*.wgsl`.
+- **Problem solved:** Cut intermediate memory round-trips between RMSNorm/SwiGLU and quantization, and improve long-context GPU Flash-Attention decode bandwidth.
+- **Result:** Reduced GPU per-token dispatch count; exposed static GEMV straggler + `ucrtbase!roundf/expf` overhead on CPU (fixed completely in `v0.6.1`).
+
+---
+
+### `v0.6.1` (`v6.1`) — CPU Bottleneck Fix, GQA KV-Sharing & L1D `MT=8`
+- **Spec:** [`B-v6-spec.md`](specs/B-v6-spec.md)
+- **Technologies / techniques applied:**
+  - Restored dynamic work-stealing GEMV with `grain` clamped to `[1, 16]` + GQA KV-sharing (`flash_kv_group_online`).
+  - Replaced `ucrtbase!roundf/expf` in `quantize_block_q8_{k,0}`, `rmsnorm_scale_slice`, and `swiglu_slice` with register-only AVX-512/AVX2 SIMD (`f64→f32` degree-9 `exp(-g)`).
+  - L1D-blocked `gemm_mtile4_*` (`MT=8`), `DEFAULT_PREFILL_BATCH=512`, parallelized `RepackedWeights` via `std::thread::scope`.
+- **Problem solved:** Eliminated 8-thread `Condvar` stragglers, CRT math overhead, and slow model load times.
+- **Result:**
+  - CPU 8T `Qwen3-0.6B Q4_K_M`: `KV f16` rebounded to **`522.5 / 70.4 tok/s`** (**`+135%` decode vs `v0.6.0`**), `KV q8` **`408.1 / 61.7 tok/s`** (**`+83.4%` faster than `llama.cpp` `33.65`**).
+  - Full-GPU `wgpu` `Q4_K_M + KV q8`: **`792.9 / 71.6 tok/s`** (**92.5%** of `llama.cpp` decode).
+  - Model load time (`load_ms`): `Qwen3-0.6B` **`~555 ms → 194 ms`**, `MiniMind-3` **`39.4 ms → 13.3 ms`**.
+
+---
+
+### `v0.7.0` (`v7`, `b5d3940`) — Native Vulkan 1.3 Compute Backend (`coopmat` + `dp4a`)
+- **Spec:** [`B-v7-spec.md`](specs/B-v7-spec.md)
+- **Technologies / techniques applied:**
+  - [Vulkan 1.3](https://registry.khronos.org/vulkan/specs/1.3-extensions/html/vkspec.html) dynamically loaded via [`ash =0.38.0`](https://docs.rs/ash/0.38.0/ash/) (`loaded`, **0 C-SDK, 0 proc-macros**).
+  - [`VK_KHR_cooperative_matrix`](https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_cooperative_matrix.html) (`16×16×16` `f16×f16 + f32 → f32`) for RDNA3 matrix-core prefill.
+  - [`SPV_KHR_integer_dot_product`](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_integer_dot_product.html) / `GL_EXT_integer_dot_product` (`dotPacked4x8EXT`) + `Q8_1` activations for decode.
+  - [`VK_KHR_synchronization2`](https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_synchronization2.html) (`vkQueueSubmit2`, `vkCmdPipelineBarrier2`), `64 B` Push Constants, `VkArenaAllocator` + `HOST_CACHED` staging.
+- **Problem solved:** Break past `wgpu`/`WGSL` limits (`naga 24.0.0` lacks `f16`, `dot4I8Packed`, and `coopmat`), doubling GPU prefill throughput and cutting `wgpu` memory overhead.
+- **Result:**
+  - `Qwen3-0.6B Q4_K_M`: `kv=q8` **`1567.4 / 78.7 tok/s`** (**`2.04×`** `wgpu`, **97.1%** of `llama.cpp` decode), `kv=f16` **`1577.9 / 75.7 tok/s`** (**`2.01×`** `wgpu`).
+  - `Qwen3-0.6B Q8_0 kv=f16`: **`1340.0 / 42.1 tok/s`**, **`-391 MB`** peak RSS vs `wgpu`.
+  - `MiniMind-3 Q4_K_M q8`: **`6691.0 / 530.4 tok/s`** (`5.8 ms` load).
+
+---
+
+### `v0.7.1` (`v7.1`, `620eb78`) — RDNA3 Tuning (`coopmat_128`, `uvec4`, Fused RoPE/KV)
+- **Spec:** [`B-v7-spec.md`](specs/B-v7-spec.md)
+- **Technologies / techniques applied:**
+  - 5 `coopmat_128` shaders (`BM=128, BN=64`, `19.0 KB` `uint`-LDS, direct `coopMatStore`, `f16x2` activation flow), `DEFAULT_GPU_PREFILL_CHUNK = 512`.
+  - `uvec4` (`16 B`)-aligned 8-block packing for `Q8_0` (`272 B / 256 elems`) and `Q4_0` (`144 B / 256 elems`).
+  - GPU Token Embedding (`embed_tokens.comp`), Wave32 `16`-row/WG `dp4a` + `MUL_MAT_ADD`, fused `qk_norm_rope + kv_append`, GQA register Split-K Flash-Decoding emitting `Q8_1` directly.
+- **Problem solved:** Close the remaining prefill gap vs `llama.cpp` caused by smaller `BM=64` tiles and separate `f32`/embed/barrier passes.
+- **Result:**
+  - **`Qwen3-0.6B Q4_K_M + KV q8`:** **`2428.2 / 76.3 tok/s`** (**`+2.0%` faster prefill than `llama.cpp`**, **`1.55×`** `v7.0`, **`3.01×`** `wgpu`).
+  - `Qwen3-0.6B Q4_K_M + KV f16`: **`2214.1 / 66.6`** (**`1.40×`** `v7.0`); `Q8_0 f16`: **`2036.0 / 42.1`** (**`1.52×`** `v7.0`, `-454.7 MB` RSS).
+  - `MiniMind-3 Q4_K_M q8`: **`9907.9 / 565.8 tok/s`** (**`1.48×`** `v7.0`, `52 ms` first token).
+
+---
+
+### `v0.7.2` (`5931436`) — Two-Constraint True-Fisher ILP Quantization (Phase 1)
+- **Spec:** [`B-ilp-quant-spec.md`](specs/B-ilp-quant-spec.md)
+- **Technologies / techniques applied:**
+  - Mixed-precision quantization via **True-Fisher** storage–latency Integer Linear Programming ([`arXiv:2612.31117`](https://arxiv.org/abs/2612.31117)), solved by [HiGHS / `scipy.optimize.milp`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.milp.html) (with pure-NumPy fallback).
+  - Engine-specific structural constraints: preserve `QKV`/`Gate+Up` fusion, avoid double activation quantization, sum Fisher scores across tied embeddings, exclude `F16` by default on Vulkan.
+  - Added `acme-engine profile-kernels`, `--plan <plan.json>` in `quantize`, and bit-accurate `quant_sim.py`.
+- **Problem solved:** Replace hard-coded `Q4_K_M` heuristics with backend-specific measured storage/latency optimal assignments.
+- **Result:** End-to-end 4-step pipeline verified on `MiniMind-3` and `Qwen3-0.6B` (`quant_sim.py` matches Rust within `<= 1e-5`), keeping **0 new Rust crates** and **0 proc-macros**.
+
+---
+
+### `v0.8.0` (`6d6a80b`) — ILP Phase 2 (`Q5_0`/`IQ4_NL`) + `AquaPIC` + Stage 2 Kernels + `KVBits` (`MMKV` v1)
+- **Spec:** [`B-ilp-quant-spec.md §7–8`](specs/B-ilp-quant-spec.md), [`manual.md §6.11`](manual.md)
+- **Technologies / techniques applied:**
+  - **ILP Phase 2:** full **`Q5_0`** (`5.50 bpe`) and **`IQ4_NL`** (`4.50 bpe`, 16-centroid non-linear LUT) support across CPU/SIMD/`wgpu`/Vulkan, `acme-engine ppl`, `recalibrate_latency.py` (max error `11.4% → 0.2%`), `--target-tok-s`.
+  - **Proposal 1 — [`AquaPIC` (`arXiv:2612.36316`)](https://arxiv.org/abs/2612.36316) / [GPTQ (`arXiv:2210.17323`)](https://arxiv.org/abs/2210.17323):** offline per-layer block-Cholesky error compensation (`compensate_aquapic.py`), `0` runtime cost.
+  - **Proposal 2 — Stage 2 Kernel Opts:** CPU AVX-512 `gemm_mtile4_{q4k,q6k}_vnni512` (`<= 19` live ZMM, dequantized once across panels) + GQA-fused `cvt_f16_to_f32`; Vulkan `Q6_K` `14×uvec4 = 224 B`, `uvec2 q8_v2[]`, `coopmat_128` `BK=64` (`31.0 KB` LDS), Wave32 `qk_norm_rope`.
+  - **Proposal 3 — [`KVBits` *"The 2KB Token"* (`arXiv:2612.40502`)](https://arxiv.org/abs/2612.40502):** binary sidecar `MMKV` v1 (SVD + KL self-distillation), runtime `kvbits.rs` (`0 unsafe`, `0` decode alloc) executing **Absorbed Latent Attention** directly on group-32 `int4` codes (CPU + Native Vulkan, 3 new shaders → `51` SPIR-V total).
+- **Problem solved:** Fill the `4.5–6.5 bpe` Pareto gap, recover deep-quant quality at zero runtime cost, push `Q4_K_M` / `ilp-fast` past `llama.cpp`, and shrink long-context KV VRAM dramatically.
+- **Result:**
+  - **`Qwen3-0.6B ilp-fast + AquaPIC`** (`damp=0.10`, `369.6 MB`, `931 MB` RSS): PPL `102.87 →` **`96.21`** (**better than `Q4_K_M` `97.38`**, near `F16` `94.60`), Vulkan `kv=q8` **`2358.0 / 82.6 tok/s`** (**`+3.5%` decode vs `llama.cpp` `79.79`**).
+  - **`MiniMind-3 ilp-p2 + AquaPIC`:** PPL dropped `719.24` (`Q4_K_M`) → `714.06` (RTN) → **`670.16`**.
+  - **Same `Q4_K_M` (Stage 2):** Vulkan `kv=q8` `2381.4 / 72.4 →` **`2410.0 / 75.7 tok/s`** (**`+0.7%` prefill vs `llama.cpp`**); CPU 8T `kv=f16` `522.5 / 70.4 →` **`691.6 / 75.4 tok/s`** (**`+32.4%` prefill, `+7.1%` decode**).
+  - **`KVBits` (`Qwen3-0.6B`, `ctx=2304`):** KV VRAM dropped from `252.0 MB` (`f16`) / `141.8 MB` (`q8`) → **`4.4 MB` (`r=64`, `57.3×`, `2,016 B/tok`)** / **`8.9 MB` (`r=128`, `28.3×`)**; 100-step CPU KL healing lowered PPL `599,342 → 4,338` (`138×`↓); initial speed was slow (`1573.7 / 30.3` at `pp512`, `918.1 / 20.7` at `pp2048`).
+
+---
+
+### `v0.8.1` *(Pack 1 — verified)* — Pushing `Q4_K_M` Past `llama.cpp`
+- **Technologies / techniques applied:**
+  - **1A — Zero-pad 8-block `uvec4` packing for `Q6_K` (`105 × uvec4 = 1,680 B / 8 blocks`, tail `1 + rem × 13`):** eliminates `14 B` padding per block (`-6.25%` VRAM on `Qwen3-0.6B` `133 MB` `lm_head`) across [`src/gpu_vk/buffer.rs`](../src/gpu_vk/buffer.rs), [`src/profile_kernels.rs`](../src/profile_kernels.rs), and all 5 `Q6_K` shaders.
+  - **1B — `matvec_{q4_k,q6_k}_dp4a` 4-row/subgroup (`local_size = 32×4`) + branchless `scale/min` + pair-interleaved loads:** tested 8-row/subgroup (`32×2`) which reduced RDNA3 occupancy on medium matrices (`qkv_fused 72.5 → 86.1 µs`), so kept **4-row/subgroup** with branchless & pair-interleaved loads.
+  - **1C — Fast `kv=f16` Flash-Attention + `split_count = div_ceil(128)`:** [`flash_attn_prefill_coopmat.comp`](../src/gpu_vk/shaders/flash_attn_prefill_coopmat.comp) uses `uint[16 * 68]` (`f16x2`) with zero-convert `kv=f16` copy; [`flash_attn_decode_splitk_part.comp`](../src/gpu_vk/shaders/flash_attn_decode_splitk_part.comp) hoists `kv_type` branching outside the `t` loop.
+  - **1D — `matmul_{q4_k,q6_k}_coopmat_128` 128-bit `uvec4` `XBuf` loads:** cuts A-matrix load instructions by `4×` (kept `smem_c[4 * 256]` after RDNA3 driver miscompiled looped `coopMatStore`).
+- **Problem solved:** Remove `6.25%` wasted `Q6_K` bandwidth, hide DRAM latency in `matvec`, eliminate unnecessary `f16→f32→f16` conversions for `kv=f16`, and cut prefill A-matrix loads `4×`.
+- **Result (same-session `v0.8.2` vs `llama.cpp b13141` `2374.29 / 80.76` `kv=q8_0`, `2678.50 / 81.87` `kv=f16`):**
+  - Micro-profiles: `lm_head q6_k` `3328.9 →` **`3225.1 µs` (`-103.8 µs`)**, `ffn_gate_up_fused q6_k` `144.9 →` **`136.8 µs`**, `ffn_down q6_k` `70.9 →` **`68.2 µs`**, `lm_head q4_k` `2302.7 →` **`2255.4 µs`**.
+  - **`Q4_K_M kv=q8`:** `2410.0 / 75.7 →` **`2432.9 / 80.7 tok/s`** (**prefill `+2.5%` vs `llama.cpp`, decode `99.9%` even at `pos=512..639` vs `0..127`!**).
+  - **`Q4_K_M kv=f16`:** `2410.0 / 72.7 →` **`2464.0 / 76.1 tok/s`** (`+54.0` prefill, `+3.4` decode).
+  - **`ilp-fast + AquaPIC kv=q8` (`370 MB`, `931 MB` RSS, PPL `96.21`):** **`2346.7 / 84.8 tok/s`** (**decode `+5.0%` faster than `llama.cpp`!**).
+  - **`MiniMind-3 Q4_K_M kv=q8`:** prefill exceeded **`10,364 tok/s`** (`6.1 ms` load).
+
+---
+
+### `v0.8.2` *(Pack 2 — verified)* — `2.29×–4.46×` Faster Vulkan `KVBits`
+- **Technologies / techniques applied:**
+  - **2B — Coalesced transposed `f16x2` `E/D` matrices + parallel [`kvbits_encode.comp`](../src/gpu_vk/shaders/kvbits_encode.comp):** `2×` less VRAM & read bandwidth for `E_kv`, `D_k_t`, `D_v_t`; 100% coalesced Wave32 reads; grid expanded to `(n_tok, 2, s_words)` × `8` Wave32/WG.
+  - **2A + 2C — Split-K + GQA-grouped + `uvec4` + `dp4a` Decode + fused `Q8_1` out:** [`flash_attn_kvbits_decode.comp`](../src/gpu_vk/shaders/flash_attn_kvbits_decode.comp) (`16.5 KB` LDS) quantizes `q_lat` to `int8` using `dotPacked4x8EXT` and reads `uvec4` codes; new **`flash_attn_kvbits_decode_reduce.comp`** (`52` SPIR-V total) reduces Split-K, projects coalesced `f16x2` `d_v_t`, and writes `Q8_1` directly (drops 28 extra dispatches/token, `0` GPU alloc).
+  - **2D — Tiled GQA `uvec4` + `dp4a` Prefill ([`flash_attn_kvbits_prefill.comp`](../src/gpu_vk/shaders/flash_attn_kvbits_prefill.comp)):** 4 query tokens/WG (`12.25 KB` LDS), optional `f16x2` output for `coopmat_128` `Wo`.
+- **Problem solved:** Fix slow initial `KVBits` decode (`20–30 tok/s`) caused by low WG parallelism, strided `FP32` `E/D` reads, and scalar `int4` decoding.
+- **Result (`Qwen3-0.6B Q4_K_M`, Vulkan Full-GPU, keeping `57.3×` compression at `ctx=2304`):**
+  - **`r=64` (`KV = 3.9–4.4 MB` vs `252 MB` `f16`):** `pp512 / tg128` `1573.7 / 30.3 →` **`1753.6 / 69.5 tok/s`** (**`2.29×` decode**); `pp2048 / tg128` `918.1 / 20.7 →` **`1004.8 / 62.0 tok/s`** (**`3.00×` decode, `94.4%` of `q8` speed `65.7 tok/s` at `1/32` KV VRAM**).
+  - **`r=128` (`KV = 7.9–8.9 MB`):** `pp512 / tg128` `1129.3 / 19.1 →` **`1408.6 / 62.7 tok/s`** (**`3.28×` decode**); `pp2048 / tg128` `562.3 / 12.5 →` **`786.9 / 55.7 tok/s`** (**`4.46×` decode**).
+  - **Quality (`acme-engine ppl`, `vulkan`):** `Qwen3-0.6B r=128` `4338.33 →` **`4328.27`** (`-0.23%`); `MiniMind-3 r=64` `3358.17 →` **`3440.08`** (`+2.4%`).
+  - **Gates:** `fmt`, **5/5 `clippy`**, `ilp_quant 5/5`, `kvbits 3/3`, `vk_parity 9/9`, **`0` `proc-macros`** (`default` & `gpu-vulkan`).
+
+---
+
+### `v0.8.3` — XGrammar Adaptive Token Mask Cache & Vulkan GPU Masked Top-K
+- **Technologies / techniques applied:**
+  - [**XGrammar (`arXiv:2411.15100`)**](https://arxiv.org/abs/2411.15100) — splits *context-independent* vs *context-dependent* tokens in [`src/grammar/cache.rs`](../src/grammar/cache.rs) (`CompiledGrammar`): byte-level CFG `nullable`/`FIRST`/`FOLLOW` fixpoint, local DFA (cap `256` states + stack DFS fallback), O(1) self-loop subtree shortcut, `AdaptiveMask` (`Empty` / `Sparse <= 512` / `Bitset`), `UncertainTable` bucketed by leading byte (cap `8192` + `fallback_dynamic`).
+  - **O(1) token-byte lookup & 0-alloc:** [`src/grammar/trie.rs`](../src/grammar/trie.rs) adds `token_bytes_blob` + `token_byte_ranges`; [`src/grammar/matcher.rs`](../src/grammar/matcher.rs) uses `Arc<CompiledGrammar>` with **0 heap alloc** `compute_mask`.
+  - **Shared server/CLI cache:** [`src/server/scheduler.rs`](../src/server/scheduler.rs) adds `GrammarCache` (cap `64`) shared across `json_object`, JSON Schema, GBNF, and `tools` requests.
+  - **Vulkan GPU-side Masked Top-K / Argmax (1-submit, `0` GPU alloc):** [`argmax_topk_pass1.comp`](../src/gpu_vk/shaders/argmax_topk_pass1.comp) adds binding 3 `MaskBuf` + push constant `use_mask` for both Wave32 fast path (`top_k == 1`) and general `top_k <= 128`, statically pre-allocating `grammar_mask_buf` (`~19 KB` for `Qwen3`) so `Session::step_sample` runs **1 `vkQueueSubmit2`** without downloading `606 KB` logits.
+- **Problem solved:** Prior `VocabTrie::compute_mask` spent `6.083 ms/tok` (peak `14.974 ms`) on `Qwen3-0.6B` (`vocab=151,669`) plus `606 KB` logits readback, throttling JSON Schema GPU decode.
+- **Result (`AMD Radeon 780M`, `Qwen3-0.6B Q4_K_M`):**
+  - `Part A 78M` (`vocab=24,000`): `compile = 0.43 ms`, `compute_mask` `0.012 →` **`0.000 ms/tok`**.
+  - `Qwen3-0.6B` (`vocab=151,669`): `compile = 7.10 ms`, `compute_mask` `6.083 ms/tok (max 14.974 ms) →` **`0.014 ms/tok (max 0.033 ms)`** (**`435×` faster mean, `454×` peak**).
+  - End-to-end Full-GPU (`kv=q8`, `temp=0`): free decode **`82.29 tok/s`** vs `--json-schema` **`82.68 tok/s`** (**~100% free decode speed**).
+  - **Gates:** `fmt`, **5/5 `clippy`**, `grammar 5/5`, `vk_parity 10/10` (incl. `test_vk_masked_topk_parity`), `continuous_batching 3/3`, `server_api 1/1`, `speculative 5/5`, `0` proc-macros.
+
+---
+
+### `v0.8.4` — NumericBridge Per-Layer Cross-Backend Parity & Auto-Bisect Harness
+- **Technologies / techniques applied:**
+  - [**NumericBridge (`arXiv:2612.41334`)**](https://arxiv.org/abs/2612.41334) — per-layer cross-backend checker in [`src/parity.rs`](../src/parity.rs) (`0 unsafe`): captures `embed`, `(L{i}.post_attn, L{i}.post_ffn)`, and `logits`; computes `max_abs_err`, `mean_abs_err`, `rmse`, `rel_l2_err`, `cosine_sim`, `nan_inf_count`, `top1`, `top5_overlap`, `kl_div` (`f64` softmax); pinpoints `first_divergent_stage` and classifies root cause (`nan_or_inf`, `layout_or_indexing`, `norm_or_scale_mismatch`, `quant_or_rounding_drift`).
+  - **Zero-cost hot-path hooks:** `forward_layer_traced` / `forward_layer_batch_traced` on CPU and `record_trace_copy` on Vulkan (no allocation or dispatch change when `trace_staging` is `None`).
+  - **CLI `acme-engine parity`:** supports `--ref <scalar|cpu>`, `--cand <cpu|vulkan|wgpu>`, `--kv-type`, `--ref-kv-type`, `--n-prompt`, `--tokens`, `--cos-tol`, `--abs-tol`, `--json-out` (no BOM).
+- **Problem solved:** Replace final-logits-only checks with pinpoint per-layer root-cause diagnosis.
+- **Result (`AMD Radeon 780M`):**
+  - Same-KV `CPU` vs `Vulkan` (`MiniMind-3` & `Qwen3-0.6B` `Q4_K_M`, `f16`/`q8`): **all PASS** (`1-cos = 3.41e-3..9.28e-3`, `top1 = OK`).
+  - Root-cause finding on `Qwen3-0.6B` (`--ref-kv-type f32`): `CPU f32` vs `CPU Q8_G` at `L0.post_attn` shows `1-cos = 9.79e-3` (prefill) / `1.53e-2` (decode) — **`4,800×`** higher than `f16` (`2.04e-6`), while `CPU Q8_G` vs `Vulkan Q8_G` differs only `1.38e-3..2.05e-3`.
+  - **Gates:** `fmt`, **5/5 `clippy`**, `parity_bridge 3/3`, `vk_parity 10/10`, `grammar 5/5` (`Qwen3` `0.007 ms/tok` mean), `kvbits 3/3`, `0` proc-macros.
+
+---
+
+### `v0.9.0` — Speculative Decoding v2: Vulkan 1-Submit Batched Verify & Prompt Lookup N-gram
+- **Technologies / techniques applied:**
+  - [**Speculative Decoding (`arXiv:2211.17192`)**](https://arxiv.org/abs/2211.17192) — added lazy **`VkVerifyBuffers`** (`VK_MAX_VERIFY_BATCH = 16`, `0` VRAM & `0` alloc for normal decode) in [`src/gpu_vk/session.rs`](../src/gpu_vk/session.rs) so `forward_all_batched` executes in **1 `vkQueueSubmit2`** (`0` shader edits, `SPV_DIFF=0`).
+  - [**Prompt Lookup Decoding (PLD)**](https://github.com/apoorvumang/prompt-lookup-decoding) — added `PromptLookupConfig`, `PromptLookupRunner`, and `lookup_ngram_draft` (`0 unsafe`) in [`src/speculative.rs`](../src/speculative.rs): longest most-recent n-gram match in `prompt + generated`, grammar-safe `snapshot`/`restore`, `0` draft model / `0` extra VRAM, exact greedy & Dirac-delta residual stochastic parity.
+  - **CLI / `bench` / `serve` flag:** `--draft-ngram <2..=6>`.
+  - **RDNA3 hardware bug fix found via `NumericBridge`:** `flash_attn_prefill_coopmat` corrupted outputs when `kv_type != F32`, `start_pos + batch > 16`, and `last_wg_toks <= 16` (`L0.post_attn 1-cos = 0.58–0.75`). Fixed via `prefer_coop_fa = kv_type != F32 && batch >= 17 && last_wg_toks > 16` (`0` `.spv` edits), dropping error to `9.92e-5..6.61e-4` and raising self-draft accept from `5.8%` → **`100.0%`**.
+- **Result (`AMD Radeon 780M`, `Qwen3-0.6B`, Vulkan Full-GPU `kv=q8` vs `llama.cpp b13141` `79.79–80.76 tok/s`):**
+
+| Workload | Standalone (`tok/s`) | `v0.9.0` Speculative (`tok/s`) | Accept / K | Speedup (vs standalone / vs `llama.cpp`) |
+|---|---:|---:|---:|---:|
+| **`bench` `Q4_K_M` `512/128` (baseline, 3 runs)** | **`79.4`** (`79.3–79.6`) | — | — | no regression |
+| **`bench` `--draft-ngram 3 -k 8 --draft-adaptive`** | `79.4` | **`220.7`** (`pp 2399.0`) | **`89.0%` / `K=8`** | **`2.78×`** / **`2.73×`** |
+| **W1 Verbatim Repeat (`128 tok`, `temp=0`, exact)** | `84.68` | **`247.03`** *(incl. prefill)* | **`100.0%` / `K=8`** | **`2.92×`** / **`3.06×`** |
+| **W2b Direct Code-Edit (`64 tok`, no `<think>`)** | `80.48` | **`91.43`** | `35.6%` / `K=5` | **`1.14×`** (~`1.26×` pure decode) |
+| **W2 ChatML Code-Edit (`128 tok`, `<think>`)** | `84.23` | **`86.91`** | `34.5%` / `K=7` | `+3.2%` |
+| **W3 JSON Schema (`27 tok`, valid JSON)** | `84.82` | `68.42` *(incl. 0.06s prefill)* | `0%` (`0` hit) | ~`81.8 tok/s` pure decode |
+| **W4 Open-ended Chat (`128 tok`, low overlap)** | `84.39` | **`86.35`** | `87.5%` (`1` hit) | `+2.3%` (~0 overhead) |
+| **W5 `--draft-model`: `F16` target + `Q4_K_M` draft** | `27.25` | **`40.76`** *(adaptive `K=8`)* / **`37.29`** *(`K=4`)* | **`77.2%`** / **`77.0%`** | **`1.50×`** / **`1.37×`** |
+
+- **Gates:** `fmt`, **5/5 `clippy`**, `vk_parity 11/11`, `speculative 9/9`, `parity_bridge 3/3`, `grammar 5/5`, `server_api 1/1`, `PROC_MACRO_DEFAULT=0`, `PROC_MACRO_VULKAN=0`, `SPV_DIFF=0`.
+
+---
+
+### `v0.9.1` — 1-Layer EAGLE-3 Sidecar (`LlamaForCausalLMEagle3` / `MMEG` v1)
+- **Technologies / techniques applied:**
+  - [**EAGLE-3 (`arXiv:2503.01840`)**](https://arxiv.org/abs/2503.01840) matching SGLang/SpecForge's official **`LlamaForCausalLMEagle3`**: taps 3 `post_ffn` hidden layers (`[1, L//2-1, L-4]`, `[1, 13, 24]` on `Qwen3-0.6B`), keeps `prev_feat` residual, concatenates `[input_layernorm(emb) || hidden_norm(prev_feat)]` (`2*d`), reduced `draft_vocab` with `d2t` mapping table.
+  - Binary **`MMEG` v1** sidecar (`56 B` header, `0 unsafe`) in [`src/eagle3.rs`](../src/eagle3.rs), lazy `VkEagleTapBuffers` (`0` shader edits, `SPV_DIFF=0`), lossless `d2t` residual sampling & grammar fallback, CLI flag `--eagle3 <path.eagle3>`.
+  - Python tools: [`tools/eagle3/convert_hf_eagle3.py`](../tools/eagle3/convert_hf_eagle3.py) (pure Python + NumPy converter for checkpoints like [`GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge`](https://huggingface.co/GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge), `106.64 MB`, MIT) and [`tools/eagle3/train_eagle3.py`](../tools/eagle3/train_eagle3.py) (`--device cuda`, `--bf16`, `--hf-dataset`).
+- **Result (`AMD Radeon 780M`, Vulkan Full-GPU `kv=q8`, `128 tok`, `temp=0`):**
+  - `Qwen3-0.6B F16`: Plain completion `27.52 →` **`35.75 tok/s`** (**`+29.9%`**, `44.7%` accept); Python code `27.39 →` **`33.31`** (`+21.6%`); ChatML Coding `26.57 →` **`32.01`** (`+20.5%`).
+  - `Qwen3-0.6B Q4_K_M`: `61.3%` accept (`K=8`) confirmed, but CPU-side `lm_head 32K × 1024` cost `~10.3 ms`/draft token (nearly matching the entire 28-layer GPU target `11.6 ms`), motivating `v0.9.2`.
+- **Gates:** `fmt`, **5/5 `clippy`**, `eagle3 4/4`, `vk_parity 12/12`, `speculative 9/9`, `parity_bridge 3/3`, `grammar 5/5`, `server_api 1/1`, `0` proc-macros, `SPV_DIFF=0`.
+
+---
+
+### `v0.9.2` — Vulkan GPU EAGLE-3 Draft (`VkEagleDraft`), Batch Argmax & Auto-Bypass (`K=0`)
+- **Technologies / techniques applied:**
+  - **Full GPU EAGLE-3 draft ([`src/gpu_vk/eagle.rs`](../src/gpu_vk/eagle.rs), `0` `.spv` edits):** reuses existing SPIR-V shaders (`embed_tokens` directly on target VRAM, `rmsnorm_q8_1`, `matvec_*_dp4a` with `MUL_MAT_ADD`, `rope`, `kv_append`, `flash_attn_decode`, `swiglu_q8_1`, `argmax_topk_pass1/2`). Passes 3-layer `TapSlot` directly on VRAM into `fc_fuse`, reading back only **8 bytes** at `temp=0`.
+  - **Default GPU `Q8_0` + optional `Q4_0`:** `EagleGpuQuant` defaults to `Q8_0` (`+2.9%` accept); override via `MM_EAGLE3_GPU_QUANT=q4` / `q4_0` to halve draft VRAM.
+  - **GPU Verify Batch Argmax (`B × 8 B`):** runs `argmax_topk_pass1/2` per row `r in 0..B` on GPU, slashing verify readback from `~5.5 MB` to **`72 B`**.
+  - **Auto-Bypass fuse (`K = 0`)** in [`src/eagle3.rs`](../src/eagle3.rs): when `--draft-adaptive` sees 2 consecutive low-accept rounds (`(accepted == 0 || alpha < 0.25) && ema_alpha < 0.28`), bypasses directly to GPU `step_sample` for `32 → 64 → 128` tokens before re-probing EAGLE-3.
+- **Problem solved:** Eliminated the `10.3 ms`/tok CPU draft bottleneck — draft latency dropped to **`~1.63 ms/tok` (`6.3×` faster)**!
+- **Result (`AMD Radeon 780M`, Vulkan Full-GPU `kv=q8`, `128 tok`, `temp=0`, `repeat-penalty=1.0`, `llama.cpp b13141` `79.79–80.76 tok/s`):**
+
+| Model / Prompt | Baseline (`tok/s`) | `v0.9.2` EAGLE-3 GPU (`tok/s`) | Accept / K | Speedup (vs baseline) |
+|---|---:|---:|---:|---:|
+| **`Q4_K_M`** — `"The capital of France is"` (`Q8_0`, adaptive) | `81.72` | **`103.42`** | **`67.6%` / `K=8`** | **`1.27×`** (`+28.1%` vs `llama.cpp`) |
+| **`Q4_K_M`** — `"The capital of France is"` (`Q8_0`, `K=4` / `K=8`) | `81.72` | **`98.76`** / **`94.05`** | `60.4%` / `37.6%` | **`1.21×`** / `1.15×` |
+| **`Q4_K_M`** — `"The capital of France is"` (`Q4_0`, `K=4`) | `81.72` | **`98.22`** | `62.3%` / `K=4` | **`1.20×`** |
+| **`Q4_K_M`** — `"AI 1950s"` (`Q8_0`, `K=4` / adaptive) | `80.40` | `70.59` / `69.96` | `34.3%` / `7.4%` (bypass) | Auto-Bypass holds near baseline |
+| **`Q4_K_M`** — `"def fibonacci(n):"` (`Q8_0`, `K=4` / adaptive) | `77.55` | `57.43` / **`70.18`** | `22.7%` / `10.3%` (bypass) | `+12.8 tok/s` via Auto-Bypass |
+| **`Q4_K_M`** — ChatML `<think>` BST (`Q8_0`, adaptive) | `81.17` | **`69.05`** *(v0.9.1: `50.22`)* | `15.6%` (bypass) | **`+37.5%` vs `v0.9.1`** |
+| **`F16`** — `"The capital of France is"` (`Q8_0`, `K=8` / `K=4`) | `26.32` | **`77.40`** / **`67.41`** | **`55.3%`** / **`78.9%`** | **`2.94×`** / **`2.56×`** |
+| **`F16`** — `"AI 1950s"` (`Q8_0`, `K=4` / `K=8`) | `26.28` | **`50.19`** / **`49.72`** | **`52.1%`** / **`29.9%`** | **`1.91×`** / **`1.89×`** |
+| **`F16`** — `"def fibonacci(n):"` (`Q8_0`, `K=4`) | `26.39` | **`34.82`** | `26.3%` / `K=4` | **`1.32×`** |
+
+- **Gates:** `fmt`, **5/5 `clippy`**, `eagle3 5/5`, `vk_parity 14/14`, `speculative 9/9`, `parity_bridge 3/3`, `grammar 5/5`, `server_api 1/1`, `0` proc-macros, `SPV_DIFF=0`.
+
+---
+
+### `v0.9.3` — Small-Batch `dp4a` Verify (`mmq_small_*_dp4a`, `B = 2..=9`)
+- **Technologies / techniques applied:**
+  - **4 new compute shaders for small batches (`2 <= batch <= 9`, `52 → 56` SPIR-V, `0` edits to existing `.spv`):**
+    - `mmq_small_q4_k_dp4a.comp` (`Q4_K`, `9 uvec4 / 256`)
+    - `mmq_small_q6_k_dp4a.comp` (`Q6_K`, `105 uvec4 / 8 blocks`)
+    - `mmq_small_q4_0_dp4a.comp` (`Q4_0`, `9 uvec4 / 256`)
+    - `mmq_small_q8_0_dp4a.comp` (`Q8_0`, `17 uvec4 / 256`)
+  - **Zero-spill design:** Wave32 `2`-row/subgroup × `4` subgroups (`8` rows/WG, `B_TILE = 9`, `0` shared memory), **18 flat scalar registers (`a0..a8`, `b0..b8`)** instead of dynamic arrays, loads/dequantizes `(row0, row1)` once and reuses across all `b_cnt` tokens, supports `accum_y` (`MUL_MAT_ADD`), validated with `glslc --target-env=vulkan1.3 -O` and `spirv-val --target-env vulkan1.3`.
+  - **Full `2 <= batch <= 9` wiring** in [`src/gpu_vk/pipelines.rs`](../src/gpu_vk/pipelines.rs) & [`src/gpu_vk/session.rs`](../src/gpu_vk/session.rs): `QKV`, `attn_out`, `gate_up`, `swiglu_q8_1`, `ffn_down` (`MUL_MAT_ADD`), and `lm_head` (`rmsnorm_q8_1` skip `f32`). Leaves `batch == 1` and `batch >= 10` (`coopmat`/`coopmat_128`) untouched.
+- **Problem solved:** Eliminate the `85–95%` zero-padding waste of `64×64` `coopmat` tiles during speculative verify (`B = 2..9`): `B=5` verify drops from **`~25 ms` → `~15.5 ms`**, short 5-token prefill drops **`47.9 → 18.2 ms` (`2.63×`)**.
+- **Result (`AMD Radeon 780M`, `Qwen3-0.6B Q4_K_M`, Vulkan Full-GPU `kv=q8`, `128 tok`, `temp=0`, `repeat-penalty=1.0`, `llama.cpp b13141` `79.79–80.76 tok/s`):**
+
+| Workload | Baseline (`tok/s`) | Prior (`v0.9.0`/`v0.9.2`) | **`v0.9.3` (`tok/s`)** | Accept / K | vs Baseline / `llama.cpp` |
+|---|---:|---:|---:|---:|---:|
+| **`bench` `512/128` baseline** *(no regression)* | `79.1` (`pp 2448.9`) | `79.4` | **`79.1`** (`pp 2448.9`) | — | ~`llama.cpp` (`pp` faster) |
+| **`bench` `--draft-ngram 3 -k 8 --draft-adaptive`** | `79.1` | `220.7` *(`v0.9.0`)* | **`320.7`** (`+45.3%`) | **`96%` / `K=8`** | **`4.05×`** / **`4.02×`** |
+| **W1 Verbatim Repeat (`--draft-ngram 3 -k 8 --draft-adaptive`)** | `85.24` | `247.03` *(`v0.9.0`)* | **`266.05`** (`0.48s`) | **`100%` / `K=8`** | **`3.12×`** / **`3.29×`** |
+| **EAGLE-3 GPU** — `"The capital of France is"` (`Q8_0`, `K=4`) | `85.56` | `98.76` *(`v0.9.2`)* | **`131.10`** (`0.98s`) | **`48.6%` / `K=4`** | **`1.53×`** / **`+62.3%`** |
+| **EAGLE-3 GPU** — `"The capital of France is"` (`Q8_0`, `K=8`) | `85.56` | `94.05` | **`95.50`** | `25.1%` / `K=8` | `1.12×` |
+| **EAGLE-3 GPU** — `"AI 1950s"` (`Q8_0`, `K=4`) | `85.96` | `70.59` *(`v0.9.2`)* | **`120.37`** (`+70.5%`) | **`45.1%` / `K=4`** | **`1.40×`** / **`+49.0%`** |
+| **EAGLE-3 GPU** — `"def fibonacci(n):"` (`Q8_0`, `K=4`) | `84.58` | `57.43` *(`v0.9.2`)* | **`87.92`** (`+53.1%`) | `23.7%` / `K=4` | **`1.04×`** *(beats baseline even at `23.7%`!)* |
+| **EAGLE-3 GPU** — ChatML `<think>` BST (`Q8_0`, adaptive) | `85.36` | `69.05` *(`v0.9.2`)* | **`78.03`** (`+55.4%` vs `v0.9.1`) | `15.6%` *(bypass)* | holds near baseline |
+
+- **Numerical note:** One minor tie difference (`"So, the"` vs `"The"`) occurs on `kv=q8` after the first sentence of `"The capital of France is"` between `flash_attn_prefill` and `flash_attn_decode`.
+- **Gates:** `fmt --check`, **5/5 `clippy --all-targets -- -D warnings`**, `vk_parity 15/15` (incl. `test_vk_mmq_small_dp4a_matches_cpu` testing `Q4_K`/`Q6_K`/`Q4_0`/`Q8_0`, `out_dim=135`, `batch = 2, 5, 9, 12`, `accum_y = false/true`, `cos > 0.999` & `max_err < 0.15`), `eagle3 5/5`, `speculative 9/9`, `parity_bridge 3/3`, `grammar 5/5`, `server_api 1/1`, **`PROC_MACRO_DEFAULT=0`**, **`PROC_MACRO_VULKAN=0`**, exactly **4 new `.spv` files**.

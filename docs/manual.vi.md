@@ -1,3 +1,7 @@
+<p align="center">
+  <a href="manual.md">English</a> | <a href="manual.vi.md">Tiếng Việt</a>
+</p>
+
 # Sổ tay Kỹ thuật & Vận hành — Engine B (`minimind-engine v0.9.3`)
 
 | Trường | Giá trị |
@@ -85,7 +89,7 @@ $$\text{KV}_{\text{q8}} = 2 \cdot L \cdot \text{ctx} \cdot H_{kv} \cdot (D + 4) 
 | **`Qwen3-0.6B`** — `arch=qwen3, L=28, d=1024, H=16, Hkv=8, D=128, I=3072, V=151936, n_ctx=40960, qk_norm=true, tied=true` | `2048` | `448.0 MB` | `224.0 MB` | **`115.5 MB`** |
 | **`Qwen3-0.6B`** (`serve --parallel 4 --ctx-size 4096` → `1024/slot`) | `1024` × 4 slot | `896.0 MB` tổng | `448.0 MB` tổng | **`231.0 MB` tổng** |
 
-*(Lưu ý: với `MiniMind-3` ở `kv=f32, ctx=2048`, tổng kích thước là `48,0 MiB`; dùng hệ số 1024² của engine là `48.0 MB`, khớp chính xác cột `kv_mb` trong [`bench/results.csv`](../bench/results.csv).)*
+*(Lưu ý: với `MiniMind-3` ở `kv=f32, ctx=2048`, tổng kích thước là `48,0 MiB`; dùng hệ số 1024² của engine là `48.0 MB`, khớp chính xác cột `kv_mb` trong `bench/results.csv`.)*
 
 ---
 

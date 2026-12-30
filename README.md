@@ -19,9 +19,9 @@
 <p align="center">
   <a href="README.md">English</a> |
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="docs/changelog.vi.md">Changelog (VI)</a> ·
-  <a href="docs/manual.vi.md">Technical Manual (VI)</a> ·
-  <a href="docs/architecture.vi.md">Architecture (VI)</a> ·
+  <a href="docs/changelog.md">Changelog</a> ·
+  <a href="docs/manual.md">Technical Manual</a> ·
+  <a href="docs/architecture.md">Architecture</a> ·
   <a href="llms.txt">llms.txt</a>
 </p>
 
@@ -145,10 +145,10 @@ Following the zero-dependency CUDA pattern proven in [`jepa-rs`](https://github.
 ## Documentation
 
 - [README (Tiếng Việt)](README.vi.md)
-- [Changelog & Technology History (VI)](docs/changelog.vi.md)
-- [Technical Manual & llama.cpp Comparison (VI)](docs/manual.vi.md)
-- [Architecture Overview (VI)](docs/architecture.vi.md)
-- [Version & ILP Quantization Specs](docs/specs/)
+- [Architecture Overview](docs/architecture.md) · [Tiếng Việt](docs/architecture.vi.md)
+- [Changelog & Technology History](docs/changelog.md) · [Tiếng Việt](docs/changelog.vi.md)
+- [Technical Manual & llama.cpp Comparison](docs/manual.md) · [Tiếng Việt](docs/manual.vi.md)
+- [Version & ILP Quantization Specs (VI)](docs/specs/)
 - [Coding Standards](CODING_STANDARDS.md)
 - [LLM-friendly Summary (`llms.txt`)](llms.txt)
 

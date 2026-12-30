@@ -1,3 +1,7 @@
+<p align="center">
+  <a href="changelog.md">English</a> | <a href="changelog.vi.md">Tiếng Việt</a>
+</p>
+
 # Lịch sử phiên bản & Công nghệ — Engine B (`minimind-engine`)
 
 Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`minimind-engine`)** từ `v0.0.0` đến **`v0.9.3`**. Mỗi mốc ghi rõ:
