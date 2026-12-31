@@ -95,9 +95,9 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
 
     __shared__ __align__(16) half sKV[32][136];
     __shared__ __align__(16) union {
-        float sS[4][16][36];
-        half sP[4][16][40];
-    } sWork;
+        float sS[16][36];
+        half sP[16][40];
+    } sWork[4];
 
     const uint32_t lx = threadIdx.x;
     const uint32_t sg = threadIdx.y;
@@ -289,8 +289,8 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                     wmma::mma_sync(accS0, fragQ[td], fragK0, accS0);
                     wmma::mma_sync(accS1, fragQ[td], fragK1, accS1);
                 }
-                wmma::store_matrix_sync(&sWork.sS[sg][0][0], accS0, 36u, wmma::mem_row_major);
-                wmma::store_matrix_sync(&sWork.sS[sg][0][16], accS1, 36u, wmma::mem_row_major);
+                wmma::store_matrix_sync(&sWork[sg].sS[0][0], accS0, 36u, wmma::mem_row_major);
+                wmma::store_matrix_sync(&sWork[sg].sS[0][16], accS1, 36u, wmma::mem_row_major);
                 __syncwarp();
             }
 
@@ -298,12 +298,12 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
             float alpha = 0.0f;
             if (warp_active) {
                 const uint32_t c_base = c_half * 16u;
-                const float4* s_row4 = reinterpret_cast<const float4*>(&sWork.sS[sg][r_local][c_base]);
+                const float4* s_row4 = reinterpret_cast<const float4*>(&sWork[sg].sS[r_local][c_base]);
                 const float4 r0 = s_row4[0];
                 const float4 r1 = s_row4[1];
                 const float4 r2 = s_row4[2];
                 const float4 r3 = s_row4[3];
-                // Finish all reads from sWork.sS before aliasing writes to sWork.sP.
+                // Finish all reads from sWork[sg].sS before aliasing writes to sWork[sg].sP.
                 __syncwarp();
 
                 const float raw[16] = {
@@ -314,9 +314,12 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                 };
                 float sc_v[16];
                 float m_loc = -INFINITY;
-                const bool full_causal_tile = row_valid && (tile_len == 32u) && (k0 + 31u <= my_pos);
+                const bool all_causal = __all_sync(
+                    ACME_FULL_WARP_MASK,
+                    row_valid && (tile_len == 32u) && (k0 + 31u <= my_pos)
+                );
                 float p_v[16];
-                if (full_causal_tile) {
+                if (all_causal) {
 #pragma unroll
                     for (uint32_t j = 0u; j < 16u; ++j) {
                         const float sv = raw[j] * scale_log2;
@@ -359,7 +362,7 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                     l_row = l_row * alpha + l_tile;
                     m_row = m_new;
                 }
-                uint2* p_row2 = reinterpret_cast<uint2*>(&sWork.sP[sg][r_local][c_base]);
+                uint2* p_row2 = reinterpret_cast<uint2*>(&sWork[sg].sP[r_local][c_base]);
                 p_row2[0] = make_uint2(acme_pack_f16x2(p_v[0], p_v[1]), acme_pack_f16x2(p_v[2], p_v[3]));
                 p_row2[1] = make_uint2(acme_pack_f16x2(p_v[4], p_v[5]), acme_pack_f16x2(p_v[6], p_v[7]));
                 p_row2[2] = make_uint2(acme_pack_f16x2(p_v[8], p_v[9]), acme_pack_f16x2(p_v[10], p_v[11]));
@@ -421,13 +424,13 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
             if (warp_active) {
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fragP0;
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fragP1;
-                wmma::load_matrix_sync(fragP0, &sWork.sP[sg][0][0], 40u);
-                wmma::load_matrix_sync(fragP1, &sWork.sP[sg][0][16], 40u);
-                // Finish all reads from sWork.sP before aliasing sTile in sWork.sS.
+                wmma::load_matrix_sync(fragP0, &sWork[sg].sP[0][0], 40u);
+                wmma::load_matrix_sync(fragP1, &sWork[sg].sP[0][16], 40u);
+                // Finish all reads from sWork[sg].sP before aliasing sTile in sWork[sg].sS.
                 __syncwarp();
                 const bool all_one = !acc_zero && __all_sync(ACME_FULL_WARP_MASK, alpha == 1.0f);
                 const bool all_zero = acc_zero || __all_sync(ACME_FULL_WARP_MASK, alpha == 0.0f);
-                float* sTile = &sWork.sS[sg][0][0];
+                float* sTile = &sWork[sg].sS[0][0];
                 const uint32_t base_idx = r_local * 20u + c_half * 8u;
                 for (uint32_t td = 0u; td < n_d_tiles; ++td) {
                     wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fragV0;
@@ -465,7 +468,7 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
         }
 
         if (warp_active) {
-            float* sTile = &sWork.sS[sg][0][0];
+            float* sTile = &sWork[sg].sS[0][0];
             const uint32_t base_idx = r_local * 20u + c_half * 8u;
             const float inv_l = (row_valid && l_row > 0.0f) ? (1.0f / l_row) : 0.0f;
             float* oh_row = out + static_cast<size_t>(my_t) * q_width + qh * head_dim + c_half * 8u;
