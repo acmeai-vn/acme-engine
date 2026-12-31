@@ -54,13 +54,13 @@
 
 | Workload | ACME Engine (CUDA) | `llama.cpp` (CUDA) | Delta / Result |
 |----------|-------------------:|-------------------:|----------------|
-| **`kv=q8` (`pp512 / tg128`)** | **`12,951.6 / 261.6 tok/s`** *(Auto; `cuBLASLt`: `12,785.6 / 263.0`)* | `10,056.9 / 250.8 tok/s` *(`-d 512`; `-d 0`: `279.1`)* | **`+28.8%` pp / `+4.9%` fair-depth tg** |
-| **`kv=f16` (`pp512 / tg128`)** | **`12,613.8 / 264.3 tok/s`** *(`v0.10.5` non-throttled; `v0.10.7` hit `713ms` Colab throttle at `9,931.6 / 253.2`)* | `10,751.3 / 288.5 tok/s` *(`v0.10.5`, `-d 0`)* | **`+17.3%` faster prefill** |
-| **`kv=q8` (`pp2048 / tg128`)** | **`8,502.9 / 229.6 tok/s`** | `8,847.9 / 217.8 tok/s` *(`-d 2048`; `-d 0`: `276.7`)* | **`+5.4%` fair-depth tg** (`96.1%` pp) |
-| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`425.5 tok/s`** *(`12,403.9` pp, `90.8%` accept; peak `460.9` in `v0.10.5`)* | `250.8 tok/s` *(`-d 512`)* | **`1.70×` faster** |
-| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,715.4 / 128.0 tok/s`** *(`v0.10.7`; peak `1,757.8 / 130.8` in `v0.10.5`)* | — | **`56.9×` KV compression** |
+| **`kv=q8` (`pp512 / tg128`)** | **`14,686.0 / 263.7 tok/s`** *(No-Graphs; `cuBLASLt`: `14,676.0 / 265.3`)* | `10,041.8 / 254.2 tok/s` *(`-d 512`; `-d 0`: `282.1`)* | **`+46.2%` pp / `+4.4%` fair-depth tg** |
+| **`kv=f16` (`pp512 / tg128`)** | **`14,596.5 / 265.0 tok/s`** | `11,286.3 / 271.9 tok/s` *(`-d 512`; `-d 0`: `287.0`)* | **`+29.3%` faster prefill** (`+15.7%` vs `v0.10.5`) |
+| **`kv=q8` (`pp2048 / tg128`)** | **`8,563.5 / 229.8 tok/s`** | `8,934.9 / 221.3 tok/s` *(`-d 2048`; `-d 0`: `279.6`)* | **`+3.8%` fair-depth tg** (`95.8%` pp, ~`9.9 ms` delta) |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`444.9 tok/s`** *(`14,227.0` pp, `94.1%` accept)* | `254.2 tok/s` *(`-d 512`)* | **`1.75×` faster** (`100%` at `K=4`: `390.7`) |
+| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,757.0 / 131.0 tok/s`** | — | **`56.9×` KV compression** (new decode peak) |
 
-> Note: **`v0.10.7` (`6/6` `cuda_parity` PASS in `2.33s`, `1-cos = 3.38e-10`)** sets a new verified `kv=q8 pp512` record (`12,951.6 tok/s`, **`+28.8%`**), narrows `pp2048` to **`96.1%`** of `llama.cpp` (`~9.4 ms` delta), and wins both fair-depth `kv=q8` decode points (`+4.9%` at `d=512`, `+5.4%` at `d=2048`) plus N-gram (`1.70×`). Default `llama-bench` measures `tg128` at an empty KV cache (`-d 0`), while fair-depth rows pass `-d 512` / `-d 2048` to match `acme-engine bench` (`pos=512..639` / `2048..2175`). See [`docs/changelog.md`](docs/changelog.md) for full release-by-release progression.
+> Note: **`v0.10.8` (`6/6` `cuda_parity` PASS in `2.40s`, `1-cos = 3.38e-10` / `2.56e-11`)** sets all-time verified `pp512` records (`14,686.0` `q8` **`+46.2%`**, `14,596.5` `f16` **`+29.3%`**), wins both fair-depth `kv=q8` decode points (`+4.4%` at `d=512`, `+3.8%` at `d=2048`) plus N-gram (`1.75×`), and hits a new `KVBits` decode peak (`131.0 tok/s`). Default `llama-bench` measures `tg128` at an empty KV cache (`-d 0`), while fair-depth rows pass `-d 512` / `-d 2048` to match `acme-engine bench` (`pos=512..639` / `2048..2175`). See [`docs/changelog.md`](docs/changelog.md) for full release-by-release progression.
 
 ---
 

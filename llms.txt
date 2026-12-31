@@ -31,11 +31,11 @@
 
 | Workload | ACME Engine (CUDA) | `llama.cpp` (CUDA) | Notes |
 |----------|-------------------:|-------------------:|-------|
-| `kv=q8` (`pp512 / tg128`) | `12,951.6 / 261.6 tok/s` (`cuBLASLt`: `12,785.6 / 263.0`) | `10,056.9 / 250.8 tok/s` (`-d 512`; `-d 0`: `279.1`) | `+28.8%` pp / `+4.9%` fair-depth tg; `6/6` parity PASS (`2.33s`) |
-| `kv=f16` (`pp512 / tg128`) | `12,613.8 / 264.3 tok/s` (`v0.10.5` non-throttled; `v0.10.7` hit `713ms` Colab throttle at `9,931.6 / 253.2`) | `10,751.3 / 288.5 tok/s` (`v0.10.5`, `-d 0`) | `+17.3%` faster prefill |
-| `kv=q8` (`pp2048 / tg128`) | `8,502.9 / 229.6 tok/s` | `8,847.9 / 217.8 tok/s` (`-d 2048`; `-d 0`: `276.7`) | `+5.4%` fair-depth tg (`96.1%` pp) |
-| `--draft-ngram 3 -k 8 --draft-adaptive` | `425.5 tok/s` (`90.8%` accept; peak `460.9` in `v0.10.5`) | `250.8 tok/s` (`-d 512`) | `1.70×` faster |
-| `KVBits r=64` (`ctx=2304`, `pp2048/tg128`) | `1,715.4 / 128.0 tok/s` (`v0.10.7`; peak `1,757.8 / 130.8` in `v0.10.5`) | — | `4.4 MB` KV (`56.9×` compression) |
+| `kv=q8` (`pp512 / tg128`) | `14,686.0 / 263.7 tok/s` (`cuBLASLt`: `14,676.0 / 265.3`) | `10,041.8 / 254.2 tok/s` (`-d 512`; `-d 0`: `282.1`) | `+46.2%` pp / `+4.4%` fair-depth tg; `6/6` parity PASS (`2.40s`) |
+| `kv=f16` (`pp512 / tg128`) | `14,596.5 / 265.0 tok/s` | `11,286.3 / 271.9 tok/s` (`-d 512`; `-d 0`: `287.0`) | `+29.3%` faster prefill |
+| `kv=q8` (`pp2048 / tg128`) | `8,563.5 / 229.8 tok/s` | `8,934.9 / 221.3 tok/s` (`-d 2048`; `-d 0`: `279.6`) | `+3.8%` fair-depth tg (`95.8%` pp) |
+| `--draft-ngram 3 -k 8 --draft-adaptive` | `444.9 tok/s` (`94.1%` accept) | `254.2 tok/s` (`-d 512`) | `1.75×` faster (`100%` at `K=4`: `390.7`) |
+| `KVBits r=64` (`ctx=2304`, `pp2048/tg128`) | `1,757.0 / 131.0 tok/s` | — | `4.4 MB` KV (`56.9×` compression) |
 
 ## CLI Subcommands
 
@@ -64,4 +64,4 @@
 
 - `gpu-cuda = []` Cargo feature (0 extra crates, 0 proc-macros) with `build.rs` + `src/cuda_build_spec.rs` compiling multi-arch `.fatbin` + forward-compatible PTX (`sm_75+`, `ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`).
 - Six kernel modules under `cuda/`: `mmq_dp4a.cu`, `prefill_gemm.cu` (fused WMMA MMQ + `cuBLASLt` fallback), `flash_attn.cu` (Reg-WMMA FA2 prefill & Split-K-16 Flash-Decoding), `kvbits_cuda.cu` (`KVBits` Split-K `dp4a`), `ops.cu`, `eagle_cuda.cu` (`63` kernels requested, `63` defined).
-- Direct `libcuda` + `libcublasLt` FFI inside `src/gpu_cuda/` with `CUDA Graphs` (`cuGraphLaunch`), `ACME_CUDA_PREFILL_MODE=auto|mmq|cublas`, `ACME_CUDA_SPLITK=0|1`, `--gpu-backend auto|cuda|vulkan|wgpu`, `scripts/build_cuda.sh`, `6/6` `cuda_parity` hardware tests PASS on Colab NVIDIA Tesla T4 (`v0.10.7`, `2.33s`, `1-cos = 3.38e-10`, **`kv=q8 pp512 12,951.6` `+28.8%`**, **`pp2048 8,502.9` `96.1%`**, **`tg128 d=512 +4.9%`**, **`d=2048 +5.4%`**, **`ngram K=8 425.5` `1.70×`**), and 1-click Colab notebook [`notebooks/acme_engine_cuda_colab.ipynb`](https://github.com/acmeai-vn/acme-engine/blob/main/notebooks/acme_engine_cuda_colab.ipynb).
+- Direct `libcuda` + `libcublasLt` FFI inside `src/gpu_cuda/` with `CUDA Graphs` (`cuGraphLaunch`), `ACME_CUDA_PREFILL_MODE=auto|mmq|cublas`, `ACME_CUDA_FP16_INTER=0|1`, `ACME_CUDA_SPLITK=0|1`, `--gpu-backend auto|cuda|vulkan|wgpu`, `scripts/build_cuda.sh`, `6/6` `cuda_parity` hardware tests PASS on Colab NVIDIA Tesla T4 (`v0.10.8`, `2.40s`, `1-cos = 3.38e-10` / `2.56e-11`, **`kv=q8 pp512 14,686.0` `+46.2%`**, **`kv=f16 pp512 14,596.5` `+29.3%`**, **`pp2048 8,563.5` `95.8%`**, **`tg128 d=512 +4.4%`**, **`d=2048 +3.8%`**, **`ngram K=8 444.9` `1.75×`**, **`KVBits 1,757.0 / 131.0`**), and 1-click Colab notebook [`notebooks/acme_engine_cuda_colab.ipynb`](https://github.com/acmeai-vn/acme-engine/blob/main/notebooks/acme_engine_cuda_colab.ipynb).
