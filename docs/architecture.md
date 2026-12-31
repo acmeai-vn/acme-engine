@@ -10,7 +10,7 @@
 | License | **`AGPL-3.0-only`** ([`LICENSE`](../LICENSE)) |
 | Minimum Toolchain | Rust **`1.89+`** ([`rust-toolchain.toml`](../rust-toolchain.toml), Edition 2021) |
 | Dependencies (default, CUDA & Vulkan) | **0 proc-macro crates** (`memmap2`, `half`; **`gpu-cuda = []` 0 extra crates**; dynamically loaded `ash` for `gpu-vulkan`) |
-| Goal | Self-contained, lightweight GGUF LLM inference engine on CPU (`AVX-512 VNNI`), **Native CUDA `sm_75+`** (`6` `.cu` / `60` kernels), **Native Vulkan 1.3** (`56` SPIR-V), and **`wgpu`** fallback (`35` WGSL) |
+| Goal | Self-contained, lightweight GGUF LLM inference engine on CPU (`AVX-512 VNNI`), **Native CUDA `sm_75+`** (`6` `.cu` / `63` kernels), **Native Vulkan 1.3** (`56` SPIR-V), and **`wgpu`** fallback (`35` WGSL) |
 | Related Docs | [Technical Manual](manual.md) · [Changelog](changelog.md) · [Coding Standards](../CODING_STANDARDS.md) · [README](../README.md) |
 | Version Specs (archive, VI) | [`B-v0`](specs/B-v0-spec.md) · [`B-v1`](specs/B-v1-spec.md) · [`B-v2`](specs/B-v2-spec.md) · [`B-v3`](specs/B-v3-spec.md) · [`B-v4`](specs/B-v4-spec.md) · [`B-v5`](specs/B-v5-spec.md) · [`B-v6`](specs/B-v6-spec.md) · [`B-v7`](specs/B-v7-spec.md) · [`B-ilp-quant`](specs/B-ilp-quant-spec.md) |
 
@@ -100,12 +100,12 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 | **`v0.8.1`–`v0.8.2`** | `Q6_K` `105×uvec4` zero-pad, `kv=f16` zero-conv FA, **`KVBits` Split-K `dp4a` `f16x2` coalesced** | `Q4_K_M q8` **`2432.9 / 80.7`**, `ilp-fast+AquaPIC` **`84.8`**, `KVBits` decode **`2.29×–4.46×`** faster | Done |
 | **`v0.8.3`** | **`XGrammar`** adaptive token mask cache, server `GrammarCache`, Vulkan GPU Masked Top-K | `compute_mask` `6.083 →` **`0.014 ms/tok`** (`435×`); JSON Schema **`82.68 tok/s`** | Done |
 | **`v0.8.4`** | **`NumericBridge`** (`acme-engine parity`) per-layer tracing & auto-bisect | Pinpoints `Q8_G` `L0` noise on `Qwen3` (`0` hot-path overhead) | Done |
-| **`v0.11.0`** | **Bounded HTTP worker pool** (`--max-connections`, `--http-workers`, `--write-timeout-ms`), smuggling/`chunked` guards (`400`/`501`), **`acme_*`** histograms (`ttft_ms`, `tpot_ms`, `queue_wait_ms`), `server_hardening.rs` | `503` + `Retry-After` admission control, CI `--release` tests, refined positioning | Done |
 | **`v0.9.0`** | Speculative v2: Vulkan 1-submit `VkVerifyBuffers`, **Prompt Lookup N-gram** (`--draft-ngram`), RDNA3 `flash_attn_prefill_coopmat` fix | `--draft-ngram 3` `220.7 tok/s` (`bench`), `247.0 tok/s` (`100%` repeat) | Done |
 | **`v0.9.1`** | 1-layer **EAGLE-3** sidecar (`LlamaForCausalLMEagle3` / `MMEG` v1), 3-layer Vulkan feature tap, HF converter & Colab trainer | `F16` **`35.8 tok/s`** (`+30%`); `Q4_K_M` `61.3%` accept (`K=8`) | Done |
 | **`v0.9.2`** | **`VkEagleDraft`** fully on Vulkan (`Q8_0`/`Q4_0`), **GPU Verify Batch Argmax** (`B × 8 B`), **Auto-Bypass** (`K=0`) | Draft `10.3 →` **`1.63 ms/tok`** (`6.3×`); `Q4_K_M` `103.4`, `F16` **`77.4 tok/s`** (`2.94×`) | Done |
 | **`v0.9.3`** | **Small-Batch `dp4a` Verify** (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, **`56` SPIR-V**) | `bench ngram` **`320.7 tok/s`** (`4.05×`), `EAGLE-3 Q4_K_M` **`131.1 tok/s`** (`1.53×`) | Done |
-| **`v0.10.0`–`v0.10.9`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `63` kernels: zero-spill LPT bank-free WMMA FA2 w/ direct FP16 `Q`/`O`, FP16 `QKV`/`Gate+Up` `cuBLASLt` intermediates, hardware `F2FP`, precomputed `f64` RoPE, `rmsnorm_f16`/`swiglu_f16`, 4-row/warp `Q6_K` `lm_head`, Split-K-16 Flash-Decoding, WMMA MMQ, `KVBits` Split-K `dp4a`, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Colab T4 (`v0.10.8` verified): **`6/6` parity PASS (`2.40s`)**; `kv=q8: 14,686.0 / 265.3` (`+46.2%` pp / `+4.4%` `d=512`), `kv=f16: 14,596.5 / 265.0` (`+29.3%` pp), `pp2048: 8,563.5 / 229.8` (`95.8%` pp / `+3.8%` `d=2048`), `ngram K=8: 444.9` (`1.75×`), `KVBits: 1,757.0 / 131.0` | **Current** |
+| **`v0.10.0`–`v0.10.10`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `63` kernels: zero-stack-frame LPT bank-free WMMA FA2 w/ direct FP16 `Q`/`O`, FP16 `QKV`/`Gate+Up` `cuBLASLt`, hardware `F2FP`, precomputed `f64` RoPE, 4-row/warp `Q6_K` `lm_head`, Split-K-16 Flash-Decoding, WMMA MMQ, `KVBits` Split-K `dp4a`, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Colab T4 (`v0.10.10`): **`0 B` stack frame / `0 B` spill**, **`6/6` parity PASS (`2.37s`)**, 6/6 fair-depth sweep (`pp512 q8: 18,458.4`, `pp2048: 16,162.7`) | Done |
+| **`v0.11.0`–`v0.11.2`** | **Bounded HTTP worker pool** (`--max-connections`, `--http-workers`, `--write-timeout-ms`), smuggling/`chunked` guards (`400`/`501`), RFC 7230 §6.6 half-close, **`acme_*`** histograms, `bench --runs N --warmup W --json-out` (`mean±std`, `P50/P95/P99`), [`tools/bench_serve.py`](../tools/bench_serve.py) **`1/4/8` clients** | Colab T4 (`v0.11.2`, **`6/6` parity PASS `3.06s`**): **7/7 fair-depth sweep** — `kv=q8: 19,299.6 / 264.7` (`+96.0%` / `+4.1%`), `kv=f16: 18,260.5 / 266.6` (`+60.2%` / `+0.1%`), `pp2048: 16,372.5 / 229.9` (`+83.1%` / `+4.3%`), `ngram K=8: 448.6` (`1.76×`), **`KVBits: 1,775.1 / 131.7`** | **Current** |
 
 ---
 
@@ -130,7 +130,7 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 
 ## 6. Crate Layout
 
-Repository layout: Rust source under `src/`, **`6` `.cu` modules (`60` kernels)** for Native CUDA, **`56` `.comp` + `56` `.spv`** Native Vulkan 1.3 shaders, **`35` `.wgsl`** `wgpu` shaders, and integration test suites in `tests/`.
+Repository layout: Rust source under `src/`, **`6` `.cu` modules (`63` kernels)** for Native CUDA, **`56` `.comp` + `56` `.spv`** Native Vulkan 1.3 shaders, **`35` `.wgsl`** `wgpu` shaders, and integration test suites in `tests/`.
 
 ```text
 acme-engine/
