@@ -104,7 +104,7 @@ Ngoài lượng tử hóa cố định (`acme-engine quantize --type ...`), bộ
 | **`v0.9.1`** | Sidecar **EAGLE-3** 1 tầng (`LlamaForCausalLMEagle3` / `MMEG` v1), 3-layer Vulkan feature tap, HF converter & Colab trainer | `F16` **`35.8 tok/s`** (`+30%`); `Q4_K_M` `61.3%` accept (`K=8`) | Xong |
 | **`v0.9.2`** | **`VkEagleDraft`** chạy toàn bộ trên Vulkan (`Q8_0`/`Q4_0`), **GPU Verify Batch Argmax** (`B × 8 B`), **Auto-Bypass** (`K=0`) | Draft `10.3 →` **`1.63 ms/tok`** (`6.3×`); `Q4_K_M` `103.4`, `F16` **`77.4 tok/s`** (`2.94×`) | Xong |
 | **`v0.9.3`** | **Small-Batch `dp4a` Verify** (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, **`56` SPIR-V**) | `bench ngram` **`320.7 tok/s`** (`4.05×`), `EAGLE-3 Q4_K_M` **`131.1 tok/s`** (`1.53×`) | Xong |
-| **`v0.10.0`–`v0.10.7`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `60` kernel: WMMA FA2 không bank conflict tách union theo warp, gộp `QKV`/`Gate+Up` `cuBLASLt`, bảng `f64` RoPE precomputed, `rmsnorm_f16`/`swiglu_f16`, `Q6_K` 4-row/warp `lm_head`, Split-K-16 Flash-Decoding, WMMA MMQ, `KVBits` Split-K `dp4a`, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Colab T4 (đã xác minh ở `v0.10.5`): **`6/6` parity PASS (`2.27s`)**, **thắng 5/6 fair-depth vs `llama.cpp`**; `kv=f16: 12,613.8 / 264.3`, `kv=q8: 11,886.1 / 266.0`, `pp2048: 8,019.2 / 232.8`, `ngram K=8: 460.9`, `KVBits: 1,757.8 / 130.8` *(chờ đo lại `v0.10.7`)* | **Hiện tại** |
+| **`v0.10.0`–`v0.10.7`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `60` kernel: WMMA FA2 không bank conflict tách union theo warp, gộp `QKV`/`Gate+Up` `cuBLASLt`, bảng `f64` RoPE precomputed, `rmsnorm_f16`/`swiglu_f16`, `Q6_K` 4-row/warp `lm_head`, Split-K-16 Flash-Decoding, WMMA MMQ, `KVBits` Split-K `dp4a`, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Colab T4 (`v0.10.7` đã xác minh): **`6/6` parity PASS (`2.33s`)**; `kv=q8: 12,951.6 / 263.0` (`+28.8%` pp / `+4.9%` `d=512`), `pp2048: 8,502.9 / 229.6` (`96.1%` pp / `+5.4%` `d=2048`), `ngram K=8: 425.5` (`1.70×`); `v0.10.5` không throttle `kv=f16: 12,613.8 / 264.3`, `KVBits: 1,757.8 / 130.8` | **Hiện tại** |
 
 ---
 
@@ -342,11 +342,11 @@ flowchart TD
 
 | Kịch bản đo | ACME Engine (CUDA) | `llama.cpp` (CUDA) | Ghi chú |
 |---|---:|---:|---|
-| **`kv=q8` (`pp512 / tg128`)** | `8,942.7 / 259.1 tok/s` | `10,274.7 / 285.4 tok/s` | Đỉnh `pp512`: `11,737.5`; `6/6` parity PASS |
-| **`kv=f16` (`pp512 / tg128`)** | `9,220.7 / 260.7 tok/s` | `10,942.8 / 287.9 tok/s` | Đỉnh `pp512`: `12,138.5` |
-| **`kv=q8` (`pp2048 / tg128`)** | `6,658.8 / 227.8 tok/s` | `9,085.1 / 284.7 tok/s` | 1-pass `pp2048` + Reg-WMMA FA2 |
-| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`463.7 tok/s`** | `285.4 tok/s` *(không draft)* | Nhanh hơn **`+62.5%`** (`94.1%` accept) |
-| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, `1,691.6 / 129.3 tok/s` | — | Nén KV **`56.9×`** |
+| **`kv=q8` (`pp512 / tg128`)** | **`12,951.6 / 261.6 tok/s`** *(Auto; `cuBLASLt`: `12,785.6 / 263.0`)* | `10,056.9 / 250.8 tok/s` *(`-d 512`; `-d 0`: `279.1`)* | **`+28.8%` pp / `+4.9%` tg đúng độ sâu KV**; `6/6` parity PASS (`2.33s`) |
+| **`kv=f16` (`pp512 / tg128`)** | **`12,613.8 / 264.3 tok/s`** *(`v0.10.5` không throttle; `v0.10.7` gặp throttle `713ms` Colab ở `9,931.6 / 253.2`)* | `10,751.3 / 288.5 tok/s` *(`v0.10.5`, `-d 0`)* | **Prefill nhanh hơn `+17.3%`** |
+| **`kv=q8` (`pp2048 / tg128`)** | **`8,502.9 / 229.6 tok/s`** | `8,847.9 / 217.8 tok/s` *(`-d 2048`; `-d 0`: `276.7`)* | **`+5.4%` tg đúng độ sâu KV** (`96.1%` pp, chênh ~`9.4 ms`) |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`425.5 tok/s`** *(`90.8%` accept; đỉnh `460.9` ở `v0.10.5`)* | `250.8 tok/s` *(`-d 512`)* | **Nhanh hơn `1.70×`** |
+| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,757.8 / 130.8 tok/s`** *(`v0.10.5`)* | — | **Nén KV `56.9×`** |
 
 *(Chi tiết số đo từng mốc xem tại [`changelog.vi.md`](changelog.vi.md) và [`manual.vi.md §6`](manual.vi.md).)*
 

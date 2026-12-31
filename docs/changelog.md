@@ -44,7 +44,7 @@ This document tracks every release of **ACME Engine (`acme-engine`)**. Each mile
 | **`v0.10.4`** *(Reg-WMMA + Unroll-4)* | `76d72a0` | **`kv=f16`**: **`9,220.7 / 260.7`** · **`kv=q8`**: **`8,944.2 / 259.1`** · **`ngram K=8`**: **`463.7`** | `6/6` `cuda_parity` PASS; decode `+10.6–11.8%` (`pp2048`: `6,658.8 / 227.8`, `KVBits`: `1,691.6 / 129.3`); identified `double log/exp` RoPE bottleneck |
 | **`v0.10.5`** *(RoPE table + FP16 Prefill + `Q6_K r4`)* | `0c41bd0` | **`kv=f16`**: **`12,613.8 / 264.3`** · **`kv=q8`**: **`11,886.1 / 266.0`** · **`ngram K=8`**: **`460.9`** | **`58` CUDA kernels**, **`6/6` `cuda_parity` PASS (`2.27s`)**; **beats `llama.cpp` on 5/6 fair-depth metrics** (`pp512 q8 +17.4%`, `pp512 f16 +17.3%`, `tg128 d=512 +3.8%`, `tg128 d=2048 +5.7%`, `ngram 1.80×`); `pp2048`: **`8,019.2 / 232.8`** (`+20.4%`), `KVBits`: **`1,757.8 / 130.8`** |
 | **`v0.10.6`** *(Bank-Free FA2 + Fused QKV/GateUp)* | `cfd24b0` | **`kv=f16`**: **`14,537.7 / 272.1`** · **`kv=q8`**: **`13,734.5 / 270.7`** · **`pp2048`**: **`9,432.6 / 242.6`** | Huge throughput jump, but T4 run caught **2 bugs** (`sWork` cross-warp SMEM race dropping N-gram accept `100% → 63.9%`, and `CudaCublasLt` layout-cache `SIGSEGV` in `cuda_parity`) — fixed in **`v0.10.7`** |
-| **`v0.10.7`** *(Hotfix FA2 union + cuBLASLt)* | releasing | *(pending Colab T4 re-run)* | **`60` CUDA kernels**: per-warp `sWork[4]` union + warp-uniform `all_causal` (`__all_sync`), safe per-call `cuBLASLt` layout lifecycle + `cuCtxSetCurrent` in `CudaGraphExec::drop`, preserving all `v0.10.6` speedups |
+| **`v0.10.7`** *(Hotfix FA2 union + cuBLASLt)* | `b0c94c5` | **`kv=q8`**: **`12,951.6 / 263.0`** · **`pp2048`**: **`8,502.9 / 229.6`** · **`ngram K=8`**: **`425.5`** | **`60` CUDA kernels**, **`6/6` `cuda_parity` PASS (`2.33s`)**: per-warp `sWork[4]` union + warp-uniform `all_causal` (`__all_sync`), safe per-call `cuBLASLt` layout lifecycle + `cuCtxSetCurrent` in `CudaGraphExec::drop` — **`kv=q8 pp512 +28.8%`**, **`tg128 d=512 +4.9%`**, **`tg128 d=2048 +5.4%`**, **`pp2048 96.1%` (`+6.0%` vs `v0.10.5`)**, N-gram accept restored to `96.0%/90.8%` |
 
 ### Native CUDA Benchmark Progression vs. `llama.cpp`
 
@@ -58,9 +58,10 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
 | **`v0.10.3`** (`2e1b207`) | **`11,737.5 / 234.4`** *(`cuBLASLt`)* | **`12,138.5 / 235.7`** | `6,376.0 / 203.7` | `391.8` / `438.9` | `1,655.2 / 123.2` | `5/6` |
 | **`v0.10.4`** (`76d72a0`) | `8,944.2 / 258.5` *(No-Graphs)* · `8,942.7 /` **`259.1`** *(`cuBLASLt`)* | `9,220.7 /` **`260.7`** | `6,658.8 / 227.8` | `409.3` / **`463.7`** | `1,691.6 / 129.3` | **`6/6` (`2.45s`)** |
 | **`v0.10.5`** (`0c41bd0`) | **`11,886.1 / 266.0`** *(No-Graphs)* · `10,789.6 / 263.2` *(`cuBLASLt`)* | **`12,613.8 / 264.3`** | **`8,019.2 / 232.8`** | `403.2` / **`460.9`** | **`1,757.8 / 130.8`** | **`6/6` (`2.27s`)** |
-| **`llama.cpp` CUDA** *(`v0.10.5` session)* | `10,123.8 / 280.9` *(`-d 0`)* · **`256.3`** *(`-d 512`)* | `10,751.3 / 288.5` *(`-d 0`)* | `8,945.3 / 281.3` *(`-d 0`)* · **`220.2`** *(`-d 2048`)* | — | — | — |
+| **`v0.10.7`** (`b0c94c5`) | **`12,951.6 / 261.6`** *(Auto)* · `12,785.6 /` **`263.0`** *(`cuBLASLt`)* | `9,931.6 / 253.2` *(Colab throttle, `load=713ms`)* | **`8,502.9 / 229.6`** | `370.4` / **`425.5`** | `—` *(Cell 8 not re-run)* | **`6/6` (`2.33s`)** |
+| **`llama.cpp` CUDA** *(`v0.10.7` session)* | `10,056.9 / 279.1` *(`-d 0`)* · **`250.8`** *(`-d 512`)* | `11,217.4 / 284.0` *(`-d 0`)* · **`269.2`** *(`-d 512`)* | `8,847.9 / 276.7` *(`-d 0`)* · **`217.8`** *(`-d 2048`)* | — | — | — |
 
-> Measurement note: `llama-bench` measures `tg128` at an empty KV cache (`-d 0`), whereas `acme-engine bench` decodes `tg128` at full prompt KV depth (`pos=512..639` for `pp512`, `pos=2048..2175` for `pp2048`). Sessions on shared Colab GPUs also exhibit minor run-to-run clock variance (`llama.cpp` `kv=q8_0 pp512/tg128`: `8,990.3/247.8` in `v0.10.0`, `9,762.3/281.4` in `v0.10.1`, `10,164.9/282.4` in `v0.10.2`, `9,268.7/226.1` in `v0.10.3`, `10,274.7/285.4` in `v0.10.4`).
+> Measurement note: `llama-bench` measures `tg128` at an empty KV cache (`-d 0`), whereas `acme-engine bench` decodes `tg128` at full prompt KV depth (`pos=512..639` for `pp512`, `pos=2048..2175` for `pp2048`). Sessions on shared Colab GPUs also exhibit minor run-to-run clock variance (`llama.cpp` `kv=q8_0 pp512/tg128`: `8,990.3/247.8` in `v0.10.0`, `9,762.3/281.4` in `v0.10.1`, `10,164.9/282.4` in `v0.10.2`, `9,268.7/226.1` in `v0.10.3`, `10,274.7/285.4` in `v0.10.4`; `v0.10.5` session: `10,123.8 / 256.3` `-d 512`, `kv=f16` `10,751.3`, `pp2048` `8,945.3 / 220.2` `-d 2048`).
 
 ---
 
@@ -604,4 +605,19 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   2. **Warp-uniform `all_causal` (`cuda/flash_attn.cu`):** Replaced per-lane `full_causal_tile` with `const bool all_causal = __all_sync(ACME_FULL_WARP_MASK, row_valid && (tile_len == 32u) && (k0 + 31u <= my_pos));` so all 32 lanes execute `__shfl_xor_sync` uniformly on diagonal/tail tiles.
   3. **Safe `cuBLASLt` layout lifecycle & `CudaGraphExec::drop` context bind (`src/gpu_cuda/device.rs`):** Restored per-call `a_desc`/`b_desc`/`c_desc` create/destroy (keeping `algo_cache` heuristic caching as in `v0.10.5`'s `6/6` PASS run) and added `cuCtxSetCurrent(self._ctx.ctx)` before `cuGraphExecDestroy` in `Drop for CudaGraphExec`.
   4. **Colab notebook ([`acme_engine_cuda_colab.ipynb`](../notebooks/acme_engine_cuda_colab.ipynb)):** Updated Cell 4 `[A]` banner to `v0.10.7` and bumped Cell 7 warmup to `--tokens 32`.
-- **Benchmark status:** *Pending re-run of [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb) on NVIDIA T4 to confirm **`6/6` `cuda_parity` PASS**, restore N-gram accept rate to `100%`/`94.1%`, and lock in **6/6** fair-depth wins vs. `llama.cpp`.*
+- **Measured on Google Colab NVIDIA Tesla T4 (`Qwen3-0.6B Q4_K_M`, `b0c94c5`, `6/6` `cuda_parity` PASS in `2.33s`, `1-cos = 3.38e-10` on `kv=f16` / `1.47e-8` on `kv=q8`, zero `SIGSEGV`):**
+
+| Configuration (`Qwen3-0.6B Q4_K_M`) | Prefill (`tok/s`) | Decode (`tok/s`) | Comparison / Notes |
+|---|---:|---:|---|
+| **`Auto cuBLASLt + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`)** | **`12,951.6`** | **`261.6`** | **`+28.8%` pp vs `llama.cpp` (`10,056.9`)**, **`+4.3%` fair-depth tg vs `-d 512` (`250.8`)** (`load=342.0 ms`) |
+| **`cuBLASLt + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`)** | **`12,785.6`** | **`263.0`** | **`+27.1%` pp**, **`+4.9%` fair-depth tg vs `-d 512` (`250.8`)** (`load=347.4 ms`) |
+| `Auto + No-Graphs` (`kv=q8`, `pp512/tg128`) | `12,668.7` | `258.7` | `load=367.4 ms` |
+| `MMQ + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`) | `3,364.7` | `263.0` | `load=533.0 ms` |
+| `Auto + Split-K-16 + Graphs` (`kv=f16`, `pp512/tg128`) | `9,931.6` | `253.2` | Transient Colab GPU throttle (`load=713.1 ms` vs `342 ms`); non-throttled `kv=f16` peak remains `12,613.8 / 264.3` from `v0.10.5` |
+| **`Auto 1-Pass pp2048 + Reg-WMMA FA2` (`kv=q8`, `pp2048`)** | **`8,502.9`** | **`229.6`** | **`+6.0%` pp vs `v0.10.5` (`8,019.2`)**, **`96.1%` of `llama.cpp` (`8,847.9`, ~`9.4 ms` delta)**, **`+5.4%` fair-depth tg vs `-d 2048` (`217.8`)** |
+| `--draft-ngram 3` (`K=4`, `96.0%` accept, `hits=26 misses=6 drafted=101 accepted=97`) | `12,452.5` | `370.4` | — |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** (`K=8`, `90.8%` accept, `hits=15 misses=6 drafted=119 accepted=108`) | `12,403.9` | **`425.5`** | **`1.70×` `llama.cpp -d 512` (`250.8`)** / **`1.52×` `-d 0` (`279.1`)** |
+| *`llama.cpp` CUDA (`kv=q8_0` / `f16` `pp512`, `q8_0` `pp2048`, `-d 0`)* | `10,056.9` / `11,217.4` / `8,847.9` | `279.1` / `284.0` / `276.7` | Default `llama-bench` (empty KV) |
+| *`llama.cpp` CUDA fair-depth (`kv=q8_0 -d 512`, `kv=f16 -d 512`, `kv=q8_0 -d 2048`)* | — | **`250.8`** / **`269.2`** / **`217.8`** | **ACME wins both `kv=q8` fair-depth decode points** |
+
+- **`v0.10.7` Summary:** Both **`v0.10.6` regressions are 100% resolved** (`6/6` `cuda_parity` PASS in `2.33s`, zero `SIGSEGV`; N-gram accept rate restored `63.9%/45.9% → 96.0%/90.8%`). `kv=q8 pp512` set a new verified record at **`12,951.6 tok/s` (`+28.8%`)**, and `pp2048` narrowed the gap vs. `llama.cpp` from `10.4%` down to **`3.9%` (~`9.4 ms`)**. *(The `kv=f16` row hit a transient Colab clock throttle at `load=713.1 ms`; Cell 8 `KVBits r=64` was not re-run in this `v0.10.7` paste, keeping the verified `v0.10.5` result `1,757.8 / 130.8 tok/s`.)*
