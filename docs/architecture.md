@@ -342,13 +342,13 @@ flowchart TD
 
 | Workload | ACME Engine (CUDA) | `llama.cpp` (CUDA) | Notes |
 |---|---:|---:|---|
-| **`kv=q8` (`pp512 / tg128`)** | **`14,686.0 / 263.7 tok/s`** *(No-Graphs; `cuBLASLt`: `14,676.0 / 265.3`)* | `10,041.8 / 254.2 tok/s` *(`-d 512`; `-d 0`: `282.1`)* | **`+46.2%` pp / `+4.4%` fair-depth tg**; `6/6` parity PASS (`2.40s`) |
-| **`kv=f16` (`pp512 / tg128`)** | **`14,596.5 / 265.0 tok/s`** | `11,286.3 / 271.9 tok/s` *(`-d 512`; `-d 0`: `287.0`)* | **`+29.3%` faster prefill** (`+15.7%` vs `v0.10.5`) |
-| **`kv=q8` (`pp2048 / tg128`)** | **`8,563.5 / 229.8 tok/s`** | `8,934.9 / 221.3 tok/s` *(`-d 2048`; `-d 0`: `279.6`)* | **`+3.8%` fair-depth tg** (`95.8%` pp, ~`9.9 ms` delta) |
-| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`444.9 tok/s`** *(`94.1%` accept)* | `254.2 tok/s` *(`-d 512`)* | **`1.75×` faster** (`100%` at `K=4`: `390.7`) |
-| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,757.0 / 131.0 tok/s`** | — | **`56.9×` KV compression** (new decode peak) |
+| **`kv=q8` (`pp512 / tg128`)** | **`18,458.4 / 259.2 tok/s`** *(`cuBLASLt`; No-Graphs: `17,743.1 / 259.9`)* | `10,020.9 / 252.8 tok/s` *(`-d 512`; `-d 0`: `278.8`)* | **`+84.2%` (`1.84×`) pp / `+2.5%` fair-depth tg**; `6/6` parity PASS (`2.37s`) |
+| **`kv=f16` (`pp512 / tg128`)** | **`18,227.0 / 259.4 tok/s`** | `11,130.0 / 267.6 tok/s` *(`-d 512`; `-d 0`: `282.6`)* | **`+63.8%` (`1.64×`) faster prefill** |
+| **`kv=q8` (`pp2048 / tg128`)** | **`16,162.7 / 225.0 tok/s`** | `8,759.9 / 215.6 tok/s` *(`-d 2048`; `-d 0`: `277.2`)* | **`+84.5%` (`1.85×`) pp / `+4.4%` fair-depth tg** (`0 B` stack frame) |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`415.0 tok/s`** *(`94.1%` accept)* | `252.8 tok/s` *(`-d 512`)* | **`1.64×` faster** (`100%` at `K=4`: `379.0`) |
+| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,753.2 / 128.6 tok/s`** | — | **`56.9×` KV compression** (`v0.10.8` decode peak: `131.0`) |
 
-*(See [`changelog.md`](changelog.md) and [`manual.md §6`](manual.md) for full historical comparisons; `v0.10.9` confirmed `6/6` parity PASS in `2.49s` and surfaced a `512 B` local-memory stack frame via `ptxas -v` inside `acme_flash_attn_prefill*`.)*
+*(See [`changelog.md`](changelog.md) and [`manual.md §6`](manual.md) for full historical comparisons; `v0.10.10` confirmed `0 B stack frame / 0 B spill` via `ptxas -v`, `6/6` parity PASS in `2.37s`, and a **6/6 fair-depth sweep**.)*
 
 ---
 

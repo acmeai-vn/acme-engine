@@ -54,13 +54,13 @@
 
 | Kịch bản đo | ACME Engine (CUDA) | `llama.cpp` (CUDA) | Chênh lệch / Ghi chú |
 |-------------|-------------------:|-------------------:|----------------------|
-| **`kv=q8` (`pp512 / tg128`)** | **`14,686.0 / 263.7 tok/s`** *(No-Graphs; `cuBLASLt`: `14,676.0 / 265.3`)* | `10,041.8 / 254.2 tok/s` *(`-d 512`; `-d 0`: `282.1`)* | **`+46.2%` pp / `+4.4%` tg đúng độ sâu KV** |
-| **`kv=f16` (`pp512 / tg128`)** | **`14,596.5 / 265.0 tok/s`** | `11,286.3 / 271.9 tok/s` *(`-d 512`; `-d 0`: `287.0`)* | **Prefill nhanh hơn `+29.3%`** (`+15.7%` vs `v0.10.5`) |
-| **`kv=q8` (`pp2048 / tg128`)** | **`8,563.5 / 229.8 tok/s`** | `8,934.9 / 221.3 tok/s` *(`-d 2048`; `-d 0`: `279.6`)* | **`+3.8%` tg đúng độ sâu KV** (`95.8%` pp, chênh ~`9.9 ms`) |
-| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`444.9 tok/s`** *(`14,227.0` pp, `94.1%` accept)* | `254.2 tok/s` *(`-d 512`)* | **Nhanh hơn `1.75×`** (`100%` ở `K=4`: `390.7`) |
-| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,757.0 / 131.0 tok/s`** | — | **Nén KV `56.9×`** (đỉnh decode mới) |
+| **`kv=q8` (`pp512 / tg128`)** | **`18,458.4 / 259.2 tok/s`** *(`cuBLASLt`; No-Graphs: `17,743.1 / 259.9`)* | `10,020.9 / 252.8 tok/s` *(`-d 512`; `-d 0`: `278.8`)* | **`+84.2%` (`1.84×`) pp / `+2.5%` tg đúng độ sâu KV** |
+| **`kv=f16` (`pp512 / tg128`)** | **`18,227.0 / 259.4 tok/s`** | `11,130.0 / 267.6 tok/s` *(`-d 512`; `-d 0`: `282.6`)* | **Prefill nhanh hơn `+63.8%` (`1.64×`)** |
+| **`kv=q8` (`pp2048 / tg128`)** | **`16,162.7 / 225.0 tok/s`** | `8,759.9 / 215.6 tok/s` *(`-d 2048`; `-d 0`: `277.2`)* | **`+84.5%` (`1.85×`) pp / `+4.4%` tg đúng độ sâu KV** |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`415.0 tok/s`** *(`17,506.8` pp, `94.1%` accept)* | `252.8 tok/s` *(`-d 512`)* | **Nhanh hơn `1.64×`** (`100%` ở `K=4`: `379.0`) |
+| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,753.2 / 128.6 tok/s`** | — | **Nén KV `56.9×`** (đỉnh `v0.10.8`: `131.0`) |
 
-> Lưu ý: **`v0.10.8` (`6/6` `cuda_parity` PASS trong `2.40s`, `1-cos = 3.38e-10` / `2.56e-11`)** lập kỷ lục `pp512` mới trên cả `q8` (`14,686.0`, **`+46.2%`**) lẫn `f16` (`14,596.5`, **`+29.3%`**), thắng cả 2 mốc decode `kv=q8` đúng độ sâu KV (`+4.4%` tại `d=512`, `+3.8%` tại `d=2048`) cùng N-gram (`1.75×`), và lập đỉnh decode `KVBits` mới (`131.0 tok/s`). `llama-bench` mặc định đo `tg128` ở KV rỗng (`-d 0`), còn các mốc fair-depth truyền `-d 512` / `-d 2048` để khớp đúng độ sâu KV của `acme-engine bench` (`pos=512..639` / `2048..2175`). Xem tiến trình từng phiên bản tại [`docs/changelog.vi.md`](docs/changelog.vi.md).
+> Lưu ý: **`v0.10.10` (`0 B stack frame / 0 B spill` trong `ptxas -v`, `6/6` `cuda_parity` PASS trong `2.37s`, `1-cos = 3.38e-10` / `2.56e-11`)** **thắng trọn 6/6 hạng mục fair-depth** so với `llama.cpp` — đẩy `pp2048` gần gấp đôi (`8,244.7 → 16,162.7 tok/s`, **`+84.5%`**), **`18,458.4` (`+84.2%`)** ở `kv=q8 pp512`, **`18,227.0` (`+63.8%`)** ở `kv=f16 pp512`, `+2.5%` / `+4.4%` decode `kv=q8` và `1.64×` N-gram (`MMQ` decode đạt `263.5 tok/s`, `+4.2%`). `llama-bench` mặc định đo `tg128` ở KV rỗng (`-d 0`), còn các mốc fair-depth truyền `-d 512` / `-d 2048` để khớp đúng độ sâu KV của `acme-engine bench` (`pos=512..639` / `2048..2175`). Xem tiến trình từng phiên bản tại [`docs/changelog.vi.md`](docs/changelog.vi.md).
 
 ---
 

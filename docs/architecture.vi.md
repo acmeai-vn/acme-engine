@@ -342,13 +342,13 @@ flowchart TD
 
 | Kịch bản đo | ACME Engine (CUDA) | `llama.cpp` (CUDA) | Ghi chú |
 |---|---:|---:|---|
-| **`kv=q8` (`pp512 / tg128`)** | **`14,686.0 / 263.7 tok/s`** *(No-Graphs; `cuBLASLt`: `14,676.0 / 265.3`)* | `10,041.8 / 254.2 tok/s` *(`-d 512`; `-d 0`: `282.1`)* | **`+46.2%` pp / `+4.4%` tg đúng độ sâu KV**; `6/6` parity PASS (`2.40s`) |
-| **`kv=f16` (`pp512 / tg128`)** | **`14,596.5 / 265.0 tok/s`** | `11,286.3 / 271.9 tok/s` *(`-d 512`; `-d 0`: `287.0`)* | **Prefill nhanh hơn `+29.3%`** (`+15.7%` vs `v0.10.5`) |
-| **`kv=q8` (`pp2048 / tg128`)** | **`8,563.5 / 229.8 tok/s`** | `8,934.9 / 221.3 tok/s` *(`-d 2048`; `-d 0`: `279.6`)* | **`+3.8%` tg đúng độ sâu KV** (`95.8%` pp, chênh ~`9.9 ms`) |
-| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`444.9 tok/s`** *(`94.1%` accept)* | `254.2 tok/s` *(`-d 512`)* | **Nhanh hơn `1.75×`** (`100%` ở `K=4`: `390.7`) |
-| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,757.0 / 131.0 tok/s`** | — | **Nén KV `56.9×`** (đỉnh decode mới) |
+| **`kv=q8` (`pp512 / tg128`)** | **`18,458.4 / 259.2 tok/s`** *(`cuBLASLt`; No-Graphs: `17,743.1 / 259.9`)* | `10,020.9 / 252.8 tok/s` *(`-d 512`; `-d 0`: `278.8`)* | **`+84.2%` (`1.84×`) pp / `+2.5%` tg đúng độ sâu KV**; `6/6` parity PASS (`2.37s`) |
+| **`kv=f16` (`pp512 / tg128`)** | **`18,227.0 / 259.4 tok/s`** | `11,130.0 / 267.6 tok/s` *(`-d 512`; `-d 0`: `282.6`)* | **Prefill nhanh hơn `+63.8%` (`1.64×`)** |
+| **`kv=q8` (`pp2048 / tg128`)** | **`16,162.7 / 225.0 tok/s`** | `8,759.9 / 215.6 tok/s` *(`-d 2048`; `-d 0`: `277.2`)* | **`+84.5%` (`1.85×`) pp / `+4.4%` tg đúng độ sâu KV** (`0 B` stack frame) |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`415.0 tok/s`** *(`94.1%` accept)* | `252.8 tok/s` *(`-d 512`)* | **Nhanh hơn `1.64×`** (`100%` ở `K=4`: `379.0`) |
+| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,753.2 / 128.6 tok/s`** | — | **Nén KV `56.9×`** (`v0.10.8` decode peak: `131.0`) |
 
-*(Chi tiết số đo từng mốc xem tại [`changelog.vi.md`](changelog.vi.md) và [`manual.vi.md §6`](manual.vi.md); bản `v0.10.9` xác nhận `6/6` parity PASS `2.49s` và phát hiện `512 B` local-memory stack frame qua `ptxas -v` trong `acme_flash_attn_prefill*`.)*
+*(Chi tiết số đo từng mốc xem tại [`changelog.vi.md`](changelog.vi.md) và [`manual.vi.md §6`](manual.vi.md); bản `v0.10.10` xác nhận `0 B stack frame / 0 B spill` qua `ptxas -v`, `6/6` parity PASS `2.37s` và **thắng trọn 6/6 mốc fair-depth**.)*
 
 ---
 
