@@ -113,8 +113,9 @@ impl HttpResponse {
     }
 
     pub fn write_to<W: Write>(&self, w: &mut W, cors_origin: Option<&str>) -> std::io::Result<()> {
+        let mut buf = Vec::with_capacity(256 + self.body.len());
         write!(
-            w,
+            &mut buf,
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
             self.status,
             self.reason,
@@ -122,17 +123,18 @@ impl HttpResponse {
             self.body.len()
         )?;
         if let Some(sec) = self.retry_after {
-            write!(w, "Retry-After: {sec}\r\n")?;
+            write!(&mut buf, "Retry-After: {sec}\r\n")?;
         }
         if let Some(origin) = cors_origin {
-            write!(w, "Access-Control-Allow-Origin: {origin}\r\n")?;
+            write!(&mut buf, "Access-Control-Allow-Origin: {origin}\r\n")?;
             write!(
-                w,
+                &mut buf,
                 "Access-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
             )?;
         }
-        w.write_all(b"\r\n")?;
-        w.write_all(&self.body)?;
+        buf.extend_from_slice(b"\r\n");
+        buf.extend_from_slice(&self.body);
+        w.write_all(&buf)?;
         w.flush()
     }
 }
@@ -397,6 +399,20 @@ fn read_bounded_line<R: BufRead>(
     }
 }
 
+/// Đóng êm kết nối lỗi sớm theo RFC 7230 §6.6 để tránh Linux gửi TCP `RST` khi còn byte chưa đọc.
+fn finish_error_response(stream: &mut TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut discard = [0u8; 4096];
+    let mut drained = 0usize;
+    while drained < 64 * 1024 {
+        match stream.read(&mut discard) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
+        }
+    }
+}
+
 struct ConnGuard {
     active: Arc<AtomicUsize>,
     metrics: Arc<ServerMetrics>,
@@ -472,6 +488,7 @@ where
                     Ok(req) => handler_w(req, stream),
                     Err(resp) => {
                         let _ = resp.write_to(&mut stream, cors_w.as_deref());
+                        finish_error_response(&mut stream);
                     }
                 }
             })
@@ -495,6 +512,7 @@ where
                 )
                 .with_retry_after(1);
                 let _ = resp.write_to(&mut stream, cors_origin.as_deref());
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             };
 
             while !shutdown.load(Ordering::Relaxed) {

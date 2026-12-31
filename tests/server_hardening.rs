@@ -190,7 +190,7 @@ fn http_protocol_hardening_rejects_chunked_smuggling_and_malformed() {
     );
     let (st_big, _, body_big) = http_send_raw(addr, big_hdr.as_bytes());
     assert_eq!(st_big, 400, "body={body_big}");
-    assert!(body_big.contains("header_too_large"));
+    assert!(body_big.contains("header_too_large"), "body={body_big}");
 
     // Garbage request line -> 400
     let (st_g1, _, _) = http_send_raw(addr, b"GARBAGE\r\n\r\n");
