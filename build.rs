@@ -10,6 +10,7 @@ fn main() {
     println!("cargo::rerun-if-env-changed=CARGO_FEATURE_GPU_CUDA");
     println!("cargo::rerun-if-env-changed=ACME_CUDA_CHECK_ONLY");
     println!("cargo::rerun-if-env-changed=ACME_CUDA_ARCHS");
+    println!("cargo::rerun-if-env-changed=ACME_CUDA_ALLOW_UNSUPPORTED_COMPILER");
     println!("cargo::rerun-if-env-changed=NVCC");
     println!("cargo::rerun-if-env-changed=CUDA_PATH");
     println!("cargo::rerun-if-env-changed=CUDA_HOME");
@@ -106,7 +107,11 @@ fn compile_cu_to_fatbin(
     fatbin_path: &Path,
     arch_flags: &[String],
 ) {
-    let output = Command::new(nvcc)
+    let mut cmd = Command::new(nvcc);
+    if env::var("ACME_CUDA_ALLOW_UNSUPPORTED_COMPILER").as_deref() == Ok("1") {
+        cmd.arg("-allow-unsupported-compiler");
+    }
+    let output = cmd
         .args(arch_flags)
         .args(["-O3", "--use_fast_math", "-fatbin", "-I"])
         .arg(cuda_dir)

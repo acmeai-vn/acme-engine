@@ -28,71 +28,100 @@ jobs:
         include:
           - name: linux-x86_64-cpu
             os: ubuntu-24.04
+            target: ''
             features: ''
             archive: tar.gz
             bin: acme-engine
             cuda: false
+            cross: false
           - name: linux-x86_64-vulkan
             os: ubuntu-24.04
+            target: ''
             features: 'gpu-vulkan'
             archive: tar.gz
             bin: acme-engine
             cuda: false
+            cross: false
           - name: linux-x86_64-cuda
             os: ubuntu-24.04
+            target: ''
             features: 'gpu-cuda'
             archive: tar.gz
             bin: acme-engine
             cuda: true
+            cross: false
           - name: linux-x86_64-wgpu
             os: ubuntu-24.04
+            target: ''
             features: 'gpu-wgpu'
             archive: tar.gz
             bin: acme-engine
             cuda: false
+            cross: false
+          - name: linux-aarch64-cpu
+            os: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+            features: ''
+            archive: tar.gz
+            bin: acme-engine
+            cuda: false
+            cross: true
           - name: windows-x86_64-cpu
             os: windows-latest
+            target: ''
             features: ''
             archive: zip
             bin: acme-engine.exe
             cuda: false
+            cross: false
           - name: windows-x86_64-vulkan
             os: windows-latest
+            target: ''
             features: 'gpu-vulkan'
             archive: zip
             bin: acme-engine.exe
             cuda: false
+            cross: false
           - name: windows-x86_64-cuda
             os: windows-latest
+            target: ''
             features: 'gpu-cuda'
             archive: zip
             bin: acme-engine.exe
             cuda: true
+            cross: false
           - name: windows-x86_64-wgpu
             os: windows-latest
+            target: ''
             features: 'gpu-wgpu'
             archive: zip
             bin: acme-engine.exe
             cuda: false
+            cross: false
           - name: macos-arm64-cpu
-            os: macos-14
+            os: macos-latest
+            target: ''
             features: ''
             archive: tar.gz
             bin: acme-engine
             cuda: false
+            cross: false
           - name: macos-arm64-wgpu
-            os: macos-14
+            os: macos-latest
+            target: ''
             features: 'gpu-wgpu'
             archive: tar.gz
             bin: acme-engine
             cuda: false
+            cross: false
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Determine release tag
-        id: meta
+      - name: Determine release tag (Unix)
+        id: meta_unix
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           if [ -n "${{ github.event.inputs.tag }}" ]; then
@@ -103,8 +132,33 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Resolved release tag: ${TAG}"
 
+      - name: Determine release tag (Windows)
+        id: meta_win
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event.inputs.tag }}") { "${{ github.event.inputs.tag }}" } else { $env:GITHUB_REF_NAME }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release tag: $tag"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Setup ARM64 cross-compiler (Linux)
+        if: matrix.cross && matrix.target == 'aarch64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
 
       - name: Install CUDA Toolkit (Linux)
         if: matrix.cuda && runner.os == 'Linux'
@@ -136,6 +190,7 @@ jobs:
         uses: Jimver/cuda-toolkit@v0.2.23
         with:
           cuda: '12.6.3'
+          use-cache: false
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
 
       - name: Verify CUDA Toolkit (Windows)
@@ -151,42 +206,87 @@ jobs:
           if (-not (Test-Path $cublasLtLib)) { throw "Missing $cublasLtLib" }
           Write-Host "Verified $cudaLib and $cublasLtLib"
 
-      - name: Build release binary
+      - name: Build release binary (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          if [ -n "${{ matrix.features }}" ]; then
-            cargo build --release --locked --features "${{ matrix.features }}"
-          else
-            cargo build --release --locked
+          ARGS=(build --release --locked)
+          if [ -n "${{ matrix.target }}" ]; then
+            ARGS+=(--target "${{ matrix.target }}")
           fi
+          if [ -n "${{ matrix.features }}" ]; then
+            ARGS+=(--features "${{ matrix.features }}")
+          fi
+          cargo "${ARGS[@]}"
 
-      - name: Smoke test binary (non-CUDA)
-        if: ${{ !matrix.cuda }}
+      - name: Build release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ACME_CUDA_ALLOW_UNSUPPORTED_COMPILER: ${{ matrix.cuda && '1' || '0' }}
+        run: |
+          $argsList = @('build', '--release', '--locked')
+          if ("${{ matrix.features }}") {
+            $argsList += @('--features', "${{ matrix.features }}")
+          }
+          cargo @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test binary (Unix)
+        if: runner.os != 'Windows' && !matrix.cuda && !matrix.cross
         shell: bash
         run: |
           ./target/release/${{ matrix.bin }} version
 
-      - name: Package release archive
+      - name: Verify cross-compiled binary architecture (Linux)
+        if: matrix.cross && runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          file "$BIN"
+          file "$BIN" | grep -qi aarch64
+
+      - name: Smoke test binary (Windows)
+        if: runner.os == 'Windows' && !matrix.cuda
+        shell: pwsh
+        run: |
+          .\target\release\${{ matrix.bin }} version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package release archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta_unix.outputs.tag }}"
           PKG="acme-engine-${TAG}-${{ matrix.name }}"
+          if [ -n "${{ matrix.target }}" ]; then
+            BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          else
+            BIN_PATH="target/release/${{ matrix.bin }}"
+          fi
           rm -rf "$PKG" dist
           mkdir -p "$PKG" dist
-          cp "target/release/${{ matrix.bin }}" "$PKG/"
+          cp "$BIN_PATH" "$PKG/"
           cp LICENSE README.md "$PKG/"
-          if [ "${{ matrix.archive }}" = "tar.gz" ]; then
-            tar -czf "dist/${PKG}.tar.gz" "$PKG"
-          else
-            if command -v 7z >/dev/null 2>&1; then
-              7z a -tzip "dist/${PKG}.zip" "$PKG" >/dev/null
-            else
-              zip -r "dist/${PKG}.zip" "$PKG" >/dev/null
-            fi
-          fi
+          tar -czf "dist/${PKG}.tar.gz" "$PKG"
           ls -lh dist/
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta_win.outputs.tag }}"
+          $pkg = "acme-engine-$tag-${{ matrix.name }}"
+          if (Test-Path $pkg) { Remove-Item -Recurse -Force $pkg }
+          if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
+          New-Item -ItemType Directory -Force -Path $pkg, "dist" | Out-Null
+          Copy-Item "target\release\${{ matrix.bin }}" "$pkg\"
+          Copy-Item "LICENSE", "README.md" "$pkg\"
+          Compress-Archive -Path "$pkg" -DestinationPath "dist\$pkg.zip" -Force
+          Get-ChildItem dist
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -252,7 +352,7 @@ jobs:
 
             | Backend | Supported Hardware / Requirements | Archives |
             |---|---|---|
-            | **CPU** | x86-64 (AVX-512 VNNI / AVX2 / scalar) & Apple Silicon | `acme-engine-{tag}-linux-x86_64-cpu.tar.gz` · `windows-x86_64-cpu.zip` · `macos-arm64-cpu.tar.gz` |
+            | **CPU** | x86-64 (AVX-512 VNNI / AVX2 / scalar), Linux ARM64 (NEON) & Apple Silicon | `acme-engine-{tag}-linux-x86_64-cpu.tar.gz` · `linux-aarch64-cpu.tar.gz` · `windows-x86_64-cpu.zip` · `macos-arm64-cpu.tar.gz` |
             | **Native Vulkan 1.3** | AMD / Intel / NVIDIA GPUs with Vulkan 1.3 driver (`coopmat` + `dp4a`) | `acme-engine-{tag}-linux-x86_64-vulkan.tar.gz` · `windows-x86_64-vulkan.zip` |
             | **Native NVIDIA CUDA** | NVIDIA Turing (`sm_75`) through Blackwell (`sm_120`); CUDA driver + `cuBLASLt` runtime | `acme-engine-{tag}-linux-x86_64-cuda.tar.gz` · `windows-x86_64-cuda.zip` |
             | **`wgpu`** | Cross-platform DX12 / Metal / WebGPU fallback | `acme-engine-{tag}-linux-x86_64-wgpu.tar.gz` · `windows-x86_64-wgpu.zip` · `macos-arm64-wgpu.tar.gz` |

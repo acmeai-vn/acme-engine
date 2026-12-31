@@ -13,7 +13,7 @@ Mỗi khi hoàn thành **một bản build / phiên bản mới** (hoặc có s�
    - Commit và push `main`.
    - Tạo annotated tag `git tag -a vX.Y.Z -m "Release vX.Y.Z"` rồi push `git push origin vX.Y.Z` để kích hoạt `.github/workflows/release.yml`.
    - Release asset tuân theo quy ước đặt tên: `acme-engine-<tag>-<os>-<arch>-<backend>.<ext>`
-     - **CPU:** `linux-x86_64-cpu.tar.gz`, `windows-x86_64-cpu.zip`, `macos-arm64-cpu.tar.gz`
+     - **CPU:** `linux-x86_64-cpu.tar.gz`, `linux-aarch64-cpu.tar.gz`, `windows-x86_64-cpu.zip`, `macos-arm64-cpu.tar.gz`
      - **Native Vulkan 1.3:** `linux-x86_64-vulkan.tar.gz`, `windows-x86_64-vulkan.zip`
      - **Native NVIDIA CUDA `sm_75+`:** `linux-x86_64-cuda.tar.gz`, `windows-x86_64-cuda.zip`
      - **`wgpu` (DX12/Metal/WebGPU):** `linux-x86_64-wgpu.tar.gz`, `windows-x86_64-wgpu.zip`, `macos-arm64-wgpu.tar.gz`
