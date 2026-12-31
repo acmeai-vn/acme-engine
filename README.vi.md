@@ -78,6 +78,19 @@
 
 ---
 
+## Tải nhanh bản dựng sẵn (Releases)
+
+Tải binary biên dịch sẵn tách riêng theo từng backend tại [**GitHub Releases mới nhất**](https://github.com/acmeai-vn/acme-engine/releases/latest) (kèm `SHA256SUMS.txt` kiểm tra toàn vẹn):
+
+| Backend | Phần cứng / Yêu cầu | Nền tảng |
+|---------|---------------------|----------|
+| **CPU** | Mọi x86-64 (AVX-512 VNNI / AVX2 / scalar) hoặc Apple Silicon | Linux · Windows · macOS (`arm64`) |
+| **Native Vulkan 1.3** | GPU AMD / Intel / NVIDIA có driver Vulkan 1.3 (`coopmat` + `dp4a`) | Linux · Windows |
+| **Native NVIDIA CUDA** | GPU NVIDIA Turing (`sm_75`) → Blackwell (`sm_120`); cần CUDA driver + `cuBLASLt` | Linux · Windows |
+| **`wgpu`** | Fallback đa nền tảng DX12 / Metal / WebGPU | Linux · Windows · macOS (`arm64`) |
+
+---
+
 ## Cài đặt & Sử dụng nhanh
 
 ```bash

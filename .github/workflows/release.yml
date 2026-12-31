@@ -1,0 +1,281 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.10.4)'
+        required: false
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    fail-fast: false
+    strategy:
+      matrix:
+        include:
+          - name: linux-x86_64-cpu
+            os: ubuntu-24.04
+            features: ''
+            archive: tar.gz
+            bin: acme-engine
+            cuda: false
+          - name: linux-x86_64-vulkan
+            os: ubuntu-24.04
+            features: 'gpu-vulkan'
+            archive: tar.gz
+            bin: acme-engine
+            cuda: false
+          - name: linux-x86_64-cuda
+            os: ubuntu-24.04
+            features: 'gpu-cuda'
+            archive: tar.gz
+            bin: acme-engine
+            cuda: true
+          - name: linux-x86_64-wgpu
+            os: ubuntu-24.04
+            features: 'gpu-wgpu'
+            archive: tar.gz
+            bin: acme-engine
+            cuda: false
+          - name: windows-x86_64-cpu
+            os: windows-latest
+            features: ''
+            archive: zip
+            bin: acme-engine.exe
+            cuda: false
+          - name: windows-x86_64-vulkan
+            os: windows-latest
+            features: 'gpu-vulkan'
+            archive: zip
+            bin: acme-engine.exe
+            cuda: false
+          - name: windows-x86_64-cuda
+            os: windows-latest
+            features: 'gpu-cuda'
+            archive: zip
+            bin: acme-engine.exe
+            cuda: true
+          - name: windows-x86_64-wgpu
+            os: windows-latest
+            features: 'gpu-wgpu'
+            archive: zip
+            bin: acme-engine.exe
+            cuda: false
+          - name: macos-arm64-cpu
+            os: macos-14
+            features: ''
+            archive: tar.gz
+            bin: acme-engine
+            cuda: false
+          - name: macos-arm64-wgpu
+            os: macos-14
+            features: 'gpu-wgpu'
+            archive: tar.gz
+            bin: acme-engine
+            cuda: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install CUDA Toolkit (Linux)
+        if: matrix.cuda && runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/cuda-keyring.deb \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          rm -f /tmp/cuda-keyring.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-6 \
+            cuda-driver-dev-12-6 \
+            cuda-cudart-dev-12-6 \
+            libcublas-dev-12-6
+          CUDA_ROOT="/usr/local/cuda-12.6"
+          echo "CUDA_HOME=${CUDA_ROOT}" >> "$GITHUB_ENV"
+          echo "${CUDA_ROOT}/bin" >> "$GITHUB_PATH"
+          "${CUDA_ROOT}/bin/nvcc" --version
+          ls -la "${CUDA_ROOT}/lib64/stubs/libcuda.so" "${CUDA_ROOT}/lib64/libcublasLt.so"
+
+      - name: Setup MSVC developer environment (Windows CUDA)
+        if: matrix.cuda && runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install CUDA Toolkit (Windows)
+        if: matrix.cuda && runner.os == 'Windows'
+        uses: Jimver/cuda-toolkit@v0.2.23
+        with:
+          cuda: '12.6.3'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
+
+      - name: Verify CUDA Toolkit (Windows)
+        if: matrix.cuda && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          nvcc --version
+          $root = $env:CUDA_PATH
+          if (-not $root) { throw "CUDA_PATH is not set" }
+          $cudaLib = Join-Path $root "lib\x64\cuda.lib"
+          $cublasLtLib = Join-Path $root "lib\x64\cublasLt.lib"
+          if (-not (Test-Path $cudaLib)) { throw "Missing $cudaLib" }
+          if (-not (Test-Path $cublasLtLib)) { throw "Missing $cublasLtLib" }
+          Write-Host "Verified $cudaLib and $cublasLtLib"
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ matrix.features }}" ]; then
+            cargo build --release --locked --features "${{ matrix.features }}"
+          else
+            cargo build --release --locked
+          fi
+
+      - name: Smoke test binary (non-CUDA)
+        if: ${{ !matrix.cuda }}
+        shell: bash
+        run: |
+          ./target/release/${{ matrix.bin }} version
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          PKG="acme-engine-${TAG}-${{ matrix.name }}"
+          rm -rf "$PKG" dist
+          mkdir -p "$PKG" dist
+          cp "target/release/${{ matrix.bin }}" "$PKG/"
+          cp LICENSE README.md "$PKG/"
+          if [ "${{ matrix.archive }}" = "tar.gz" ]; then
+            tar -czf "dist/${PKG}.tar.gz" "$PKG"
+          else
+            if command -v 7z >/dev/null 2>&1; then
+              7z a -tzip "dist/${PKG}.zip" "$PKG" >/dev/null
+            else
+              zip -r "dist/${PKG}.zip" "$PKG" >/dev/null
+            fi
+          fi
+          ls -lh dist/
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: success()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum acme-engine-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate release notes
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, textwrap
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          changelog = Path("docs/changelog.md").read_text(encoding="utf-8")
+          m = re.search(rf"(^###\s+`{re.escape(tag)}`.*?)(?=^---$|\Z)", changelog, re.M | re.S)
+          section = m.group(1).strip() if m else f"See [docs/changelog.md](https://github.com/acmeai-vn/acme-engine/blob/{tag}/docs/changelog.md) for full details."
+
+          header = textwrap.dedent(f"""\
+            ## Quick Download
+
+            Choose the prebuilt archive that matches your OS and hardware backend:
+
+            | Backend | Supported Hardware / Requirements | Archives |
+            |---|---|---|
+            | **CPU** | x86-64 (AVX-512 VNNI / AVX2 / scalar) & Apple Silicon | `acme-engine-{tag}-linux-x86_64-cpu.tar.gz` · `windows-x86_64-cpu.zip` · `macos-arm64-cpu.tar.gz` |
+            | **Native Vulkan 1.3** | AMD / Intel / NVIDIA GPUs with Vulkan 1.3 driver (`coopmat` + `dp4a`) | `acme-engine-{tag}-linux-x86_64-vulkan.tar.gz` · `windows-x86_64-vulkan.zip` |
+            | **Native NVIDIA CUDA** | NVIDIA Turing (`sm_75`) through Blackwell (`sm_120`); CUDA driver + `cuBLASLt` runtime | `acme-engine-{tag}-linux-x86_64-cuda.tar.gz` · `windows-x86_64-cuda.zip` |
+            | **`wgpu`** | Cross-platform DX12 / Metal / WebGPU fallback | `acme-engine-{tag}-linux-x86_64-wgpu.tar.gz` · `windows-x86_64-wgpu.zip` · `macos-arm64-wgpu.tar.gz` |
+
+            Verify downloads against `SHA256SUMS.txt`.
+
+            ---
+
+            ## Release Notes
+          """)
+          Path("release_notes.md").write_text(f"{header}\n{section}\n", encoding="utf-8")
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "ACME Engine $TAG" --notes-file release_notes.md
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "ACME Engine $TAG" --notes-file release_notes.md
+          fi

@@ -83,6 +83,19 @@
 
 ---
 
+## Quick Download (Prebuilt Releases)
+
+Download standalone prebuilt binaries for your OS and backend from the [**Latest GitHub Release**](https://github.com/acmeai-vn/acme-engine/releases/latest) (verified via `SHA256SUMS.txt`):
+
+| Backend | Hardware / Requirements | Platforms |
+|---------|-------------------------|-----------|
+| **CPU** | Any x86-64 (AVX-512 VNNI / AVX2 / scalar) or Apple Silicon | Linux · Windows · macOS (`arm64`) |
+| **Native Vulkan 1.3** | AMD / Intel / NVIDIA GPUs with Vulkan 1.3 driver (`coopmat` + `dp4a`) | Linux · Windows |
+| **Native NVIDIA CUDA** | NVIDIA Turing (`sm_75`) → Blackwell (`sm_120`); CUDA driver + `cuBLASLt` | Linux · Windows |
+| **`wgpu`** | Cross-platform DX12 / Metal / WebGPU fallback | Linux · Windows · macOS (`arm64`) |
+
+---
+
 ## Building
 
 ### CPU-Only (Default)
