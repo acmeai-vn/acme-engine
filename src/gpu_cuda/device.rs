@@ -520,7 +520,12 @@ impl Drop for CudaBuffer {
 }
 
 type CublasAlgoKey = (usize, usize, usize);
-type CublasAlgoEntry = Option<(CublasLtMatmulAlgo, usize)>;
+type CublasAlgoEntry = (
+    CublasLtMatrixLayout,
+    CublasLtMatrixLayout,
+    CublasLtMatrixLayout,
+    Option<(CublasLtMatmulAlgo, usize)>,
+);
 
 /// Wrapper around `cuBLASLt` for FP16-input -> FP32-output Tensor Core GEMMs,
 /// caching descriptor, preference, and per-shape heuristic algorithms.
@@ -604,40 +609,58 @@ impl CudaCublasLt {
         beta: f32,
     ) -> Result<()> {
         self.ctx.make_current()?;
-        let map = row_major_gemm_to_col_major(m, n, k);
-        let mut a_desc: CublasLtMatrixLayout = ptr::null_mut();
-        let mut b_desc: CublasLtMatrixLayout = ptr::null_mut();
-        let mut c_desc: CublasLtMatrixLayout = ptr::null_mut();
         let max_ws = self.workspace.bytes();
 
-        // SAFETY: Layouts created and destroyed cleanly before returning; `self.desc`/`self.pref` live until `Drop`.
+        // SAFETY: Layouts are cached per `(m, n, k)` and destroyed cleanly in `Drop` before `self.handle`.
         unsafe {
-            // Column-major view:
-            // D^T[n, m] = W_col^T[n, k] * X_col[k, m] where W is stored row-major [n, k] => col-major [k, n].
-            check_cublas(
-                cublasLtMatrixLayoutCreate(&mut a_desc, CUDA_R_16F, k as u64, n as u64, k as i64),
-                "layout A",
-            )?;
-            check_cublas(
-                cublasLtMatrixLayoutCreate(&mut b_desc, CUDA_R_16F, k as u64, m as u64, k as i64),
-                "layout B",
-            )?;
-            check_cublas(
-                cublasLtMatrixLayoutCreate(
-                    &mut c_desc,
-                    CUDA_R_32F,
-                    map.cm_m as u64,
-                    map.cm_n as u64,
-                    map.cm_ld as i64,
-                ),
-                "layout C",
-            )?;
-
-            let cached = {
+            let (a_desc, b_desc, c_desc, algo_entry) = {
                 let mut cache = self.algo_cache.borrow_mut();
                 if let Some(&entry) = cache.get(&(m, n, k)) {
                     entry
                 } else {
+                    let map = row_major_gemm_to_col_major(m, n, k);
+                    let mut a_desc: CublasLtMatrixLayout = ptr::null_mut();
+                    let mut b_desc: CublasLtMatrixLayout = ptr::null_mut();
+                    let mut c_desc: CublasLtMatrixLayout = ptr::null_mut();
+                    // Column-major view:
+                    // D^T[n, m] = W_col^T[n, k] * X_col[k, m] where W is stored row-major [n, k] => col-major [k, n].
+                    check_cublas(
+                        cublasLtMatrixLayoutCreate(
+                            &mut a_desc,
+                            CUDA_R_16F,
+                            k as u64,
+                            n as u64,
+                            k as i64,
+                        ),
+                        "layout A",
+                    )?;
+                    if let Err(e) = check_cublas(
+                        cublasLtMatrixLayoutCreate(
+                            &mut b_desc,
+                            CUDA_R_16F,
+                            k as u64,
+                            m as u64,
+                            k as i64,
+                        ),
+                        "layout B",
+                    ) {
+                        let _ = cublasLtMatrixLayoutDestroy(a_desc);
+                        return Err(e);
+                    }
+                    if let Err(e) = check_cublas(
+                        cublasLtMatrixLayoutCreate(
+                            &mut c_desc,
+                            CUDA_R_32F,
+                            map.cm_m as u64,
+                            map.cm_n as u64,
+                            map.cm_ld as i64,
+                        ),
+                        "layout C",
+                    ) {
+                        let _ = cublasLtMatrixLayoutDestroy(b_desc);
+                        let _ = cublasLtMatrixLayoutDestroy(a_desc);
+                        return Err(e);
+                    }
                     let mut heuristic = CublasLtMatmulHeuristicResult::default();
                     let mut returned = 0i32;
                     let h_status = cublasLtMatmulAlgoGetHeuristic(
@@ -652,17 +675,18 @@ impl CudaCublasLt {
                         &mut heuristic,
                         &mut returned,
                     );
-                    let entry = if h_status == 0 && returned > 0 {
+                    let algo_opt = if h_status == 0 && returned > 0 {
                         Some((heuristic.algo, heuristic.workspace_size.min(max_ws)))
                     } else {
                         None
                     };
+                    let entry = (a_desc, b_desc, c_desc, algo_opt);
                     cache.insert((m, n, k), entry);
                     entry
                 }
             };
 
-            let run_res = if let Some((algo, ws_bytes)) = cached {
+            if let Some((algo, ws_bytes)) = algo_entry {
                 check_cublas(
                     cublasLtMatmul(
                         self.handle,
@@ -706,12 +730,7 @@ impl CudaCublasLt {
                     ),
                     "cublasLtMatmul(default)",
                 )
-            };
-
-            let _ = cublasLtMatrixLayoutDestroy(c_desc);
-            let _ = cublasLtMatrixLayoutDestroy(b_desc);
-            let _ = cublasLtMatrixLayoutDestroy(a_desc);
-            run_res
+            }
         }
     }
 }
@@ -722,6 +741,17 @@ impl Drop for CudaCublasLt {
             // SAFETY: Context is still alive via `self.ctx`.
             unsafe {
                 let _ = cuCtxSetCurrent(self.ctx.ctx);
+                for (_, (a_desc, b_desc, c_desc, _)) in self.algo_cache.borrow_mut().drain() {
+                    if !c_desc.is_null() {
+                        let _ = cublasLtMatrixLayoutDestroy(c_desc);
+                    }
+                    if !b_desc.is_null() {
+                        let _ = cublasLtMatrixLayoutDestroy(b_desc);
+                    }
+                    if !a_desc.is_null() {
+                        let _ = cublasLtMatrixLayoutDestroy(a_desc);
+                    }
+                }
                 if !self.pref.is_null() {
                     let _ = cublasLtMatmulPreferenceDestroy(self.pref);
                     self.pref = ptr::null_mut();
@@ -749,9 +779,11 @@ pub struct CudaModules {
     pub rmsnorm_q8_1: CUfunction,
     pub quantize_q8_1: CUfunction,
     pub qk_norm_rope_kv_append: CUfunction,
+    pub qk_norm_rope_kv_append_packed: CUfunction,
     pub kv_shift_rope: CUfunction,
     pub swiglu: CUfunction,
     pub swiglu_f16: CUfunction,
+    pub swiglu_packed_f16: CUfunction,
     pub add_inplace: CUfunction,
     pub f32_to_f16: CUfunction,
     pub argmax_topk_pass1: CUfunction,
@@ -863,9 +895,11 @@ impl CudaModules {
             rmsnorm_q8_1: get_fn(m_ops, "acme_rmsnorm_q8_1")?,
             quantize_q8_1: get_fn(m_ops, "acme_quantize_q8_1")?,
             qk_norm_rope_kv_append: get_fn(m_ops, "acme_qk_norm_rope_kv_append")?,
+            qk_norm_rope_kv_append_packed: get_fn(m_ops, "acme_qk_norm_rope_kv_append_packed")?,
             kv_shift_rope: get_fn(m_ops, "acme_kv_shift_rope")?,
             swiglu: get_fn(m_ops, "acme_swiglu")?,
             swiglu_f16: get_fn(m_ops, "acme_swiglu_f16")?,
+            swiglu_packed_f16: get_fn(m_ops, "acme_swiglu_packed_f16")?,
             add_inplace: get_fn(m_ops, "acme_add_inplace")?,
             f32_to_f16: get_fn(m_ops, "acme_f32_to_f16")?,
             argmax_topk_pass1: get_fn(m_ops, "acme_argmax_topk_pass1")?,

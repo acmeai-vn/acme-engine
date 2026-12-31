@@ -27,7 +27,7 @@
   <a href="llms.txt">llms.txt</a>
 </p>
 
-**`ACME Engine`** (`acme-engine`) là engine suy luận mô hình ngôn ngữ lớn định dạng **GGUF** độc lập, gọn nhẹ, viết bằng Rust thuần với **NVIDIA CUDA `sm_75+`** (`libcuda` + **CUDA Graphs** + **Split-K Flash-Decoding** + **WMMA FlashAttention-2 & MMQ prefill** + **`KVBits`** + `Auto`/`cuBLASLt`, `6` file `.cu` / `58` kernel — có sẵn [Colab 1-click](notebooks/acme_engine_cuda_colab.ipynb)), **56 shader Vulkan 1.3 SPIR-V** (`coopmat` / `dp4a` + Small-Batch verify), fallback **`wgpu`** (`35` WGSL shader) và nhân **CPU AVX-512 VNNI / L1D-tiled**. Toàn bộ được đóng gói trong **một file thực thi duy nhất với 0 crate proc-macro**: tích hợp sẵn OpenAI HTTP/SSE server, **EAGLE-3 chạy trên GPU**, đoán trước **N-gram**, **XGrammar JSON Schema**, nén KV **KVBits** và lượng tử hóa **True-Fisher ILP**.
+**`ACME Engine`** (`acme-engine`) là engine suy luận mô hình ngôn ngữ lớn định dạng **GGUF** độc lập, gọn nhẹ, viết bằng Rust thuần với **NVIDIA CUDA `sm_75+`** (`libcuda` + **CUDA Graphs** + **Split-K Flash-Decoding** + **WMMA FlashAttention-2 & MMQ prefill** + **`KVBits`** + `Auto`/`cuBLASLt`, `6` file `.cu` / `60` kernel — có sẵn [Colab 1-click](notebooks/acme_engine_cuda_colab.ipynb)), **56 shader Vulkan 1.3 SPIR-V** (`coopmat` / `dp4a` + Small-Batch verify), fallback **`wgpu`** (`35` WGSL shader) và nhân **CPU AVX-512 VNNI / L1D-tiled**. Toàn bộ được đóng gói trong **một file thực thi duy nhất với 0 crate proc-macro**: tích hợp sẵn OpenAI HTTP/SSE server, **EAGLE-3 chạy trên GPU**, đoán trước **N-gram**, **XGrammar JSON Schema**, nén KV **KVBits** và lượng tử hóa **True-Fisher ILP**.
 
 ---
 
@@ -115,9 +115,9 @@ acme-engine serve --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type 
 
 ## Backend NVIDIA CUDA gốc (`sm_75+`)
 
-Triển khai đúng kiến trúc 0-dependency học từ [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs): feature **`gpu-cuda = []`** (0 crate mới, 0 proc-macro), biên dịch `.fatbin` + PTX đa kiến trúc qua [`build.rs`](build.rs) & [`src/cuda_build_spec.rs`](src/cuda_build_spec.rs) (`ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`), FFI trực tiếp `libcuda` + `libcublasLt` cô lập trong [`src/gpu_cuda/`](src/gpu_cuda/) với **6 module `.cu`** ([`cuda/`](cuda/): `mmq_dp4a.cu`, `prefill_gemm.cu`, `flash_attn.cu`, `kvbits_cuda.cu`, `ops.cu`, `eagle_cuda.cu` — **`58` kernel**), **`CUDA Graphs` (`cuGraphLaunch`)** mặc định cho decode `B=1` (`ACME_CUDA_GRAPHS=0` để tắt), `ACME_CUDA_PREFILL_MODE=auto|mmq|cublas`, và `--gpu-backend auto|cuda|vulkan|wgpu`.
+Triển khai đúng kiến trúc 0-dependency học từ [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs): feature **`gpu-cuda = []`** (0 crate mới, 0 proc-macro), biên dịch `.fatbin` + PTX đa kiến trúc qua [`build.rs`](build.rs) & [`src/cuda_build_spec.rs`](src/cuda_build_spec.rs) (`ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`), FFI trực tiếp `libcuda` + `libcublasLt` cô lập trong [`src/gpu_cuda/`](src/gpu_cuda/) với **6 module `.cu`** ([`cuda/`](cuda/): `mmq_dp4a.cu`, `prefill_gemm.cu`, `flash_attn.cu`, `kvbits_cuda.cu`, `ops.cu`, `eagle_cuda.cu` — **`60` kernel**), **`CUDA Graphs` (`cuGraphLaunch`)** mặc định cho decode `B=1` (`ACME_CUDA_GRAPHS=0` để tắt), `ACME_CUDA_PREFILL_MODE=auto|mmq|cublas`, và `--gpu-backend auto|cuda|vulkan|wgpu`.
 
-Chạy `./scripts/build_cuda.sh` hoặc mở [Colab 1-click](notebooks/acme_engine_cuda_colab.ipynb) trên máy có GPU NVIDIA (T4 `sm_75` tới RTX 50xx `sm_120`) để biên dịch `.fatbin` và kiểm chứng `acme-engine parity --ref cpu --cand cuda`. *(Đã xác minh **`6/6` `cuda_parity` PASS** trên Google Colab NVIDIA Tesla T4 với `1-cos = 3.38e-10`, cùng `ACME_CUDA_CHECK_ONLY=1` trên 7 target `clippy`, `0` proc-macro và kiểm đếm `58/58` ký hiệu kernel.)*
+Chạy `./scripts/build_cuda.sh` hoặc mở [Colab 1-click](notebooks/acme_engine_cuda_colab.ipynb) trên máy có GPU NVIDIA (T4 `sm_75` tới RTX 50xx `sm_120`) để biên dịch `.fatbin` và kiểm chứng `acme-engine parity --ref cpu --cand cuda`. *(Đã xác minh **`6/6` `cuda_parity` PASS** trên Google Colab NVIDIA Tesla T4 với `1-cos = 3.38e-10`, cùng `ACME_CUDA_CHECK_ONLY=1` trên 7 target `clippy`, `0` proc-macro và kiểm đếm `60/60` ký hiệu kernel.)*
 
 ---
 
