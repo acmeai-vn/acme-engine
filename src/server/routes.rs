@@ -15,7 +15,8 @@ use crate::sampler::SamplerConfig;
 use crate::server::guardrail::Guardrail;
 use crate::server::http::{
     constant_time_eq, spawn_accept_loop, unix_timestamp_secs, HttpRequest, HttpResponse,
-    DEFAULT_HOST, DEFAULT_MAX_BODY_BYTES, DEFAULT_PORT, DEFAULT_READ_TIMEOUT_MS,
+    HttpServerOptions, DEFAULT_HOST, DEFAULT_HTTP_WORKERS, DEFAULT_MAX_BODY_BYTES,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_PORT, DEFAULT_READ_TIMEOUT_MS, DEFAULT_WRITE_TIMEOUT_MS,
 };
 use crate::server::metrics::ServerMetrics;
 use crate::server::scheduler::{
@@ -48,6 +49,9 @@ pub struct ServerConfig {
     pub max_queue: usize,
     pub max_body_bytes: usize,
     pub read_timeout_ms: u64,
+    pub write_timeout_ms: u64,
+    pub max_connections: usize,
+    pub http_workers: usize,
     pub api_key: Option<String>,
     pub cors_origin: Option<String>,
     pub enable_metrics: bool,
@@ -74,6 +78,9 @@ impl ServerConfig {
             max_queue: DEFAULT_MAX_QUEUE,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             read_timeout_ms: DEFAULT_READ_TIMEOUT_MS,
+            write_timeout_ms: DEFAULT_WRITE_TIMEOUT_MS,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            http_workers: DEFAULT_HTTP_WORKERS,
             api_key: None,
             cors_origin: None,
             enable_metrics: false,
@@ -156,11 +163,17 @@ pub fn start_server(cfg: ServerConfig) -> Result<RunningServer> {
     });
 
     let (addr, accept_handle) = spawn_accept_loop(
-        &cfg.host,
-        cfg.port,
-        cfg.max_body_bytes,
-        cfg.read_timeout_ms,
-        cors_clone,
+        HttpServerOptions {
+            host: cfg.host,
+            port: cfg.port,
+            max_body_bytes: cfg.max_body_bytes,
+            read_timeout_ms: cfg.read_timeout_ms,
+            write_timeout_ms: cfg.write_timeout_ms,
+            max_connections: cfg.max_connections,
+            http_workers: cfg.http_workers,
+            cors_origin: cors_clone,
+        },
+        Arc::clone(&metrics),
         Arc::clone(&shutdown),
         Arc::new(move |req, stream| dispatch_request(&router, req, stream)),
     )?;
@@ -230,6 +243,14 @@ fn dispatch_request(router: &SharedRouter, req: HttpRequest, mut stream: TcpStre
                     "queue_depth",
                     JsonValue::Number(m.queue_depth.load(Ordering::Relaxed) as f64),
                 ),
+                (
+                    "connections_active",
+                    JsonValue::Number(m.http_connections_active.load(Ordering::Relaxed) as f64),
+                ),
+                (
+                    "connections_max",
+                    JsonValue::Number(m.http_connections_max.load(Ordering::Relaxed) as f64),
+                ),
             ]);
             let _ = HttpResponse::json(200, "OK", &body).write_to(&mut stream, cors);
         }
@@ -244,7 +265,7 @@ fn dispatch_request(router: &SharedRouter, req: HttpRequest, mut stream: TcpStre
                             JsonValue::String(router.sched.summary.model_name.clone()),
                         ),
                         ("object", JsonValue::String("model".into())),
-                        ("owned_by", JsonValue::String("minimind".into())),
+                        ("owned_by", JsonValue::String("acme-engine".into())),
                     ])]),
                 ),
             ]);
@@ -1098,6 +1119,7 @@ fn write_submit_error(e: &crate::error::AppError, stream_io: &mut TcpStream, cor
             "queue_full",
             "hàng đợi yêu cầu đã đầy",
         )
+        .with_retry_after(1)
     } else {
         HttpResponse::error_json(
             500,

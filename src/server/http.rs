@@ -1,20 +1,37 @@
-//! Tầng HTTP/1.1 thuần `std::net` (`docs/B-v4-spec.md §5.2`, 0 `tokio`/`hyper`/`unsafe`).
+//! Tầng HTTP/1.1 thuần `std::net` với bounded worker pool & admission control (0 `tokio`/`hyper`/`unsafe`).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{AppError, Result};
 use crate::json::{write_json_string, JsonValue};
+use crate::server::metrics::ServerMetrics;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8080;
 pub const MAX_HEADER_BYTES: usize = 32 * 1024;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_READ_TIMEOUT_MS: u64 = 10_000;
+pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
+/// `0` = tự chọn theo `max_connections.clamp(4, 64)`.
+pub const DEFAULT_HTTP_WORKERS: usize = 0;
+
+#[derive(Debug, Clone)]
+pub struct HttpServerOptions {
+    pub host: String,
+    pub port: u16,
+    pub max_body_bytes: usize,
+    pub read_timeout_ms: u64,
+    pub write_timeout_ms: u64,
+    pub max_connections: usize,
+    pub http_workers: usize,
+    pub cors_origin: Option<String>,
+}
 
 #[derive(Debug)]
 pub struct HttpRequest {
@@ -37,6 +54,7 @@ pub struct HttpResponse {
     pub status: u16,
     pub reason: &'static str,
     pub content_type: &'static str,
+    pub retry_after: Option<u32>,
     pub body: Vec<u8>,
 }
 
@@ -46,6 +64,7 @@ impl HttpResponse {
             status,
             reason,
             content_type: "application/json; charset=utf-8",
+            retry_after: None,
             body: val.to_json_string().into_bytes(),
         }
     }
@@ -60,6 +79,7 @@ impl HttpResponse {
             status,
             reason,
             content_type,
+            retry_after: None,
             body: body.into_bytes(),
         }
     }
@@ -82,8 +102,14 @@ impl HttpResponse {
             status,
             reason,
             content_type: "application/json; charset=utf-8",
+            retry_after: None,
             body: s.into_bytes(),
         }
+    }
+
+    pub fn with_retry_after(mut self, secs: u32) -> Self {
+        self.retry_after = Some(secs);
+        self
     }
 
     pub fn write_to<W: Write>(&self, w: &mut W, cors_origin: Option<&str>) -> std::io::Result<()> {
@@ -95,6 +121,9 @@ impl HttpResponse {
             self.content_type,
             self.body.len()
         )?;
+        if let Some(sec) = self.retry_after {
+            write!(w, "Retry-After: {sec}\r\n")?;
+        }
         if let Some(origin) = cors_origin {
             write!(w, "Access-Control-Allow-Origin: {origin}\r\n")?;
             write!(
@@ -193,9 +222,14 @@ pub fn read_http_request(
         .split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let raw_target = parts.next().unwrap_or("").to_string();
+    let version = parts.next().unwrap_or("");
     let path = raw_target.split('?').next().unwrap_or("").to_string();
 
-    if method.is_empty() || path.is_empty() {
+    if method.is_empty()
+        || path.is_empty()
+        || !version.starts_with("HTTP/1.")
+        || parts.next().is_some()
+    {
         return Err(HttpResponse::error_json(
             400,
             "Bad Request",
@@ -208,6 +242,7 @@ pub fn read_http_request(
     let mut headers = Vec::new();
     let mut content_length = 0usize;
     let mut seen_content_length = false;
+    let mut seen_transfer_encoding = false;
     loop {
         let remain = MAX_HEADER_BYTES.saturating_sub(total_header_bytes);
         if remain == 0 {
@@ -258,7 +293,9 @@ pub fn read_http_request(
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim().to_string();
             let val = v.trim().to_string();
-            if key.eq_ignore_ascii_case("Content-Length") {
+            if key.eq_ignore_ascii_case("Transfer-Encoding") {
+                seen_transfer_encoding = true;
+            } else if key.eq_ignore_ascii_case("Content-Length") {
                 if seen_content_length {
                     return Err(HttpResponse::error_json(
                         400,
@@ -290,6 +327,25 @@ pub fn read_http_request(
             }
             headers.push((key, val));
         }
+    }
+
+    if seen_transfer_encoding && seen_content_length {
+        return Err(HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "invalid_request_error",
+            "ambiguous_body_length",
+            "không chấp nhận đồng thời Transfer-Encoding và Content-Length",
+        ));
+    }
+    if seen_transfer_encoding {
+        return Err(HttpResponse::error_json(
+            501,
+            "Not Implemented",
+            "invalid_request_error",
+            "unsupported_transfer_encoding",
+            "chưa hỗ trợ Transfer-Encoding cho request body",
+        ));
     }
 
     let mut body = vec![0u8; content_length];
@@ -341,20 +397,44 @@ fn read_bounded_line<R: BufRead>(
     }
 }
 
-/// Khởi chạy vòng lặp `TcpListener` trên luồng nền, cho phép tắt êm qua `shutdown`.
+struct ConnGuard {
+    active: Arc<AtomicUsize>,
+    metrics: Arc<ServerMetrics>,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        self.metrics
+            .http_connections_active
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Khởi chạy vòng lặp `TcpListener` trên luồng nền với **bounded worker pool** & admission control.
 pub fn spawn_accept_loop<F>(
-    host: &str,
-    port: u16,
-    max_body_bytes: usize,
-    read_timeout_ms: u64,
-    cors_origin: Option<String>,
+    opts: HttpServerOptions,
+    metrics: Arc<ServerMetrics>,
     shutdown: Arc<AtomicBool>,
     handler: Arc<F>,
 ) -> Result<(SocketAddr, JoinHandle<()>)>
 where
     F: Fn(HttpRequest, TcpStream) + Send + Sync + 'static,
 {
-    let bind_addr = format!("{host}:{port}");
+    if opts.max_connections == 0 {
+        return Err(AppError::Server("--max-connections phải >= 1".into()));
+    }
+    let max_connections = opts.max_connections;
+    let worker_count = if opts.http_workers == 0 {
+        max_connections.clamp(4, 64)
+    } else {
+        opts.http_workers.clamp(1, max_connections)
+    };
+    metrics
+        .http_connections_max
+        .store(max_connections as u64, Ordering::Relaxed);
+
+    let bind_addr = format!("{}:{}", opts.host, opts.port);
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|e| AppError::Server(format!("không bind được `{bind_addr}`: {e}")))?;
     let local_addr = listener
@@ -364,22 +444,83 @@ where
         .set_nonblocking(true)
         .map_err(|e| AppError::Server(format!("set_nonblocking: {e}")))?;
 
+    let (tx, rx) = mpsc::sync_channel::<(TcpStream, ConnGuard)>(max_connections);
+    let shared_rx = Arc::new(Mutex::new(rx));
+    let active = Arc::new(AtomicUsize::new(0));
+    let write_timeout = Some(Duration::from_millis(opts.write_timeout_ms.max(100)));
+    let max_body_bytes = opts.max_body_bytes;
+    let read_timeout_ms = opts.read_timeout_ms;
+    let cors_origin = opts.cors_origin;
+
+    let mut workers = Vec::with_capacity(worker_count);
+    for idx in 0..worker_count {
+        let rx_w = Arc::clone(&shared_rx);
+        let handler_w = Arc::clone(&handler);
+        let cors_w = cors_origin.clone();
+        let w = thread::Builder::new()
+            .name(format!("acme-http-worker-{idx}"))
+            .spawn(move || loop {
+                let item = match rx_w.lock() {
+                    Ok(guard) => guard.recv().ok(),
+                    Err(_) => None,
+                };
+                let Some((mut stream, _conn_guard)) = item else {
+                    break;
+                };
+                let _ = stream.set_write_timeout(write_timeout);
+                match read_http_request(&mut stream, max_body_bytes, read_timeout_ms) {
+                    Ok(req) => handler_w(req, stream),
+                    Err(resp) => {
+                        let _ = resp.write_to(&mut stream, cors_w.as_deref());
+                    }
+                }
+            })
+            .map_err(|e| AppError::Server(format!("không tạo được HTTP worker {idx}: {e}")))?;
+        workers.push(w);
+    }
+
     let handle = thread::Builder::new()
         .name("acme-http-accept".into())
         .spawn(move || {
+            let reject_overloaded = |mut stream: TcpStream, m: &ServerMetrics| {
+                m.http_connections_rejected_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                let resp = HttpResponse::error_json(
+                    503,
+                    "Service Unavailable",
+                    "server_busy",
+                    "server_overloaded",
+                    "đã đạt giới hạn kết nối HTTP đồng thời",
+                )
+                .with_retry_after(1);
+                let _ = resp.write_to(&mut stream, cors_origin.as_deref());
+            };
+
             while !shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((mut stream, _peer)) => {
-                        let handler_ref = Arc::clone(&handler);
-                        let cors = cors_origin.clone();
-                        let _ = thread::spawn(move || {
-                            match read_http_request(&mut stream, max_body_bytes, read_timeout_ms) {
-                                Ok(req) => handler_ref(req, stream),
-                                Err(resp) => {
-                                    let _ = resp.write_to(&mut stream, cors.as_deref());
-                                }
-                            }
-                        });
+                    Ok((stream, _peer)) => {
+                        let reserved =
+                            active.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                (cur < max_connections).then_some(cur + 1)
+                            });
+                        if reserved.is_err() {
+                            reject_overloaded(stream, &metrics);
+                            continue;
+                        }
+                        metrics
+                            .http_connections_active
+                            .fetch_add(1, Ordering::Relaxed);
+                        let guard = ConnGuard {
+                            active: Arc::clone(&active),
+                            metrics: Arc::clone(&metrics),
+                        };
+                        if let Err(mpsc::TrySendError::Full((stream, guard))) =
+                            tx.try_send((stream, guard))
+                        {
+                            drop(guard);
+                            reject_overloaded(stream, &metrics);
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -388,6 +529,10 @@ where
                         thread::sleep(Duration::from_millis(20));
                     }
                 }
+            }
+            drop(tx);
+            for w in workers {
+                let _ = w.join();
             }
         })
         .map_err(|e| AppError::Server(format!("không tạo được HTTP accept thread: {e}")))?;

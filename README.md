@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="assets/acme-engine-banner.webp" alt="ACME Engine — Zero-Dependency Pure Rust and Native Vulkan 1.3 GGUF LLM Inference Engine" width="100%" />
+  <img src="assets/acme-engine-banner.webp" alt="ACME Engine — Zero Proc-Macro, Minimal-Dependency Rust + Native GPU GGUF LLM Inference Engine" width="100%" />
 </p>
 
 <h1 align="center">ACME Engine</h1>
 
 <p align="center">
-  <strong>Zero-Dependency Pure Rust + Native Vulkan 1.3 GGUF LLM Inference Engine</strong>
+  <strong>Zero Proc-Macro, Minimal-Dependency Rust + Native GPU Kernels (CUDA / Vulkan 1.3)</strong>
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@
   <a href="llms.txt">llms.txt</a>
 </p>
 
-**`ACME Engine`** (`acme-engine`) is a standalone, zero-bloat **GGUF LLM inference engine** written in pure Rust with native **NVIDIA CUDA `sm_75+`** (`libcuda` + **CUDA Graphs** + **Split-K Flash-Decoding** + **WMMA FlashAttention-2 & MMQ prefill** + **`KVBits`** + `Auto`/`cuBLASLt`, `6` `.cu` modules / `63` kernels), native **Vulkan 1.3** compute shaders (`56` SPIR-V shaders with `coopmat` / `dp4a` + Small-Batch verify), cross-platform **`wgpu`** fallback (`35` WGSL shaders), and **AVX-512 VNNI / L1D-tiled CPU** kernels. Built with **0 proc-macro crates** (only `memmap2` and `half` by default, zero extra crates for `gpu-cuda`), it ships an OpenAI-compatible HTTP/SSE server, GPU **EAGLE-3** speculative decoding, **N-gram** prompt lookup, **XGrammar** JSON Schema decoding, **KVBits** extreme KV compression, and a True-Fisher **ILP** mixed-precision quantization pipeline in a single native binary.
+**`ACME Engine`** (`acme-engine`) is a standalone, **zero proc-macro, minimal-dependency** **GGUF LLM inference engine** written in Rust with native **NVIDIA CUDA `sm_75+`** C++/CUDA kernels (`libcuda` + **CUDA Graphs** + **Split-K Flash-Decoding** + **WMMA FlashAttention-2 & MMQ prefill** + **`KVBits`** + `Auto`/`cuBLASLt`, `6` `.cu` modules / `63` kernels), native **Vulkan 1.3** compute shaders (`56` SPIR-V shaders with `coopmat` / `dp4a` + Small-Batch verify), cross-platform **`wgpu`** fallback (`35` WGSL shaders), and **AVX-512 VNNI / L1D-tiled CPU** kernels. Built with **0 proc-macro crates** (only `memmap2` and `half` by default, zero extra crates for `gpu-cuda`), it ships a hardened OpenAI-compatible HTTP/SSE server (bounded worker pool, `acme_*` Prometheus histograms), GPU **EAGLE-3** speculative decoding, **N-gram** prompt lookup, **XGrammar** JSON Schema decoding, **KVBits** extreme KV compression, and a True-Fisher **ILP** mixed-precision quantization pipeline in a single native binary.
 
 ---
 
@@ -158,9 +158,10 @@ acme-engine bench --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type 
 acme-engine chat --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type q8 \
   --eagle3-model qwen3-0.6b.eagle3 --draft-tokens 4
 
-# Start OpenAI-compatible HTTP/SSE server
+# Start OpenAI-compatible HTTP/SSE server (bounded worker pool + Prometheus histograms)
 acme-engine serve --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type q8 \
-  --host 127.0.0.1 --port 8080
+  --host 127.0.0.1 --port 8080 --max-connections 64 --write-timeout-ms 30000 \
+  --api-key "$ACME_API_KEY" --metrics
 
 # Cross-backend numerical parity audit (CPU FP32 ref vs Vulkan)
 acme-engine parity --model Qwen3-0.6B-Q4_K_M.gguf --ref cpu --cand vulkan
@@ -168,6 +169,16 @@ acme-engine parity --model Qwen3-0.6B-Q4_K_M.gguf --ref cpu --cand vulkan
 # Profile decode kernels for offline True-Fisher ILP quantization
 acme-engine profile-kernels --model Qwen3-0.6B-F16.gguf --gpu-backend vulkan --out kernel_profile.json
 acme-engine quantize --in Qwen3-0.6B-F16.gguf --out Qwen3-0.6B-ILP.gguf --plan plan.json
+```
+
+---
+
+## Production Deployment
+
+`acme-engine serve` uses a bounded HTTP/1.1 worker pool (`--max-connections`, `--http-workers`, `--read-timeout-ms`, `--write-timeout-ms`), rejects `Transfer-Encoding` request bodies (`501`) and ambiguous smuggling headers (`400`), returns `503` + `Retry-After: 1` when saturated, and exports lock-free `acme_*` Prometheus histograms (`acme_ttft_ms`, `acme_tpot_ms`, `acme_queue_wait_ms`). **Do not expose it directly to the public Internet** — place it behind **Nginx, Caddy, or Cloudflare** for TLS termination, HTTP/2, IP filtering, and external rate limiting:
+
+```text
+Internet → Cloudflare / Nginx / Caddy (TLS + Rate Limit) → acme-engine serve (127.0.0.1:8080)
 ```
 
 ---

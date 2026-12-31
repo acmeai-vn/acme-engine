@@ -1,4 +1,4 @@
-//! CLI & HTTP Server of ACME Engine (`acme-engine` v0.9.3).
+//! CLI & HTTP Server of ACME Engine (`acme-engine`).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,8 @@ use acme_engine::ops::{KernelKind, RopeLayout, DEFAULT_PREFILL_BATCH, MAX_PREFIL
 use acme_engine::profile_kernels::{profile_kernels, ProfileKernelsConfig};
 use acme_engine::quantize::{quantize_gguf, EmbedType, QuantType, QuantizeOptions};
 use acme_engine::server::http::{
-    DEFAULT_HOST, DEFAULT_MAX_BODY_BYTES, DEFAULT_PORT, DEFAULT_READ_TIMEOUT_MS,
+    DEFAULT_HOST, DEFAULT_HTTP_WORKERS, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_PORT, DEFAULT_READ_TIMEOUT_MS, DEFAULT_WRITE_TIMEOUT_MS,
 };
 use acme_engine::server::scheduler::{
     DEFAULT_MAX_QUEUE, DEFAULT_PARALLEL_SLOTS, DEFAULT_PREFILL_CHUNK, DEFAULT_SERVER_CTX,
@@ -81,7 +82,7 @@ TUỲ CHỌN:
     --text-file <path>       đường dẫn tệp UTF-8 đầu vào cho lệnh ppl
     --json-out <path>        ghi kết quả ppl/parity ra tệp JSON (không BOM)
     --ref <scalar|cpu>       backend chuẩn cho lệnh parity (mặc định scalar)
-    --cand <cpu|vulkan|wgpu> backend ứng viên cho lệnh parity (mặc định vulkan nếu có)
+    --cand <cpu|cuda|vulkan|wgpu> backend ứng viên cho lệnh parity (mặc định vulkan nếu có)
     --ref-kv-type <t>        kiểu KV cho backend chuẩn parity (f32|f16|q8|kvbits; mặc định: theo --kv-type nếu --ref cpu)
     --cos-tol <f>            ngưỡng 1 - cosine cho lệnh parity (mặc định 1e-3)
     --abs-tol <f>            ngưỡng max_abs cho lệnh parity (mặc định 5e-2)
@@ -106,7 +107,7 @@ TUỲ CHỌN:
     --pin-threads            ghim luồng tính lên CPU riêng (best-effort)
     --large-pages            gợi ý dùng huge pages cho KV cache (best-effort)
     --device <d>             auto | cpu | gpu (mặc định auto — Hybrid mặc định khi có GPU)
-    --gpu-backend <b>        auto | vulkan | wgpu (mặc định auto: vulkan -> wgpu -> cpu)
+    --gpu-backend <b>        auto | cuda | vulkan | wgpu (mặc định auto)
     --gpu-offload <m>        prefill | all | layers:<n> (mặc định prefill = Hybrid)
     --gpu-min-prompt <n>     số token tối thiểu để auto prefill lên GPU (mặc định 64)
     --gpu-prefill-chunk <n>  chunk prefill GPU 1..=512 chống TDR (mặc định 512)
@@ -136,6 +137,9 @@ TUỲ CHỌN:
     --max-queue <n>          hàng đợi tối đa serve (mặc định 32; vượt trả 503)
     --max-body-bytes <n>     giới hạn body JSON request (mặc định 4194304 = 4 MiB)
     --read-timeout-ms <n>    timeout đọc socket serve (mặc định 10000 ms)
+    --write-timeout-ms <n>   timeout ghi socket/SSE serve (mặc định 30000 ms)
+    --max-connections <n>    giới hạn kết nối HTTP đồng thời (mặc định 64; vượt trả 503)
+    --http-workers <n>       số luồng worker HTTP cố định (mặc định 0 = auto 4..=64)
     --api-key <secret>       bật xác thực Authorization: Bearer trên /v1/*
     --cors-origin <orig>     header Access-Control-Allow-Origin cho CORS
     --metrics                mở endpoint GET /metrics (Prometheus)
@@ -259,6 +263,9 @@ struct Options {
     max_queue: usize,
     max_body_bytes: usize,
     read_timeout_ms: u64,
+    write_timeout_ms: u64,
+    max_connections: usize,
+    http_workers: usize,
     api_key: Option<String>,
     cors_origin: Option<String>,
     metrics: bool,
@@ -336,6 +343,9 @@ impl Default for Options {
             max_queue: DEFAULT_MAX_QUEUE,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             read_timeout_ms: DEFAULT_READ_TIMEOUT_MS,
+            write_timeout_ms: DEFAULT_WRITE_TIMEOUT_MS,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            http_workers: DEFAULT_HTTP_WORKERS,
             api_key: None,
             cors_origin: None,
             metrics: false,
@@ -679,6 +689,26 @@ impl Options {
                 "--read-timeout-ms" => {
                     let v = take_val(&mut i)?;
                     out.read_timeout_ms = parse_u64(flag, &v)?;
+                }
+                "--write-timeout-ms" => {
+                    let v = take_val(&mut i)?;
+                    let ms = parse_u64(flag, &v)?;
+                    if ms < 100 {
+                        return Err(AppError::Cli("--write-timeout-ms phải >= 100".into()));
+                    }
+                    out.write_timeout_ms = ms;
+                }
+                "--max-connections" => {
+                    let v = take_val(&mut i)?;
+                    let n = parse_usize(flag, &v)?;
+                    if n == 0 {
+                        return Err(AppError::Cli("--max-connections phải >= 1".into()));
+                    }
+                    out.max_connections = n;
+                }
+                "--http-workers" => {
+                    let v = take_val(&mut i)?;
+                    out.http_workers = parse_usize(flag, &v)?;
                 }
                 "--api-key" => out.api_key = Some(take_val(&mut i)?),
                 "--cors-origin" => out.cors_origin = Some(take_val(&mut i)?),
@@ -1997,7 +2027,7 @@ fn cmd_serve(opts: &Options) -> Result<ExitCode> {
     let model_name = model_path
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("minimind")
+        .unwrap_or("acme-model")
         .to_string();
     let total_ctx = opts.ctx_size.unwrap_or(DEFAULT_SERVER_CTX);
     let mut cfg = ServerConfig::with_defaults(model_path, model_name);
@@ -2016,6 +2046,9 @@ fn cmd_serve(opts: &Options) -> Result<ExitCode> {
     cfg.max_queue = opts.max_queue;
     cfg.max_body_bytes = opts.max_body_bytes;
     cfg.read_timeout_ms = opts.read_timeout_ms;
+    cfg.write_timeout_ms = opts.write_timeout_ms;
+    cfg.max_connections = opts.max_connections;
+    cfg.http_workers = opts.http_workers;
     cfg.api_key = opts.api_key.clone();
     cfg.cors_origin = opts.cors_origin.clone();
     cfg.enable_metrics = opts.metrics;
@@ -2743,6 +2776,12 @@ mod tests {
             "1048576".into(),
             "--read-timeout-ms".into(),
             "5000".into(),
+            "--write-timeout-ms".into(),
+            "15000".into(),
+            "--max-connections".into(),
+            "32".into(),
+            "--http-workers".into(),
+            "8".into(),
             "--api-key".into(),
             "secret-k".into(),
             "--cors-origin".into(),
@@ -2766,7 +2805,12 @@ mod tests {
         assert_eq!(opts.max_queue, 16);
         assert_eq!(opts.max_body_bytes, 1_048_576);
         assert_eq!(opts.read_timeout_ms, 5000);
+        assert_eq!(opts.write_timeout_ms, 15000);
+        assert_eq!(opts.max_connections, 32);
+        assert_eq!(opts.http_workers, 8);
         assert_eq!(opts.api_key.as_deref(), Some("secret-k"));
+        assert!(Options::parse(&["--max-connections".into(), "0".into()]).is_err());
+        assert!(Options::parse(&["--write-timeout-ms".into(), "50".into()]).is_err());
         assert_eq!(opts.cors_origin.as_deref(), Some("*"));
         assert!(opts.metrics);
         assert_eq!(opts.guardrail.as_deref(), Some("rules.json"));

@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="assets/acme-engine-banner.webp" alt="ACME Engine — Engine suy luận GGUF viết bằng Rust thuần + Vulkan 1.3 không phụ thuộc nặng" width="100%" />
+  <img src="assets/acme-engine-banner.webp" alt="ACME Engine — Engine suy luận GGUF Rust ít phụ thuộc (0 proc-macro) + GPU gốc" width="100%" />
 </p>
 
 <h1 align="center">ACME Engine</h1>
 
 <p align="center">
-  <strong>Engine suy luận LLM định dạng GGUF viết bằng Rust thuần + Native Vulkan 1.3 (0 proc-macro)</strong>
+  <strong>Engine suy luận LLM GGUF viết bằng Rust (0 proc-macro, tối thiểu dependency) + Kernel GPU gốc (CUDA / Vulkan 1.3)</strong>
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@
   <a href="llms.txt">llms.txt</a>
 </p>
 
-**`ACME Engine`** (`acme-engine`) là engine suy luận mô hình ngôn ngữ lớn định dạng **GGUF** độc lập, gọn nhẹ, viết bằng Rust thuần với **NVIDIA CUDA `sm_75+`** (`libcuda` + **CUDA Graphs** + **Split-K Flash-Decoding** + **WMMA FlashAttention-2 & MMQ prefill** + **`KVBits`** + `Auto`/`cuBLASLt`, `6` file `.cu` / `63` kernel — có sẵn [Colab 1-click](notebooks/acme_engine_cuda_colab.ipynb)), **56 shader Vulkan 1.3 SPIR-V** (`coopmat` / `dp4a` + Small-Batch verify), fallback **`wgpu`** (`35` WGSL shader) và nhân **CPU AVX-512 VNNI / L1D-tiled**. Toàn bộ được đóng gói trong **một file thực thi duy nhất với 0 crate proc-macro**: tích hợp sẵn OpenAI HTTP/SSE server, **EAGLE-3 chạy trên GPU**, đoán trước **N-gram**, **XGrammar JSON Schema**, nén KV **KVBits** và lượng tử hóa **True-Fisher ILP**.
+**`ACME Engine`** (`acme-engine`) là engine suy luận mô hình ngôn ngữ lớn định dạng **GGUF** độc lập, **0 proc-macro, tối thiểu dependency** (mặc định chỉ `memmap2` và `half`), kết hợp kernel **NVIDIA CUDA `sm_75+`** C++/CUDA (`libcuda` + **CUDA Graphs** + **Split-K Flash-Decoding** + **WMMA FlashAttention-2 & MMQ prefill** + **`KVBits`** + `Auto`/`cuBLASLt`, `6` file `.cu` / `63` kernel — có sẵn [Colab 1-click](notebooks/acme_engine_cuda_colab.ipynb)), **56 shader Vulkan 1.3 SPIR-V** (`coopmat` / `dp4a` + Small-Batch verify), fallback **`wgpu`** (`35` WGSL shader) và nhân **CPU AVX-512 VNNI / L1D-tiled**. Toàn bộ đóng gói trong **một file thực thi duy nhất**: tích hợp sẵn OpenAI HTTP/SSE server được tăng cường bảo mật (bounded worker pool, Prometheus histogram `acme_*`), **EAGLE-3 chạy trên GPU**, đoán trước **N-gram**, **XGrammar JSON Schema**, nén KV **KVBits** và lượng tử hóa **True-Fisher ILP**.
 
 ---
 
@@ -106,9 +106,20 @@ cargo build --release --features gpu-vulkan
 acme-engine chat --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type q8 \
   --eagle3-model qwen3-0.6b.eagle3 --draft-tokens 4
 
-# Chạy server OpenAI-compatible HTTP/SSE
+# Chạy server OpenAI-compatible HTTP/SSE (bounded worker pool + Prometheus histogram)
 acme-engine serve --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type q8 \
-  --host 127.0.0.1 --port 8080
+  --host 127.0.0.1 --port 8080 --max-connections 64 --write-timeout-ms 30000 \
+  --api-key "$ACME_API_KEY" --metrics
+```
+
+---
+
+## Triển khai Production
+
+`acme-engine serve` dùng **bounded HTTP/1.1 worker pool** (`--max-connections`, `--http-workers`, `--read-timeout-ms`, `--write-timeout-ms`), từ chối request `Transfer-Encoding` (`501`) và header smuggling (`400`), trả `503` + `Retry-After: 1` khi quá tải, và xuất histogram Prometheus lock-free `acme_*` (`acme_ttft_ms`, `acme_tpot_ms`, `acme_queue_wait_ms`). **Không mở trực tiếp ra Internet công cộng** — hãy đặt sau **Nginx, Caddy hoặc Cloudflare** để xử lý TLS, HTTP/2, lọc IP và rate limiting:
+
+```text
+Internet → Cloudflare / Nginx / Caddy (TLS + Rate Limit) → acme-engine serve (127.0.0.1:8080)
 ```
 
 ---

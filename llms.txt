@@ -1,6 +1,6 @@
 # ACME Engine
 
-> Zero-dependency Pure Rust + Native Vulkan 1.3 GGUF LLM inference engine with 0 proc-macro crates, 56 SPIR-V shaders (`coopmat`/`dp4a` + Small-Batch verify), GPU EAGLE-3 speculative decoding, XGrammar JSON Schema, KVBits compression, and OpenAI HTTP/SSE server.
+> Zero proc-macro, minimal-dependency Rust + Native GPU Kernels (CUDA `sm_75+` & Vulkan 1.3) GGUF LLM inference engine with 0 proc-macro crates, bounded HTTP worker pool, `acme_*` Prometheus histograms, 56 SPIR-V shaders, GPU EAGLE-3 speculative decoding, XGrammar JSON Schema, and KVBits compression.
 
 ## Overview
 
@@ -39,7 +39,7 @@
 
 ## CLI Subcommands
 
-- `acme-engine serve` — OpenAI-compatible HTTP/1.1 + SSE server with continuous batching, prefix cache, and `/metrics` Prometheus endpoint
+- `acme-engine serve` — Hardened OpenAI-compatible HTTP/1.1 + SSE server with bounded worker pool (`--max-connections`, `--http-workers`, `--write-timeout-ms`), continuous batching, prefix cache, and lock-free `acme_*` Prometheus histograms (`/metrics`: `acme_ttft_ms`, `acme_tpot_ms`, `acme_queue_wait_ms`)
 - `acme-engine chat` — Interactive terminal REPL chat
 - `acme-engine generate` — Single-prompt generation with sampling, grammar/JSON Schema, EAGLE-3, or N-gram drafting
 - `acme-engine inspect` — Inspect GGUF metadata, tensor types, and RAM estimate

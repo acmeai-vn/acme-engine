@@ -22,7 +22,7 @@
 2. **Đúng trước, nhanh sau.** `scalar` / CPU là oracle chuẩn; mọi kernel SIMD, shader Vulkan/`wgpu`, lượng tử hóa hay giải mã suy đoán phải vượt qua kiểm chứng số học từng tầng (`acme-engine parity`).
 3. **Decode bị nghẽn bởi băng thông bộ nhớ**, không phải FLOPs; **Prefill bị nghẽn bởi tính toán ma trận**.
 4. **Đơn giản thắng phức tạp.** Với mô hình dense nhỏ–vừa (`64M–3B`), thiết kế phẳng, không abstraction rườm rà luôn nhanh và dễ bảo trì hơn.
-5. **Tối thiểu phụ thuộc & 0 proc-macro.** Bản mặc định chỉ dùng `memmap2 = "=0.9.5"` và `half = "=2.4.1"`. Bản `--features gpu-vulkan` chỉ thêm `ash = "=0.38.0"` (nạp động `vulkan-1.dll` / `libvulkan.so.1`, không cần Vulkan SDK C). Toàn bộ `ThreadPool`, `Bpe`, `ChaCha20Rng`, `AppError`, CLI, JSON RFC 8259, HTTP/1.1 + SSE, `XGrammar`, `KVBits`, `EAGLE-3` và `NumericBridge` đều tự viết thuần Rust. Mọi `unsafe` bị cô lập chặt trong `src/gpu_vk/`, `src/ops/simd/`, `mmap` prefetch, `ThreadPool` và đọc RSS.
+5. **Tối thiểu phụ thuộc & 0 proc-macro.** Bản mặc định chỉ dùng `memmap2 = "=0.9.5"` và `half = "=2.4.1"`. Bản `--features gpu-vulkan` chỉ thêm `ash = "=0.38.0"` (nạp động `vulkan-1.dll` / `libvulkan.so.1`, không cần Vulkan SDK C), và `--features gpu-cuda` không thêm crate nào (`0` proc-macro). Toàn bộ `ThreadPool`, `Bpe`, `ChaCha20Rng`, `AppError`, CLI, JSON RFC 8259, HTTP/1.1 + SSE (bounded worker pool), `XGrammar`, `KVBits`, `EAGLE-3` và `NumericBridge` đều tự viết bằng Rust. Mọi `unsafe` bị cô lập chặt trong `src/gpu_vk/`, `src/gpu_cuda/`, `src/ops/simd/`, `mmap` prefetch, `ThreadPool` và đọc RSS.
 
 ---
 
@@ -100,6 +100,7 @@ Ngoài lượng tử hóa cố định (`acme-engine quantize --type ...`), bộ
 | **`v0.8.1`–`v0.8.2`** | `Q6_K` `105×uvec4` zero-pad, `kv=f16` zero-conv FA, **`KVBits` Split-K `dp4a` `f16x2` coalesced** | `Q4_K_M q8` **`2432.9 / 80.7`**, `ilp-fast+AquaPIC` **`84.8`**, `KVBits` decode nhanh **`2.29×–4.46×`** | Xong |
 | **`v0.8.3`** | **`XGrammar`** adaptive token mask cache, server `GrammarCache`, Vulkan GPU Masked Top-K | `compute_mask` `6.083 →` **`0.014 ms/tok`** (`435×`); JSON Schema **`82.68 tok/s`** | Xong |
 | **`v0.8.4`** | **`NumericBridge`** (`acme-engine parity`) trace từng tầng & auto-bisect chéo backend | Khoanh vùng gốc rễ nhiễu `Q8_G` `L0` trên `Qwen3` (`0` overhead đường nóng) | Xong |
+| **`v0.11.0`** | **Bounded HTTP worker pool** (`--max-connections`, `--http-workers`, `--write-timeout-ms`), chống smuggling/`chunked` (`400`/`501`), histogram **`acme_*`** (`ttft_ms`, `tpot_ms`, `queue_wait_ms`), `server_hardening.rs` | `503` + `Retry-After` khi quá tải, CI `--release`, chuẩn hóa định vị | Xong |
 | **`v0.9.0`** | Speculative v2: Vulkan 1-submit `VkVerifyBuffers`, **Prompt Lookup N-gram** (`--draft-ngram`), vá `flash_attn_prefill_coopmat` RDNA3 | `--draft-ngram 3` `220.7 tok/s` (`bench`), `247.0 tok/s` (repeat `100%`) | Xong |
 | **`v0.9.1`** | Sidecar **EAGLE-3** 1 tầng (`LlamaForCausalLMEagle3` / `MMEG` v1), 3-layer Vulkan feature tap, HF converter & Colab trainer | `F16` **`35.8 tok/s`** (`+30%`); `Q4_K_M` `61.3%` accept (`K=8`) | Xong |
 | **`v0.9.2`** | **`VkEagleDraft`** chạy toàn bộ trên Vulkan (`Q8_0`/`Q4_0`), **GPU Verify Batch Argmax** (`B × 8 B`), **Auto-Bypass** (`K=0`) | Draft `10.3 →` **`1.63 ms/tok`** (`6.3×`); `Q4_K_M` `103.4`, `F16` **`77.4 tok/s`** (`2.94×`) | Xong |

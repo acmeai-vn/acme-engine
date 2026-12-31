@@ -180,7 +180,7 @@ impl SchedulerConfig {
 }
 
 enum WorkerCmd {
-    Submit(GenerationRequest),
+    Submit(Box<GenerationRequest>, Instant),
     Shutdown,
 }
 
@@ -211,7 +211,7 @@ impl SchedulerHandle {
         let pq_bg = Arc::clone(&pending_queue);
 
         let handle = thread::Builder::new()
-            .name("minimind-scheduler".into())
+            .name("acme-scheduler".into())
             .spawn(move || {
                 run_worker(cfg, cmd_rx, init_tx, metrics_bg, pq_bg);
             })
@@ -235,13 +235,20 @@ impl SchedulerHandle {
         let cur = self.pending_queue.fetch_add(1, Ordering::SeqCst) as usize;
         if cur >= self.max_queue {
             self.pending_queue.fetch_sub(1, Ordering::SeqCst);
+            self.metrics
+                .queue_rejected_total
+                .fetch_add(1, Ordering::Relaxed);
             return Err(AppError::Server("queue_full".into()));
         }
         self.metrics
             .queue_depth
             .store((cur + 1) as u64, Ordering::Relaxed);
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-        if self.tx.send(WorkerCmd::Submit(req)).is_err() {
+        if self
+            .tx
+            .send(WorkerCmd::Submit(Box::new(req), Instant::now()))
+            .is_err()
+        {
             self.pending_queue.fetch_sub(1, Ordering::SeqCst);
             return Err(AppError::Server("scheduler đã dừng".into()));
         }
@@ -285,6 +292,7 @@ struct ActiveTask {
     event_tx: mpsc::Sender<StreamEvent>,
     started_at: Instant,
     first_tok_recorded: bool,
+    last_tok_at: Option<Instant>,
     last_logits: Vec<f32>,
     pending_input_tok: Option<u32>,
     speculative_done: bool,
@@ -482,7 +490,7 @@ fn run_worker(
             .threads
             .unwrap_or_else(crate::default_threads),
     );
-    let mut waiting: std::collections::VecDeque<GenerationRequest> =
+    let mut waiting: std::collections::VecDeque<(GenerationRequest, Instant)> =
         std::collections::VecDeque::new();
     let mut tick: u64 = 0;
 
@@ -492,8 +500,8 @@ fn run_worker(
 
         if !any_busy && waiting.is_empty() {
             match cmd_rx.recv() {
-                Ok(WorkerCmd::Submit(req)) => {
-                    waiting.push_back(req);
+                Ok(WorkerCmd::Submit(req, enq_at)) => {
+                    waiting.push_back((*req, enq_at));
                 }
                 Ok(WorkerCmd::Shutdown) | Err(_) => {
                     pending_queue.store(waiting.len() as u64, Ordering::Relaxed);
@@ -506,8 +514,8 @@ fn run_worker(
         } else {
             loop {
                 match cmd_rx.try_recv() {
-                    Ok(WorkerCmd::Submit(req)) => {
-                        waiting.push_back(req);
+                    Ok(WorkerCmd::Submit(req, enq_at)) => {
+                        waiting.push_back((*req, enq_at));
                     }
                     Ok(WorkerCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return,
                     Err(mpsc::TryRecvError::Empty) => break,
@@ -532,7 +540,7 @@ fn run_worker(
         while waiting.front().is_some() {
             if waiting
                 .front()
-                .is_some_and(|req| req.cancel_flag.load(Ordering::Relaxed))
+                .is_some_and(|(req, _)| req.cancel_flag.load(Ordering::Relaxed))
             {
                 let _ = waiting.pop_front();
                 pending_queue.fetch_sub(1, Ordering::Relaxed);
@@ -541,12 +549,13 @@ fn run_worker(
             if !slots.iter().any(|s| matches!(s.phase, SlotPhase::Idle)) {
                 break;
             }
-            let Some(req) = waiting.pop_front() else {
+            let Some((req, enqueued_at)) = waiting.pop_front() else {
                 break;
             };
             pending_queue.fetch_sub(1, Ordering::Relaxed);
             admit_request(
                 req,
+                enqueued_at,
                 &mut slots,
                 &bpe,
                 &trie,
@@ -638,8 +647,10 @@ fn run_worker(
                         metrics
                             .prefill_tokens_total
                             .fetch_add(task.prompt_tokens.len() as u64, Ordering::Relaxed);
-                        metrics.ttft_ms_sum.fetch_add(ttft_ms, Ordering::Relaxed);
-                        metrics.ttft_ms_count.fetch_add(1, Ordering::Relaxed);
+                        metrics.ttft_ms.observe(ttft_ms);
+                        if gen_toks.len() > 1 {
+                            metrics.tpot_ms.observe(ttft_ms / gen_toks.len() as u64);
+                        }
                         metrics.speculative_drafted_total.fetch_add(
                             (runner.stats.drafted - prev_drafted) as u64,
                             Ordering::Relaxed,
@@ -731,8 +742,10 @@ fn run_worker(
                         metrics
                             .prefill_tokens_total
                             .fetch_add(task.prompt_tokens.len() as u64, Ordering::Relaxed);
-                        metrics.ttft_ms_sum.fetch_add(ttft_ms, Ordering::Relaxed);
-                        metrics.ttft_ms_count.fetch_add(1, Ordering::Relaxed);
+                        metrics.ttft_ms.observe(ttft_ms);
+                        if gen_toks.len() > 1 {
+                            metrics.tpot_ms.observe(ttft_ms / gen_toks.len() as u64);
+                        }
                         metrics.speculative_drafted_total.fetch_add(
                             (runner.stats.drafted - prev_drafted) as u64,
                             Ordering::Relaxed,
@@ -827,8 +840,10 @@ fn run_worker(
                         metrics
                             .prefill_tokens_total
                             .fetch_add(task.prompt_tokens.len() as u64, Ordering::Relaxed);
-                        metrics.ttft_ms_sum.fetch_add(ttft_ms, Ordering::Relaxed);
-                        metrics.ttft_ms_count.fetch_add(1, Ordering::Relaxed);
+                        metrics.ttft_ms.observe(ttft_ms);
+                        if gen_toks.len() > 1 {
+                            metrics.tpot_ms.observe(ttft_ms / gen_toks.len() as u64);
+                        }
                         metrics.speculative_drafted_total.fetch_add(
                             (runner.stats.drafted - prev_drafted) as u64,
                             Ordering::Relaxed,
@@ -949,14 +964,18 @@ fn run_worker(
                 }
             }
 
+            let now = Instant::now();
             if !task.first_tok_recorded {
                 task.first_tok_recorded = true;
-                metrics.ttft_ms_sum.fetch_add(
-                    task.started_at.elapsed().as_millis() as u64,
-                    Ordering::Relaxed,
-                );
-                metrics.ttft_ms_count.fetch_add(1, Ordering::Relaxed);
+                metrics
+                    .ttft_ms
+                    .observe(now.duration_since(task.started_at).as_millis() as u64);
+            } else if let Some(prev) = task.last_tok_at {
+                metrics
+                    .tpot_ms
+                    .observe(now.duration_since(prev).as_millis() as u64);
             }
+            task.last_tok_at = Some(now);
 
             let mut finish_reason: Option<&'static str> = None;
             if stop_ids.contains(&tok) {
@@ -1071,6 +1090,7 @@ fn run_worker(
 #[allow(clippy::too_many_arguments)]
 fn admit_request(
     req: GenerationRequest,
+    enqueued_at: Instant,
     slots: &mut [Slot<'_, '_>],
     bpe: &Bpe,
     trie: &VocabTrie,
@@ -1080,6 +1100,9 @@ fn admit_request(
     metrics: &ServerMetrics,
     speculative_mode: bool,
 ) {
+    metrics
+        .queue_wait_ms
+        .observe(enqueued_at.elapsed().as_millis() as u64);
     let prompt_tokens = match req.prompt_tokens {
         Some(t) => t,
         None => {
@@ -1224,6 +1247,7 @@ fn admit_request(
         event_tx: req.event_tx,
         started_at: Instant::now(),
         first_tok_recorded: false,
+        last_tok_at: None,
         last_logits: Vec::new(),
         pending_input_tok: None,
         speculative_done: false,

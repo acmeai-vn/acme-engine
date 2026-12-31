@@ -118,6 +118,7 @@ fn server_openai_endpoints_sse_tools_schema_auth_and_limits() {
     let jh = parse_json(&body).unwrap();
     assert_eq!(jh.get_str("status"), Some("ok"));
     assert_eq!(jh.get_str("model"), Some("selftest-v4"));
+    assert!(jh.get_f64("connections_max").is_some());
 
     // 2) GET /v1/models (auth required)
     let (st_noauth, _, _) = http_send(
@@ -358,8 +359,14 @@ fn server_openai_endpoints_sse_tools_schema_auth_and_limits() {
         &format!("GET /metrics HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
     );
     assert_eq!(st_m, 200);
-    assert!(body_m.contains("minimind_requests_total"));
-    assert!(body_m.contains("minimind_prefix_cache_hits_total"));
+    assert!(body_m.contains("acme_requests_total"));
+    assert!(body_m.contains("acme_prefix_cache_hits_total"));
+    assert!(body_m.contains("acme_ttft_ms_bucket"));
+    assert!(body_m.contains("acme_tpot_ms_bucket"));
+    assert!(body_m.contains("acme_queue_wait_ms_bucket"));
+    assert!(body_m.contains("acme_http_connections_active"));
+    assert!(body_m.contains("acme_http_connections_max"));
+    assert!(!body_m.contains("minimind_"));
 
     srv.stop();
 
