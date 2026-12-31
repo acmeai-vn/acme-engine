@@ -248,7 +248,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 ### 5.3 Roadmap
 
-1. **Native CUDA `sm_75+` (active):** zero-dependency `gpu-cuda = []` modeled on [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs) (`build.rs` multi-arch `.fatbin` + PTX, `ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`, direct `libcuda` + `libcublasLt` FFI inside [`src/gpu_cuda/`](../src/gpu_cuda/), 6 `.cu` modules / `58` kernels under [`cuda/`](../cuda/), **`CUDA Graphs`**, `scripts/build_cuda.sh`, `6/6` `cuda_parity` PASS on Colab T4 at `v0.10.4`). Includes precomputed `rope_inv_freq` table, fused `rmsnorm_f16`/`swiglu_f16`, and 4-row/warp `Q6_K` `lm_head` (pending `v0.10.5` Colab run).
+1. **Native CUDA `sm_75+` (active):** zero-dependency `gpu-cuda = []` modeled on [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs) (`build.rs` multi-arch `.fatbin` + PTX, `ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`, direct `libcuda` + `libcublasLt` FFI inside [`src/gpu_cuda/`](../src/gpu_cuda/), 6 `.cu` modules / `58` kernels under [`cuda/`](../cuda/), **`CUDA Graphs`**, `scripts/build_cuda.sh`, `6/6` `cuda_parity` PASS on Colab T4 at `v0.10.5` in `2.27s`). Includes precomputed `rope_inv_freq` table, fused `rmsnorm_f16`/`swiglu_f16`, and 4-row/warp `Q6_K` `lm_head` (**5/6 fair-depth wins vs `llama.cpp` CUDA**).
 2. **PagedAttention (16-token KV blocks) & shared Prefix Cache:** lift fixed `slot_ctx = total_ctx / parallel` partitioning.
 3. **Server & Speculative enhancements:** worker thread pool for HTTP accept, `Transfer-Encoding: chunked`, batched speculative verify inside Continuous Batching, `--draft-*`/`--eagle3` wired into `chat` CLI.
 4. **Ecosystem expansion (as needed):** Multi-GPU, MoE architectures, SentencePiece, full Jinja2, expanded JSON Schema (`pattern`, `maximum`), and dynamic LoRA.
@@ -446,7 +446,7 @@ Adds 4 shaders (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, Wave32 `2`-r
 | EAGLE-3 GPU (`Q8_0`, `K=4`) — `"def fibonacci(n):"` | `57.43` | **`87.92`** | **`1.04×` baseline** |
 | EAGLE-3 GPU (`Q8_0`, adaptive) — ChatML `<think>` | `69.05` | **`78.03`** | `+55.4%` vs `v0.9.1` |
 
-### 6.16 Native CUDA (`v0.10.0`–`v0.10.4` vs. `llama.cpp`, Google Colab NVIDIA Tesla T4)
+### 6.16 Native CUDA (`v0.10.0`–`v0.10.5` vs. `llama.cpp`, Google Colab NVIDIA Tesla T4)
 
 Model: `Qwen3-0.6B-Q4_K_M.gguf` (units: `tok/s`, `pp / tg`). Full per-release breakdowns live in [`changelog.md`](changelog.md).
 
@@ -455,11 +455,12 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` (units: `tok/s`, `pp / tg`). Full per-release br
 | `v0.10.0` (`ac96d85`) | `721.0 / 50.8` | `1,271.6 / 63.3` | `340.4 / 27.0` | `44.9` / — | `893.0 / 58.3` | `5/5` (`1.56s`) |
 | `v0.10.1` (`d2d1ce1`) | `3,149.7 / 225.1` *(No-Graphs)* | `3,166.5 / 227.7` | `2,058.8 / 171.8` | `244.4` / — | — | `5/5` (`1.65s`) |
 | `v0.10.2` (`7cb0712`) | `8,805.9 / 219.7` *(No-Graphs)* | `8,841.6 / 222.5` | `3,370.9 / 186.1` | `396.7` / — | `1,607.3 / 121.1` | `5/5` (`1.51s`) |
-| `v0.10.3` (`2e1b207`) | **`11,737.5 / 234.4`** *(`cuBLASLt`)* | **`12,138.5 / 235.7`** | `6,376.0 / 203.7` | `391.8` / `438.9` | `1,655.2 / 123.2` | `5/6` |
-| **`v0.10.4`** (`76d72a0`) | `8,944.2 / 258.5` *(No-Graphs)* · `8,942.7 /` **`259.1`** *(`cuBLASLt`)* | `9,220.7 /` **`260.7`** | **`6,658.8 / 227.8`** | **`409.3`** / **`463.7`** | **`1,691.6 / 129.3`** | **`6/6` (`2.45s`)** |
-| **`llama.cpp` CUDA** *(`v0.10.4` session)* | `10,274.7 / 285.4` | `10,942.8 / 287.9` | `9,085.1 / 284.7` | — | — | — |
+| `v0.10.3` (`2e1b207`) | `11,737.5 / 234.4` *(`cuBLASLt`)* | `12,138.5 / 235.7` | `6,376.0 / 203.7` | `391.8` / `438.9` | `1,655.2 / 123.2` | `5/6` |
+| `v0.10.4` (`76d72a0`) | `8,944.2 / 258.5` *(No-Graphs)* · `8,942.7 / 259.1` *(`cuBLASLt`)* | `9,220.7 / 260.7` | `6,658.8 / 227.8` | `409.3` / **`463.7`** | `1,691.6 / 129.3` | **`6/6` (`2.45s`)** |
+| **`v0.10.5`** (`0c41bd0`) | **`11,886.1 / 266.0`** *(No-Graphs)* · `10,789.6 / 263.2` *(`cuBLASLt`)* | **`12,613.8 / 264.3`** | **`8,019.2 / 232.8`** | `403.2` / **`460.9`** | **`1,757.8 / 130.8`** | **`6/6` (`2.27s`)** |
+| **`llama.cpp` CUDA** *(`v0.10.5` session)* | `10,123.8 / 280.9` *(`-d 0`)* · **`256.3`** *(`-d 512`)* | `10,751.3 / 288.5` *(`-d 0`)* | `8,945.3 / 281.3` *(`-d 0`)* · **`220.2`** *(`-d 2048`)* | — | — | — |
 
-> Note: `llama-bench` measures `tg128` at an empty KV cache (`-d 0`), while `acme-engine bench` decodes at full prompt KV depth (`pos=512..639` / `2048..2175`).
+> Note: **`v0.10.5` wins 5/6 fair-depth categories vs. `llama.cpp` CUDA** (`pp512 q8`, `pp512 f16`, `tg128 d=512`, `tg128 d=2048`, `ngram K=8`). Default `llama-bench` measures `tg128` at an empty KV cache (`-d 0`), while `-d 512` / `-d 2048` match `acme-engine bench` depth (`pos=512..639` / `2048..2175`).
 
 ```bash
 # Build & verify on any NVIDIA sm_75+ host (or run notebooks/acme_engine_cuda_colab.ipynb on Colab)

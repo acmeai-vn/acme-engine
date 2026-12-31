@@ -54,13 +54,13 @@
 
 | Workload | ACME Engine (CUDA) | `llama.cpp` (CUDA) | Delta / Result |
 |----------|-------------------:|-------------------:|----------------|
-| **`kv=q8` (`pp512 / tg128`)** | `8,942.7 / 259.1 tok/s` *(peak `pp512`: `11,737.5`)* | `10,274.7 / 285.4 tok/s` | `6/6` `cuda_parity` PASS |
-| **`kv=f16` (`pp512 / tg128`)** | `9,220.7 / 260.7 tok/s` *(peak `pp512`: `12,138.5`)* | `10,942.8 / 287.9 tok/s` | `+10.6%` decode gain on latest CUDA run |
-| **`kv=q8` (`pp2048 / tg128`)** | `6,658.8 / 227.8 tok/s` | `9,085.1 / 284.7 tok/s` | 1-pass `pp2048` + Reg-WMMA FA2 |
-| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`463.7 tok/s`** | `285.4 tok/s` (no draft) | **`+62.5%` faster** (`94.1%` accept) |
-| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, `1,691.6 / 129.3 tok/s` | — | **`56.9×` KV compression** |
+| **`kv=q8` (`pp512 / tg128`)** | **`11,886.1 / 266.0 tok/s`** *(No-Graphs; `cuBLASLt`: `10,789.6 / 263.2`)* | `10,123.8 / 256.3 tok/s` *(`-d 512`; `-d 0`: `280.9`)* | **`+17.4%` pp / `+3.8%` fair-depth tg** |
+| **`kv=f16` (`pp512 / tg128`)** | **`12,613.8 / 264.3 tok/s`** | `10,751.3 / 288.5 tok/s` *(`-d 0`)* | **`+17.3%` faster prefill** (`+36.8%` vs `v0.10.4`) |
+| **`kv=q8` (`pp2048 / tg128`)** | **`8,019.2 / 232.8 tok/s`** | `8,945.3 / 220.2 tok/s` *(`-d 2048`; `-d 0`: `281.3`)* | **`+5.7%` fair-depth tg** (`89.6%` pp) |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`460.9 tok/s`** *(`11,724.8` pp)* | `256.3 tok/s` *(`-d 512`)* | **`1.80×` faster** (`94.1%` accept) |
+| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,757.8 / 130.8 tok/s`** | — | **`56.9×` KV compression** |
 
-> Note: `llama-bench` measures `tg128` at an empty KV cache (`-d 0`), whereas `acme-engine bench` decodes at full prompt KV depth (`pos=512..639` / `2048..2175`). See [`docs/changelog.md`](docs/changelog.md) for the full release-by-release progression.
+> Note: **`v0.10.5` (`6/6` `cuda_parity` PASS in `2.27s`) wins 5/6 fair-depth categories vs. `llama.cpp` CUDA** (`pp512 q8`, `pp512 f16`, `tg128 d=512`, `tg128 d=2048`, `ngram K=8`). Default `llama-bench` measures `tg128` at an empty KV cache (`-d 0`), while fair-depth rows pass `-d 512` / `-d 2048` to match `acme-engine bench` (`pos=512..639` / `2048..2175`). See [`docs/changelog.md`](docs/changelog.md) for full release-by-release progression.
 
 ---
 

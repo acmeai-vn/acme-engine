@@ -253,7 +253,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 ### 5.3 Lộ trình nâng cấp
 
-1. **Native CUDA `sm_75+` (đang tối ưu):** feature `gpu-cuda = []` 0 phụ thuộc học từ [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs) (`build.rs` `.fatbin` + PTX đa kiến trúc, `ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`, FFI trực tiếp `libcuda` + `libcublasLt` trong [`src/gpu_cuda/`](../src/gpu_cuda/), `6` module `.cu` / `58` kernel, **`CUDA Graphs`**, `scripts/build_cuda.sh`, `6/6` `cuda_parity` PASS trên Colab T4 ở `v0.10.4`). Đã tích hợp bảng `rope_inv_freq` precomputed, `rmsnorm_f16`/`swiglu_f16` và `Q6_K` 4-row/warp cho `lm_head` (chờ đo Colab `v0.10.5`).
+1. **Native CUDA `sm_75+` (đang tối ưu):** feature `gpu-cuda = []` 0 phụ thuộc học từ [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs) (`build.rs` `.fatbin` + PTX đa kiến trúc, `ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`, FFI trực tiếp `libcuda` + `libcublasLt` trong [`src/gpu_cuda/`](../src/gpu_cuda/), `6` module `.cu` / `58` kernel, **`CUDA Graphs`**, `scripts/build_cuda.sh`, `6/6` `cuda_parity` PASS trên Colab T4 ở `v0.10.5` trong `2.27s`). Đã tích hợp bảng `rope_inv_freq` precomputed, `rmsnorm_f16`/`swiglu_f16` và `Q6_K` 4-row/warp cho `lm_head` (**thắng 5/6 hạng mục fair-depth vs `llama.cpp` CUDA**).
 2. **PagedAttention (block KV 16-token) & Prefix Cache phân cấp:** giải phóng giới hạn `slot_ctx = total_ctx / parallel` cố định và giữ Prefix Cache ngay cả khi một số request cũ trượt ngữ cảnh.
 3. **Nâng cấp `acme-engine serve` + Speculative gộp batch:** thêm worker thread pool cho HTTP accept thay vì spawn thread per-connection, hỗ trợ `Transfer-Encoding: chunked`, và gộp draft-verify vào vòng Continuous Batching (cùng `--draft-model` trên `chat` CLI).
 4. **Mở rộng hệ sinh thái model (chỉ khi bài toán yêu cầu):** Multi-GPU, kiến trúc MoE, tokenizer SentencePiece, Full Jinja2, mở rộng JSON Schema (`pattern`, `maximum`, regex đầy đủ) và hoán đổi LoRA động.
@@ -508,7 +508,7 @@ Bổ sung 4 shader `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, Wave32 `2
 | EAGLE-3 GPU (`Q8_0`, `K=4`) — `"def fibonacci(n):"` | `57.43` | **`87.92`** | **`1.04×` baseline** |
 | EAGLE-3 GPU (`Q8_0`, adaptive) — ChatML `<think>` | `69.05` | **`78.03`** | `+55.4%` vs `v0.9.1` |
 
-### 6.16 Native CUDA (`v0.10.0`–`v0.10.4` vs. `llama.cpp`, Google Colab NVIDIA Tesla T4)
+### 6.16 Native CUDA (`v0.10.0`–`v0.10.5` vs. `llama.cpp`, Google Colab NVIDIA Tesla T4)
 
 Model: `Qwen3-0.6B-Q4_K_M.gguf` (đơn vị: `tok/s`, `pp / tg`). Số đo chi tiết từng bản xem tại [`changelog.vi.md`](changelog.vi.md).
 
@@ -517,11 +517,12 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` (đơn vị: `tok/s`, `pp / tg`). Số đo chi t
 | `v0.10.0` (`ac96d85`) | `721.0 / 50.8` | `1,271.6 / 63.3` | `340.4 / 27.0` | `44.9` / — | `893.0 / 58.3` | `5/5` (`1.56s`) |
 | `v0.10.1` (`d2d1ce1`) | `3,149.7 / 225.1` *(No-Graphs)* | `3,166.5 / 227.7` | `2,058.8 / 171.8` | `244.4` / — | — | `5/5` (`1.65s`) |
 | `v0.10.2` (`7cb0712`) | `8,805.9 / 219.7` *(No-Graphs)* | `8,841.6 / 222.5` | `3,370.9 / 186.1` | `396.7` / — | `1,607.3 / 121.1` | `5/5` (`1.51s`) |
-| `v0.10.3` (`2e1b207`) | **`11,737.5 / 234.4`** *(`cuBLASLt`)* | **`12,138.5 / 235.7`** | `6,376.0 / 203.7` | `391.8` / `438.9` | `1,655.2 / 123.2` | `5/6` |
-| **`v0.10.4`** (`76d72a0`) | `8,944.2 / 258.5` *(No-Graphs)* · `8,942.7 /` **`259.1`** *(`cuBLASLt`)* | `9,220.7 /` **`260.7`** | **`6,658.8 / 227.8`** | **`409.3`** / **`463.7`** | **`1,691.6 / 129.3`** | **`6/6` (`2.45s`)** |
-| **`llama.cpp` CUDA** *(phiên `v0.10.4`)* | `10,274.7 / 285.4` | `10,942.8 / 287.9` | `9,085.1 / 284.7` | — | — | — |
+| `v0.10.3` (`2e1b207`) | `11,737.5 / 234.4` *(`cuBLASLt`)* | `12,138.5 / 235.7` | `6,376.0 / 203.7` | `391.8` / `438.9` | `1,655.2 / 123.2` | `5/6` |
+| `v0.10.4` (`76d72a0`) | `8,944.2 / 258.5` *(No-Graphs)* · `8,942.7 / 259.1` *(`cuBLASLt`)* | `9,220.7 / 260.7` | `6,658.8 / 227.8` | `409.3` / **`463.7`** | `1,691.6 / 129.3` | **`6/6` (`2.45s`)** |
+| **`v0.10.5`** (`0c41bd0`) | **`11,886.1 / 266.0`** *(No-Graphs)* · `10,789.6 / 263.2` *(`cuBLASLt`)* | **`12,613.8 / 264.3`** | **`8,019.2 / 232.8`** | `403.2` / **`460.9`** | **`1,757.8 / 130.8`** | **`6/6` (`2.27s`)** |
+| **`llama.cpp` CUDA** *(phiên `v0.10.5`)* | `10,123.8 / 280.9` *(`-d 0`)* · **`256.3`** *(`-d 512`)* | `10,751.3 / 288.5` *(`-d 0`)* | `8,945.3 / 281.3` *(`-d 0`)* · **`220.2`** *(`-d 2048`)* | — | — | — |
 
-> Lưu ý: `llama-bench` đo `tg128` tại KV cache rỗng (`-d 0`), còn `acme-engine bench` giải mã tại độ sâu KV `512`/`2048`.
+> Lưu ý: **`v0.10.5` thắng 5/6 hạng mục fair-depth so với `llama.cpp` CUDA** (`pp512 q8`, `pp512 f16`, `tg128 d=512`, `tg128 d=2048`, `ngram K=8`). `llama-bench` mặc định đo `tg128` tại KV cache rỗng (`-d 0`), còn `-d 512` / `-d 2048` khớp đúng độ sâu KV của `acme-engine bench` (`pos=512..639` / `2048..2175`).
 
 ```bash
 # Build & chạy thử trên máy NVIDIA sm_75+ (hoặc mở notebooks/acme_engine_cuda_colab.ipynb trên Colab)
