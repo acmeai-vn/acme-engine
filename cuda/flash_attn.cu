@@ -64,12 +64,32 @@ __device__ __forceinline__ int quant_q4_subwarp8(const float4 qv, float* dq_out)
 
 #define ACME_FA_MAX_SPLITS 16u
 
+union AcmeFa2WmmaWork {
+    float sS[16][36];
+    half sP[16][40];
+};
+
+struct AcmeFa2WmmaSmem {
+    half sKV[32][136];
+    AcmeFa2WmmaWork sWork[4];
+};
+
+union AcmeFa2PrefillSmem {
+    AcmeFa2WmmaSmem wmma;
+    struct {
+        half sK[32][128];
+        half sV[32][128];
+    } fb;
+};
+
 // WMMA Tensor Core FlashAttention-2 prefill for head_dim == 64 or 128.
-// Uses LPT causal block scheduling, direct FP16 Q/O support, and register-lean loops.
+// Uses compile-time HEAD_DIM + __forceinline__ so fragQ/accO stay in registers (0 B stack frame),
+// LPT causal block scheduling, direct FP16 Q/O support, and register-lean loops.
 // Grid: `(n_kv_heads, div_ceil(batch, 32), 1)`, Block: `(32, 4, 1)`.
 // Shared memory: 17.5 KB (fits 3 blocks/SM on T4, 4 blocks/SM on L4).
-template <bool OUT_F16>
-__device__ __noinline__ void flash_attn_prefill_wmma(
+template <bool OUT_F16, uint32_t HEAD_DIM>
+__device__ __forceinline__ void flash_attn_prefill_wmma(
+    AcmeFa2WmmaSmem& smem,
     const void* q,
     const uint8_t* k_cache,
     const uint8_t* v_cache,
@@ -80,7 +100,6 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
     uint32_t n_ctx,
     uint32_t n_heads,
     uint32_t n_kv_heads,
-    uint32_t head_dim,
     uint32_t kv_type,
     uint32_t q8_group_size,
     uint32_t start_pos,
@@ -102,11 +121,8 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
     const uint16_t* q16 = reinterpret_cast<const uint16_t*>(q);
     const uint2* q2 = reinterpret_cast<const uint2*>(q);
 
-    __shared__ __align__(16) half sKV[32][136];
-    __shared__ __align__(16) union {
-        float sS[16][36];
-        half sP[16][40];
-    } sWork[4];
+    half (&sKV)[32][136] = smem.sKV;
+    AcmeFa2WmmaWork (&sWork)[4] = smem.sWork;
 
     const uint32_t lx = threadIdx.x;
     const uint32_t sg = threadIdx.y;
@@ -118,17 +134,17 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
 
     const uint32_t group_sz = n_heads / n_kv_heads;
     const uint32_t qh_base = hkv * group_sz;
-    const uint32_t q_width = n_heads * head_dim;
-    const uint32_t kv_width = n_kv_heads * head_dim;
-    const uint32_t n_d_tiles = head_dim >> 4u;
-    const uint32_t d_shift = (head_dim == 128u) ? 7u : 6u;
-    const uint32_t d_mask = head_dim - 1u;
+    const uint32_t q_width = n_heads * HEAD_DIM;
+    const uint32_t kv_width = n_kv_heads * HEAD_DIM;
+    static constexpr uint32_t N_D_TILES = HEAD_DIM >> 4u;
+    static constexpr uint32_t D_SHIFT = (HEAD_DIM == 128u) ? 7u : 6u;
+    static constexpr uint32_t D_MASK = HEAD_DIM - 1u;
     const uint32_t tile_last_tok = (t_base + 31u < batch) ? (t_base + 31u) : (batch - 1u);
     const uint32_t tile_max_pos = start_pos + tile_last_tok;
 
-    const bool fast_q8_128 = (kv_type == ACME_KV_Q8 && head_dim == 128u && q8_group_size == 32u);
-    const bool fast_f16_128 = (kv_type == ACME_KV_F16 && head_dim == 128u);
-    const size_t layer_kv_base = static_cast<size_t>(layer) * n_ctx * kv_width + hkv * head_dim;
+    const bool fast_q8_128 = (HEAD_DIM == 128u) && (kv_type == ACME_KV_Q8) && (q8_group_size == 32u);
+    const bool fast_f16_128 = (HEAD_DIM == 128u) && (kv_type == ACME_KV_F16);
+    const size_t layer_kv_base = static_cast<size_t>(layer) * n_ctx * kv_width + hkv * HEAD_DIM;
     const size_t layer_s_base = (static_cast<size_t>(layer) * n_ctx * n_kv_heads + hkv) * 4u;
     const half zero_h = __float2half(0.0f);
     const float scale_log2 = scale * 1.4426950408889634f;
@@ -140,10 +156,10 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
         const uint32_t t_warp_base = t_base + t_half * 16u;
         const bool warp_active = head_valid && (t_warp_base < batch);
 
-        wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fragQ[8];
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fragQ[N_D_TILES];
 
         // Stage Q for head g_base + 0
-        if (head_dim == 128u) {
+        if (HEAD_DIM == 128u) {
             if (q_is_f16 != 0u) {
                 for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
                     const uint32_t r = idx >> 5u;
@@ -151,7 +167,7 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                     const uint32_t d = w << 2u;
                     const uint32_t gt = t_base + r;
                     if (gt < batch && g_base < group_sz) {
-                        const size_t u2_off = ((static_cast<size_t>(gt) * q_width + (qh_base + g_base) * head_dim) >> 2u) + w;
+                        const size_t u2_off = ((static_cast<size_t>(gt) * q_width + (qh_base + g_base) * HEAD_DIM) >> 2u) + w;
                         reinterpret_cast<uint2*>(&sKV[r][d])[0] = __ldg(&q2[u2_off]);
                     } else {
                         reinterpret_cast<uint2*>(&sKV[r][d])[0] = make_uint2(0u, 0u);
@@ -165,7 +181,7 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                     const uint32_t gt = t_base + r;
                     if (gt < batch && g_base < group_sz) {
                         const float4 qv = __ldg(reinterpret_cast<const float4*>(
-                            &qf[static_cast<size_t>(gt) * q_width + (qh_base + g_base) * head_dim + d]
+                            &qf[static_cast<size_t>(gt) * q_width + (qh_base + g_base) * HEAD_DIM + d]
                         ));
                         reinterpret_cast<uint2*>(&sKV[r][d])[0] = make_uint2(
                             acme_pack_f16x2(qv.x, qv.y),
@@ -177,27 +193,28 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                 }
             }
         } else if (q_is_f16 != 0u) {
-            for (uint32_t idx = tid; idx < (32u << d_shift); idx += 128u) {
-                const uint32_t r = idx >> d_shift;
-                const uint32_t d = idx & d_mask;
+            for (uint32_t idx = tid; idx < (32u << D_SHIFT); idx += 128u) {
+                const uint32_t r = idx >> D_SHIFT;
+                const uint32_t d = idx & D_MASK;
                 const uint32_t gt = t_base + r;
                 sKV[r][d] = (gt < batch && g_base < group_sz)
-                    ? __ushort_as_half(__ldg(&q16[static_cast<size_t>(gt) * q_width + (qh_base + g_base) * head_dim + d]))
+                    ? __ushort_as_half(__ldg(&q16[static_cast<size_t>(gt) * q_width + (qh_base + g_base) * HEAD_DIM + d]))
                     : zero_h;
             }
         } else {
-            for (uint32_t idx = tid; idx < (32u << d_shift); idx += 128u) {
-                const uint32_t r = idx >> d_shift;
-                const uint32_t d = idx & d_mask;
+            for (uint32_t idx = tid; idx < (32u << D_SHIFT); idx += 128u) {
+                const uint32_t r = idx >> D_SHIFT;
+                const uint32_t d = idx & D_MASK;
                 const uint32_t gt = t_base + r;
                 sKV[r][d] = (gt < batch && g_base < group_sz)
-                    ? __float2half_rn(__ldg(&qf[static_cast<size_t>(gt) * q_width + (qh_base + g_base) * head_dim + d]))
+                    ? __float2half_rn(__ldg(&qf[static_cast<size_t>(gt) * q_width + (qh_base + g_base) * HEAD_DIM + d]))
                     : zero_h;
             }
         }
         __syncthreads();
         if (g_off == 0u && warp_active) {
-            for (uint32_t td = 0u; td < n_d_tiles; ++td) {
+#pragma unroll
+            for (uint32_t td = 0u; td < N_D_TILES; ++td) {
                 wmma::load_matrix_sync(fragQ[td], &sKV[t_half * 16u][td * 16u], 136u);
             }
         }
@@ -205,7 +222,7 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
 
         // Stage Q for head g_base + 1 (if present)
         if (g_base + 1u < group_sz) {
-            if (head_dim == 128u) {
+            if (HEAD_DIM == 128u) {
                 if (q_is_f16 != 0u) {
                     for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
                         const uint32_t r = idx >> 5u;
@@ -213,7 +230,7 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                         const uint32_t d = w << 2u;
                         const uint32_t gt = t_base + r;
                         if (gt < batch) {
-                            const size_t u2_off = ((static_cast<size_t>(gt) * q_width + (qh_base + g_base + 1u) * head_dim) >> 2u) + w;
+                            const size_t u2_off = ((static_cast<size_t>(gt) * q_width + (qh_base + g_base + 1u) * HEAD_DIM) >> 2u) + w;
                             reinterpret_cast<uint2*>(&sKV[r][d])[0] = __ldg(&q2[u2_off]);
                         } else {
                             reinterpret_cast<uint2*>(&sKV[r][d])[0] = make_uint2(0u, 0u);
@@ -227,7 +244,7 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                         const uint32_t gt = t_base + r;
                         if (gt < batch) {
                             const float4 qv = __ldg(reinterpret_cast<const float4*>(
-                                &qf[static_cast<size_t>(gt) * q_width + (qh_base + g_base + 1u) * head_dim + d]
+                                &qf[static_cast<size_t>(gt) * q_width + (qh_base + g_base + 1u) * HEAD_DIM + d]
                             ));
                             reinterpret_cast<uint2*>(&sKV[r][d])[0] = make_uint2(
                                 acme_pack_f16x2(qv.x, qv.y),
@@ -239,27 +256,28 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                     }
                 }
             } else if (q_is_f16 != 0u) {
-                for (uint32_t idx = tid; idx < (32u << d_shift); idx += 128u) {
-                    const uint32_t r = idx >> d_shift;
-                    const uint32_t d = idx & d_mask;
+                for (uint32_t idx = tid; idx < (32u << D_SHIFT); idx += 128u) {
+                    const uint32_t r = idx >> D_SHIFT;
+                    const uint32_t d = idx & D_MASK;
                     const uint32_t gt = t_base + r;
                     sKV[r][d] = (gt < batch)
-                        ? __ushort_as_half(__ldg(&q16[static_cast<size_t>(gt) * q_width + (qh_base + g_base + 1u) * head_dim + d]))
+                        ? __ushort_as_half(__ldg(&q16[static_cast<size_t>(gt) * q_width + (qh_base + g_base + 1u) * HEAD_DIM + d]))
                         : zero_h;
                 }
             } else {
-                for (uint32_t idx = tid; idx < (32u << d_shift); idx += 128u) {
-                    const uint32_t r = idx >> d_shift;
-                    const uint32_t d = idx & d_mask;
+                for (uint32_t idx = tid; idx < (32u << D_SHIFT); idx += 128u) {
+                    const uint32_t r = idx >> D_SHIFT;
+                    const uint32_t d = idx & D_MASK;
                     const uint32_t gt = t_base + r;
                     sKV[r][d] = (gt < batch)
-                        ? __float2half_rn(__ldg(&qf[static_cast<size_t>(gt) * q_width + (qh_base + g_base + 1u) * head_dim + d]))
+                        ? __float2half_rn(__ldg(&qf[static_cast<size_t>(gt) * q_width + (qh_base + g_base + 1u) * HEAD_DIM + d]))
                         : zero_h;
                 }
             }
             __syncthreads();
             if (g_off == 1u && warp_active) {
-                for (uint32_t td = 0u; td < n_d_tiles; ++td) {
+#pragma unroll
+                for (uint32_t td = 0u; td < N_D_TILES; ++td) {
                     wmma::load_matrix_sync(fragQ[td], &sKV[t_half * 16u][td * 16u], 136u);
                 }
             }
@@ -272,10 +290,10 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
 
         float m_row = -INFINITY;
         float l_row = 0.0f;
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> accO[8];
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> accO[N_D_TILES];
         if (warp_active) {
 #pragma unroll
-            for (int td = 0; td < 8; ++td) {
+            for (uint32_t td = 0u; td < N_D_TILES; ++td) {
                 wmma::fill_fragment(accO[td], 0.0f);
             }
         }
@@ -352,12 +370,12 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                     }
                 }
             } else {
-                for (uint32_t idx = tid; idx < (32u << d_shift); idx += 128u) {
-                    const uint32_t jt = idx >> d_shift;
-                    const uint32_t d = idx & d_mask;
+                for (uint32_t idx = tid; idx < (32u << D_SHIFT); idx += 128u) {
+                    const uint32_t jt = idx >> D_SHIFT;
+                    const uint32_t d = idx & D_MASK;
                     sKV[jt][d] = (jt < tile_len)
                         ? __float2half_rn(load_kv_elem(
-                            k_cache, k_scales, kv_type, layer, n_ctx, n_kv_heads, head_dim, q8_group_size, k0 + jt, hkv, d
+                            k_cache, k_scales, kv_type, layer, n_ctx, n_kv_heads, HEAD_DIM, q8_group_size, k0 + jt, hkv, d
                         ))
                         : zero_h;
                 }
@@ -370,7 +388,8 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                 wmma::fragment<wmma::accumulator, 16, 16, 16, float> accS1;
                 wmma::fill_fragment(accS0, 0.0f);
                 wmma::fill_fragment(accS1, 0.0f);
-                for (uint32_t td = 0u; td < n_d_tiles; ++td) {
+#pragma unroll
+                for (uint32_t td = 0u; td < N_D_TILES; ++td) {
                     wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fragK;
                     wmma::load_matrix_sync(fragK, &sKV[0][td * 16u], 136u);
                     wmma::mma_sync(accS0, fragQ[td], fragK, accS0);
@@ -521,12 +540,12 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                     }
                 }
             } else {
-                for (uint32_t idx = tid; idx < (32u << d_shift); idx += 128u) {
-                    const uint32_t jt = idx >> d_shift;
-                    const uint32_t d = idx & d_mask;
+                for (uint32_t idx = tid; idx < (32u << D_SHIFT); idx += 128u) {
+                    const uint32_t jt = idx >> D_SHIFT;
+                    const uint32_t d = idx & D_MASK;
                     sKV[jt][d] = (jt < tile_len)
                         ? __float2half_rn(load_kv_elem(
-                            v_cache, v_scales, kv_type, layer, n_ctx, n_kv_heads, head_dim, q8_group_size, k0 + jt, hkv, d
+                            v_cache, v_scales, kv_type, layer, n_ctx, n_kv_heads, HEAD_DIM, q8_group_size, k0 + jt, hkv, d
                         ))
                         : zero_h;
                 }
@@ -547,14 +566,16 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                 if (!all_one) {
                     if (all_zero) {
                         if (!acc_zero) {
-                            for (uint32_t td = 0u; td < n_d_tiles; ++td) {
+#pragma unroll
+                            for (uint32_t td = 0u; td < N_D_TILES; ++td) {
                                 wmma::fill_fragment(accO[td], 0.0f);
                             }
                         }
                     } else {
                         // Batch 2 tiles at a time inside sWork[sg].sS (ldm=36) to halve warp barriers.
                         const uint32_t c_base = c_half * 16u;
-                        for (uint32_t td = 0u; td < n_d_tiles; td += 2u) {
+#pragma unroll
+                        for (uint32_t td = 0u; td < N_D_TILES; td += 2u) {
                             wmma::store_matrix_sync(&sWork[sg].sS[0][0], accO[td], 36u, wmma::mem_row_major);
                             wmma::store_matrix_sync(&sWork[sg].sS[0][16], accO[td + 1u], 36u, wmma::mem_row_major);
                             __syncwarp();
@@ -572,7 +593,8 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                         }
                     }
                 }
-                for (uint32_t td = 0u; td < n_d_tiles; ++td) {
+#pragma unroll
+                for (uint32_t td = 0u; td < N_D_TILES; ++td) {
                     wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fragV;
                     wmma::load_matrix_sync(fragV, &sKV[0][td * 16u], 136u);
                     wmma::mma_sync(accO[td], fragP0, fragV, accO[td]);
@@ -589,8 +611,9 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
             const uint32_t base_idx = r_local * 20u + c_half * 8u;
             const float inv_l = (row_valid && l_row > 0.0f) ? (1.0f / l_row) : 0.0f;
             if (OUT_F16) {
-                uint16_t* oh_row = reinterpret_cast<uint16_t*>(out) + static_cast<size_t>(my_t) * q_width + qh * head_dim + c_half * 8u;
-                for (uint32_t td = 0u; td < n_d_tiles; ++td) {
+                uint16_t* oh_row = reinterpret_cast<uint16_t*>(out) + static_cast<size_t>(my_t) * q_width + qh * HEAD_DIM + c_half * 8u;
+#pragma unroll
+                for (uint32_t td = 0u; td < N_D_TILES; ++td) {
                     wmma::store_matrix_sync(sTile, accO[td], 20u, wmma::mem_row_major);
                     __syncwarp();
                     if (row_valid) {
@@ -610,8 +633,9 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                     __syncwarp();
                 }
             } else {
-                float* oh_row = reinterpret_cast<float*>(out) + static_cast<size_t>(my_t) * q_width + qh * head_dim + c_half * 8u;
-                for (uint32_t td = 0u; td < n_d_tiles; ++td) {
+                float* oh_row = reinterpret_cast<float*>(out) + static_cast<size_t>(my_t) * q_width + qh * HEAD_DIM + c_half * 8u;
+#pragma unroll
+                for (uint32_t td = 0u; td < N_D_TILES; ++td) {
                     wmma::store_matrix_sync(sTile, accO[td], 20u, wmma::mem_row_major);
                     __syncwarp();
                     if (row_valid) {
@@ -650,10 +674,18 @@ extern "C" __global__ __launch_bounds__(128, 2) void acme_flash_attn_prefill_f16
     float scale,
     uint32_t q_is_f16
 ) {
-    flash_attn_prefill_wmma<true>(
-        q, k_cache, v_cache, k_scales, v_scales, out,
-        layer, n_ctx, n_heads, n_kv_heads, head_dim, kv_type, q8_group_size, start_pos, batch, scale, q_is_f16
-    );
+    __shared__ __align__(16) AcmeFa2WmmaSmem smem;
+    if (head_dim == 128u) {
+        flash_attn_prefill_wmma<true, 128u>(
+            smem, q, k_cache, v_cache, k_scales, v_scales, out,
+            layer, n_ctx, n_heads, n_kv_heads, kv_type, q8_group_size, start_pos, batch, scale, q_is_f16
+        );
+    } else if (head_dim == 64u) {
+        flash_attn_prefill_wmma<true, 64u>(
+            smem, q, k_cache, v_cache, k_scales, v_scales, out,
+            layer, n_ctx, n_heads, n_kv_heads, kv_type, q8_group_size, start_pos, batch, scale, q_is_f16
+        );
+    }
 }
 
 // Tiled GQA FlashAttention-2 prefill (head_dim <= 128).
@@ -676,12 +708,22 @@ extern "C" __global__ void acme_flash_attn_prefill(
     uint32_t batch,
     float scale
 ) {
-    if ((head_dim == 128u || head_dim == 64u) && blockDim.x == 32u && blockDim.y == 4u) {
-        flash_attn_prefill_wmma<false>(
-            q, k_cache, v_cache, k_scales, v_scales, out,
-            layer, n_ctx, n_heads, n_kv_heads, head_dim, kv_type, q8_group_size, start_pos, batch, scale, 0u
-        );
-        return;
+    __shared__ __align__(16) AcmeFa2PrefillSmem smem;
+    if (blockDim.x == 32u && blockDim.y == 4u) {
+        if (head_dim == 128u) {
+            flash_attn_prefill_wmma<false, 128u>(
+                smem.wmma, q, k_cache, v_cache, k_scales, v_scales, out,
+                layer, n_ctx, n_heads, n_kv_heads, kv_type, q8_group_size, start_pos, batch, scale, 0u
+            );
+            return;
+        }
+        if (head_dim == 64u) {
+            flash_attn_prefill_wmma<false, 64u>(
+                smem.wmma, q, k_cache, v_cache, k_scales, v_scales, out,
+                layer, n_ctx, n_heads, n_kv_heads, kv_type, q8_group_size, start_pos, batch, scale, 0u
+            );
+            return;
+        }
     }
     const uint32_t hkv = blockIdx.x;
     const uint32_t t_base = blockIdx.y * 8u;
@@ -753,9 +795,9 @@ extern "C" __global__ void acme_flash_attn_prefill(
         return;
     }
 
-    // Shared memory: 16 KB total (8 KB K + 8 KB V).
-    __shared__ __align__(16) half sK[32][128];
-    __shared__ __align__(16) half sV[32][128];
+    // Shared memory: aliased with WMMA workspace (17.5 KB total, avoids duplicating SMEM).
+    half (&sK)[32][128] = smem.fb.sK;
+    half (&sV)[32][128] = smem.fb.sV;
 
     const uint32_t tile_last_tok = (t_base + 7u < batch) ? (t_base + 7u) : (batch - 1u);
     const uint32_t tile_max_pos = start_pos + tile_last_tok;
