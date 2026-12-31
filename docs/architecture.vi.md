@@ -348,7 +348,7 @@ flowchart TD
 | **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`444.9 tok/s`** *(`94.1%` accept)* | `254.2 tok/s` *(`-d 512`)* | **Nhanh hơn `1.75×`** (`100%` ở `K=4`: `390.7`) |
 | **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,757.0 / 131.0 tok/s`** | — | **Nén KV `56.9×`** (đỉnh decode mới) |
 
-*(Chi tiết số đo từng mốc xem tại [`changelog.vi.md`](changelog.vi.md) và [`manual.vi.md §6`](manual.vi.md).)*
+*(Chi tiết số đo từng mốc xem tại [`changelog.vi.md`](changelog.vi.md) và [`manual.vi.md §6`](manual.vi.md); bản `v0.10.9` xác nhận `6/6` parity PASS `2.49s` và phát hiện `512 B` local-memory stack frame qua `ptxas -v` trong `acme_flash_attn_prefill*`.)*
 
 ---
 

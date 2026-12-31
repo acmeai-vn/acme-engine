@@ -348,7 +348,7 @@ flowchart TD
 | **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`444.9 tok/s`** *(`94.1%` accept)* | `254.2 tok/s` *(`-d 512`)* | **`1.75×` faster** (`100%` at `K=4`: `390.7`) |
 | **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,757.0 / 131.0 tok/s`** | — | **`56.9×` KV compression** (new decode peak) |
 
-*(See [`changelog.md`](changelog.md) and [`manual.md §6`](manual.md) for full historical comparisons.)*
+*(See [`changelog.md`](changelog.md) and [`manual.md §6`](manual.md) for full historical comparisons; `v0.10.9` confirmed `6/6` parity PASS in `2.49s` and surfaced a `512 B` local-memory stack frame via `ptxas -v` inside `acme_flash_attn_prefill*`.)*
 
 ---
 

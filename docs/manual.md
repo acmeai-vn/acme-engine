@@ -446,7 +446,7 @@ Adds 4 shaders (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, Wave32 `2`-r
 | EAGLE-3 GPU (`Q8_0`, `K=4`) — `"def fibonacci(n):"` | `57.43` | **`87.92`** | **`1.04×` baseline** |
 | EAGLE-3 GPU (`Q8_0`, adaptive) — ChatML `<think>` | `69.05` | **`78.03`** | `+55.4%` vs `v0.9.1` |
 
-### 6.16 Native CUDA (`v0.10.0`–`v0.10.8` vs. `llama.cpp`, Google Colab NVIDIA Tesla T4)
+### 6.16 Native CUDA (`v0.10.0`–`v0.10.9` vs. `llama.cpp`, Google Colab NVIDIA Tesla T4)
 
 Model: `Qwen3-0.6B-Q4_K_M.gguf` (units: `tok/s`, `pp / tg`). Full per-release breakdowns live in [`changelog.md`](changelog.md).
 
@@ -460,9 +460,10 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` (units: `tok/s`, `pp / tg`). Full per-release br
 | `v0.10.5` (`0c41bd0`) | `11,886.1 / 266.0` *(No-Graphs)* · `10,789.6 / 263.2` *(`cuBLASLt`)* | `12,613.8 / 264.3` | `8,019.2 / 232.8` | `403.2` / `460.9` | `1,757.8 / 130.8` | **`6/6` (`2.27s`)** |
 | `v0.10.7` (`b0c94c5`) | `12,951.6 / 261.6` *(Auto)* · `12,785.6 / 263.0` *(`cuBLASLt`)* | `9,931.6 / 253.2` *(Colab throttle, `load=713ms`)* | `8,502.9 / 229.6` | `370.4` / `425.5` | `1,715.4 / 128.0` | **`6/6` (`2.33s`)** |
 | **`v0.10.8`** (`1ea90bd`) | **`14,686.0 / 263.7`** *(No-Graphs)* · `14,676.0 /` **`265.3`** *(`cuBLASLt`)* | **`14,596.5 / 265.0`** | **`8,563.5 / 229.8`** | `390.7` / **`444.9`** | **`1,757.0 / 131.0`** | **`6/6` (`2.40s`)** |
-| **`llama.cpp` CUDA** *(`v0.10.8` session)* | `10,041.8 / 282.1` *(`-d 0`)* · **`254.2`** *(`-d 512`)* | `11,286.3 / 287.0` *(`-d 0`)* · **`271.9`** *(`-d 512`)* | `8,934.9 / 279.6` *(`-d 0`)* · **`221.3`** *(`-d 2048`)* | — | — | — |
+| **`v0.10.9`** (`8aa2a7c`) | `14,175.5 / 217.6` *(Auto)* · `14,130.9 /` **`257.0`** *(`cuBLASLt`)* | `13,826.7 / 254.1` | `8,244.7 / 222.6` | `382.3` / `431.4` | `1,739.0 / 129.0` | **`6/6` (`2.49s`)** |
+| **`llama.cpp` CUDA** *(`v0.10.9` session)* | `9,898.0 / 277.3` *(`-d 0`)* · **`249.5`** *(`-d 512`)* | `10,573.3 / 281.2` *(`-d 0`)* · **`264.0`** *(`-d 512`)* | `8,608.1 / 274.5` *(`-d 0`)* · **`210.6`** *(`-d 2048`)* | — | — | — |
 
-> Note: **`v0.10.8` (`6/6` `cuda_parity` PASS in `2.40s`)** sets verified `pp512` records (`14,686.0` `q8` **`+46.2%`**, `14,596.5` `f16` **`+29.3%`**), wins both fair-depth `kv=q8` decode points (`+4.4%` at `d=512`, `+3.8%` at `d=2048`), N-gram (`100%/94.1%`, **`444.9 tok/s`, `1.75×`**), and sets a new `KVBits` decode peak (`131.0 tok/s`). `pp2048` sits at **`95.8%`** (~`9.9 ms` behind `llama.cpp`; suspected register spill in `acme_flash_attn_prefill_f16` from `__launch_bounds__(128, 3)` + 2×4 `sKV` lookahead). Default `llama-bench` measures `tg128` at an empty KV cache (`-d 0`), while `-d 512` / `-d 2048` match `acme-engine bench` depth (`pos=512..639` / `2048..2175`).
+> Note: Non-throttled absolute peaks remain **`v0.10.8`** (`kv=q8`: `14,686.0 / 265.3`, `kv=f16`: `14,596.5 / 265.0`, `pp2048`: `8,563.5 / 229.8`, `KVBits`: `1,757.0 / 131.0`). In **`v0.10.9` (`6/6` `cuda_parity` PASS in `2.49s`)**, shared T4 clocks ran ~`1.4%–6.3%` slower, yet relative leads rose to **`+43.2%`** (`kv=q8 pp512`), **`+30.8%`** (`kv=f16 pp512`), **`+5.7%`** (`tg128 d=2048`), `N-gram 1.73×` (`100%/94.1%`), and `pp2048` held **`95.8%`** (~`10.5 ms` delta). Crucially, Cell 3 `ptxas -v` exposed the root cause: a **`512 bytes stack frame` (`fragQ[8]` 256 B + `accO[8]` 256 B on local memory)** from runtime `n_d_tiles` + `__noinline__` (`0 bytes spill stores/loads`) — targeted for elimination in `v0.10.10`. Default `llama-bench` measures `tg128` at an empty KV cache (`-d 0`), while `-d 512` / `-d 2048` match `acme-engine bench` depth (`pos=512..639` / `2048..2175`).
 
 ```bash
 # Build & verify on any NVIDIA sm_75+ host (or run notebooks/acme_engine_cuda_colab.ipynb on Colab)

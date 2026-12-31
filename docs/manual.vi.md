@@ -508,7 +508,7 @@ Bổ sung 4 shader `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, Wave32 `2
 | EAGLE-3 GPU (`Q8_0`, `K=4`) — `"def fibonacci(n):"` | `57.43` | **`87.92`** | **`1.04×` baseline** |
 | EAGLE-3 GPU (`Q8_0`, adaptive) — ChatML `<think>` | `69.05` | **`78.03`** | `+55.4%` vs `v0.9.1` |
 
-### 6.16 Native CUDA (`v0.10.0`–`v0.10.8` vs. `llama.cpp`, Google Colab NVIDIA Tesla T4)
+### 6.16 Native CUDA (`v0.10.0`–`v0.10.9` vs. `llama.cpp`, Google Colab NVIDIA Tesla T4)
 
 Model: `Qwen3-0.6B-Q4_K_M.gguf` (đơn vị: `tok/s`, `pp / tg`). Số đo chi tiết từng bản xem tại [`changelog.vi.md`](changelog.vi.md).
 
@@ -522,9 +522,10 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` (đơn vị: `tok/s`, `pp / tg`). Số đo chi t
 | `v0.10.5` (`0c41bd0`) | `11,886.1 / 266.0` *(No-Graphs)* · `10,789.6 / 263.2` *(`cuBLASLt`)* | `12,613.8 / 264.3` | `8,019.2 / 232.8` | `403.2` / `460.9` | `1,757.8 / 130.8` | **`6/6` (`2.27s`)** |
 | `v0.10.7` (`b0c94c5`) | `12,951.6 / 261.6` *(Auto)* · `12,785.6 / 263.0` *(`cuBLASLt`)* | `9,931.6 / 253.2` *(Colab throttle, `load=713ms`)* | `8,502.9 / 229.6` | `370.4` / `425.5` | `1,715.4 / 128.0` | **`6/6` (`2.33s`)** |
 | **`v0.10.8`** (`1ea90bd`) | **`14,686.0 / 263.7`** *(No-Graphs)* · `14,676.0 /` **`265.3`** *(`cuBLASLt`)* | **`14,596.5 / 265.0`** | **`8,563.5 / 229.8`** | `390.7` / **`444.9`** | **`1,757.0 / 131.0`** | **`6/6` (`2.40s`)** |
-| **`llama.cpp` CUDA** *(`v0.10.8` session)* | `10,041.8 / 282.1` *(`-d 0`)* · **`254.2`** *(`-d 512`)* | `11,286.3 / 287.0` *(`-d 0`)* · **`271.9`** *(`-d 512`)* | `8,934.9 / 279.6` *(`-d 0`)* · **`221.3`** *(`-d 2048`)* | — | — | — |
+| **`v0.10.9`** (`8aa2a7c`) | `14,175.5 / 217.6` *(Auto)* · `14,130.9 /` **`257.0`** *(`cuBLASLt`)* | `13,826.7 / 254.1` | `8,244.7 / 222.6` | `382.3` / `431.4` | `1,739.0 / 129.0` | **`6/6` (`2.49s`)** |
+| **`llama.cpp` CUDA** *(phiên `v0.10.9`)* | `9,898.0 / 277.3` *(`-d 0`)* · **`249.5`** *(`-d 512`)* | `10,573.3 / 281.2` *(`-d 0`)* · **`264.0`** *(`-d 512`)* | `8,608.1 / 274.5` *(`-d 0`)* · **`210.6`** *(`-d 2048`)* | — | — | — |
 
-> Lưu ý: **`v0.10.8` (`6/6` `cuda_parity` PASS trong `2.40s`)** lập kỷ lục `pp512` (`14,686.0` `q8` **`+46.2%`**, `14,596.5` `f16` **`+29.3%`**), thắng cả 2 mốc decode `kv=q8` đúng độ sâu KV (`+4.4%` tại `d=512`, `+3.8%` tại `d=2048`), N-gram (`100%/94.1%`, **`444.9 tok/s`, `1.75×`**), và lập đỉnh decode `KVBits` mới (`131.0 tok/s`). `pp2048` đạt **`95.8%`** (chênh ~`9.9 ms` so với `llama.cpp`; nghi register spill trong `acme_flash_attn_prefill_f16` từ `__launch_bounds__(128, 3)` + 2×4 `sKV` lookahead). `llama-bench` mặc định đo `tg128` tại KV cache rỗng (`-d 0`), còn `-d 512` / `-d 2048` khớp đúng độ sâu KV của `acme-engine bench` (`pos=512..639` / `2048..2175`).
+> Lưu ý: Đỉnh tuyệt đối không throttle là **`v0.10.8`** (`kv=q8`: `14,686.0 / 265.3`, `kv=f16`: `14,596.5 / 265.0`, `pp2048`: `8,563.5 / 229.8`, `KVBits`: `1,757.0 / 131.0`). Ở phiên **`v0.10.9` (`6/6` `cuda_parity` PASS trong `2.49s`)**, xung T4 dùng chung chậm hơn ~`1.4%–6.3%` nhưng tỷ lệ thắng tăng lên **`+43.2%`** (`kv=q8 pp512`), **`+30.8%`** (`kv=f16 pp512`), **`+5.7%`** (`tg128 d=2048`), `N-gram 1.73×` (`100%/94.1%`), và `pp2048` giữ **`95.8%`** (~`10.5 ms` sau `llama.cpp`). Quan trọng nhất, báo cáo `ptxas -v` trong Cell 3 đã chứng minh nguyên nhân gốc: **`512 bytes stack frame` (`fragQ[8]` 256 B + `accO[8]` 256 B trên local memory)** do `n_d_tiles` là biến động + `__noinline__` (`0 bytes spill stores/loads`) — mục tiêu xóa sạch ở `v0.10.10`. `llama-bench` mặc định đo `tg128` tại KV cache rỗng (`-d 0`), còn `-d 512` / `-d 2048` khớp đúng độ sâu KV của `acme-engine bench` (`pos=512..639` / `2048..2175`).
 
 ```bash
 # Build & chạy thử trên máy NVIDIA sm_75+ (hoặc mở notebooks/acme_engine_cuda_colab.ipynb trên Colab)
