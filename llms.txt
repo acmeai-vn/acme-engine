@@ -43,7 +43,7 @@
 - `acme-engine chat` — Interactive terminal REPL chat
 - `acme-engine generate` — Single-prompt generation with sampling, grammar/JSON Schema, EAGLE-3, or N-gram drafting
 - `acme-engine inspect` — Inspect GGUF metadata, tensor types, and RAM estimate
-- `acme-engine bench` — Prefill/decode throughput benchmark with CSV export
+- `acme-engine bench` — Reproducible prefill/decode benchmark with `--runs N`, `--warmup W`, `mean ± std` + `P50/P95/P99` (`TTFT`/`TPOT`), CSV & `--json-out` export (paired with `tools/bench_serve.py` for `1/4/8`-client SSE serving tests & `--compare` vs. `llama-server`)
 - `acme-engine ppl` — Perplexity evaluation
 - `acme-engine parity` — Per-layer `NumericBridge`-style cross-backend numerical parity checker
 - `acme-engine profile-kernels` — Micro-benchmark decode kernels and emit `kernel_profile.json` for offline ILP quantization

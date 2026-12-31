@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acme_engine::bench::{
-    append_csv, run_bench, BenchConfig, BenchResult, DEFAULT_BENCH_GEN, DEFAULT_BENCH_PROMPT,
-    DEFAULT_CTX_CAP,
+    append_csv, run_bench_multi, write_bench_json, BenchConfig, BenchResult, DEFAULT_BENCH_GEN,
+    DEFAULT_BENCH_PROMPT, DEFAULT_CTX_CAP,
 };
 use acme_engine::eagle3::{Eagle3Config, Eagle3Runner, Eagle3Weights};
 use acme_engine::gguf::GgufFile;
@@ -80,7 +80,7 @@ TUỲ CHỌN:
     --include-f16            đưa f16 vào tập ứng viên profile-kernels trên Vulkan
     --text <str>             văn bản đầu vào cho lệnh ppl
     --text-file <path>       đường dẫn tệp UTF-8 đầu vào cho lệnh ppl
-    --json-out <path>        ghi kết quả ppl/parity ra tệp JSON (không BOM)
+    --json-out <path>        ghi kết quả ppl/parity/bench ra tệp JSON (không BOM)
     --ref <scalar|cpu>       backend chuẩn cho lệnh parity (mặc định scalar)
     --cand <cpu|cuda|vulkan|wgpu> backend ứng viên cho lệnh parity (mặc định vulkan nếu có)
     --ref-kv-type <t>        kiểu KV cho backend chuẩn parity (f32|f16|q8|kvbits; mặc định: theo --kv-type nếu --ref cpu)
@@ -122,6 +122,8 @@ TUỲ CHỌN:
     --logits-out <path>      ghi logits thô f32 little-endian ra file
     --tokens <n>             số token decode cho bench (mặc định 128; alias: --n-gen)
     --n-prompt <n>           số token prompt cho bench (mặc định 512)
+    --runs <n>               số lượt lặp đo bench thống kê mean ± std & P50/P95/P99 (mặc định 1)
+    --warmup <n>             số lượt warmup trước khi đo bench (mặc định tự động: 1 GPU / 0 CPU)
     --csv <path>             ghi thêm 1 dòng kết quả bench vào file CSV
     --json-schema <path>     ràng buộc đầu ra theo file JSON Schema (generate/chat)
     --grammar <path>         ràng buộc đầu ra theo file ngữ pháp GBNF
@@ -247,6 +249,8 @@ struct Options {
     logits_out: Option<String>,
     n_prompt: Option<usize>,
     n_gen: Option<usize>,
+    runs: usize,
+    warmup: Option<usize>,
     profile: Option<String>,
     verbose: bool,
     json_schema: Option<String>,
@@ -327,6 +331,8 @@ impl Default for Options {
             logits_out: None,
             n_prompt: None,
             n_gen: None,
+            runs: 1,
+            warmup: None,
             profile: None,
             verbose: false,
             json_schema: None,
@@ -632,6 +638,18 @@ impl Options {
                 "--tokens" | "--n-gen" => {
                     let v = take_val(&mut i)?;
                     out.n_gen = Some(parse_usize(flag, &v)?);
+                }
+                "--runs" => {
+                    let v = take_val(&mut i)?;
+                    let r = parse_usize(flag, &v)?;
+                    if r == 0 {
+                        return Err(AppError::Cli("--runs phải >= 1".into()));
+                    }
+                    out.runs = r;
+                }
+                "--warmup" => {
+                    let v = take_val(&mut i)?;
+                    out.warmup = Some(parse_usize(flag, &v)?);
                 }
                 "--profile" => out.profile = Some(take_val(&mut i)?),
                 "--json-schema" => out.json_schema = Some(take_val(&mut i)?),
@@ -2443,22 +2461,29 @@ fn cmd_bench(opts: &Options) -> Result<ExitCode> {
         no_repack: opts.no_repack,
         repack_width: opts.repack_width,
         kvbits_path: opts.kvbits_path.as_deref().map(PathBuf::from),
+        runs: opts.runs,
+        warmup_runs: opts.warmup,
         load_ms,
         dtype: String::new(),
     };
-    let res = run_bench(&model, &bpe, &cfg)?;
+    let summary = run_bench_multi(&model, &bpe, &cfg)?;
+    let model_name = Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path);
 
     println!("model      : {path}");
     println!("config     : {}", model.cfg.summary());
     println!("load       : {:.1} ms", load_ms);
-    println!("{}", res.format_report());
+    println!("{}", summary.format_report());
     if let Some(csv_path) = opts.csv.as_deref() {
-        let model_name = Path::new(path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(path);
-        append_csv(csv_path, model_name, &res)?;
+        let rep = summary.representative();
+        append_csv(csv_path, model_name, &rep)?;
         println!("csv        : đã ghi -> {csv_path}");
+    }
+    if let Some(json_path) = opts.json_out.as_deref() {
+        write_bench_json(json_path, model_name, &summary)?;
+        println!("json       : đã ghi -> {json_path}");
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -2811,6 +2836,11 @@ mod tests {
         assert_eq!(opts.api_key.as_deref(), Some("secret-k"));
         assert!(Options::parse(&["--max-connections".into(), "0".into()]).is_err());
         assert!(Options::parse(&["--write-timeout-ms".into(), "50".into()]).is_err());
+        let br =
+            Options::parse(&["--runs".into(), "5".into(), "--warmup".into(), "2".into()]).unwrap();
+        assert_eq!(br.runs, 5);
+        assert_eq!(br.warmup, Some(2));
+        assert!(Options::parse(&["--runs".into(), "0".into()]).is_err());
         assert_eq!(opts.cors_origin.as_deref(), Some("*"));
         assert!(opts.metrics);
         assert_eq!(opts.guardrail.as_deref(), Some("rules.json"));

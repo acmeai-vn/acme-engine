@@ -9,6 +9,7 @@ use crate::error::{AppError, Result};
 use crate::gpu_config::{
     DeviceMode, GpuBackend, GpuOffload, DEFAULT_GPU_MIN_PROMPT, DEFAULT_GPU_PREFILL_CHUNK,
 };
+use crate::json::JsonValue;
 use crate::kv_cache::{KvMode, KvType};
 use crate::model::repack::RepackWidth;
 use crate::model::{Model, Session, SessionOptions};
@@ -45,6 +46,8 @@ pub struct BenchConfig {
     pub no_repack: bool,
     pub repack_width: RepackWidth,
     pub kvbits_path: Option<std::path::PathBuf>,
+    pub runs: usize,
+    pub warmup_runs: Option<usize>,
     pub load_ms: f64,
     pub dtype: String,
 }
@@ -72,10 +75,228 @@ impl Default for BenchConfig {
             no_repack: false,
             repack_width: RepackWidth::Auto,
             kvbits_path: None,
+            runs: 1,
+            warmup_runs: None,
             load_ms: 0.0,
             dtype: String::new(),
         }
     }
+}
+
+/// Thống kê mẫu cho benchmark lặp nhiều lượt (`mean ± std`, `p50/p95/p99`, `min..max`).
+#[derive(Debug, Clone)]
+pub struct StatSummary {
+    pub mean: f64,
+    pub std: f64,
+    pub min: f64,
+    pub p50: f64,
+    pub p95: f64,
+    pub p99: f64,
+    pub max: f64,
+}
+
+impl StatSummary {
+    pub fn from_samples(samples: &[f64]) -> Self {
+        if samples.is_empty() {
+            return Self {
+                mean: 0.0,
+                std: 0.0,
+                min: 0.0,
+                p50: 0.0,
+                p95: 0.0,
+                p99: 0.0,
+                max: 0.0,
+            };
+        }
+        let n = samples.len();
+        let mean = samples.iter().sum::<f64>() / n as f64;
+        let std = if n > 1 {
+            let var = samples
+                .iter()
+                .map(|&x| (x - mean) * (x - mean))
+                .sum::<f64>()
+                / (n - 1) as f64;
+            var.sqrt()
+        } else {
+            0.0
+        };
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let pct = |p: f64| -> f64 {
+            if sorted.len() == 1 {
+                return sorted[0];
+            }
+            let pos = (p / 100.0) * (sorted.len() - 1) as f64;
+            let lo = pos.floor() as usize;
+            let hi = (lo + 1).min(sorted.len() - 1);
+            let frac = pos - lo as f64;
+            sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+        };
+        Self {
+            mean,
+            std,
+            min: sorted[0],
+            p50: pct(50.0),
+            p95: pct(95.0),
+            p99: pct(99.0),
+            max: sorted[sorted.len() - 1],
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::object([
+            ("mean", JsonValue::Number(self.mean)),
+            ("std", JsonValue::Number(self.std)),
+            ("min", JsonValue::Number(self.min)),
+            ("p50", JsonValue::Number(self.p50)),
+            ("p95", JsonValue::Number(self.p95)),
+            ("p99", JsonValue::Number(self.p99)),
+            ("max", JsonValue::Number(self.max)),
+        ])
+    }
+}
+
+/// Tổng hợp kết quả nhiều lượt benchmark cùng thống kê độ trễ `TTFT`/`TPOT`.
+#[derive(Debug, Clone)]
+pub struct BenchSummary {
+    pub runs: Vec<BenchResult>,
+    pub prefill_tok_s: StatSummary,
+    pub decode_tok_s: StatSummary,
+    pub ttft_ms: StatSummary,
+    pub tpot_ms: StatSummary,
+}
+
+impl BenchSummary {
+    /// Trả về 1 `BenchResult` đại diện (trung bình các lượt) để tương thích CSV 1 dòng.
+    pub fn representative(&self) -> BenchResult {
+        let mut rep = self.runs[0].clone();
+        let n = self.runs.len().max(1) as f64;
+        rep.prefill_s = self.runs.iter().map(|r| r.prefill_s).sum::<f64>() / n;
+        rep.decode_s = self.runs.iter().map(|r| r.decode_s).sum::<f64>() / n;
+        rep.first_tok_s = self.runs.iter().map(|r| r.first_tok_s).sum::<f64>() / n;
+        rep
+    }
+
+    pub fn format_report(&self) -> String {
+        let rep = self.representative();
+        let mb = 1024.0 * 1024.0;
+        let rss = match rep.rss_peak_bytes {
+            Some(b) => format!("{:.0} MB", b as f64 / mb),
+            None => "N/A".to_string(),
+        };
+        let kv_mb = rep.kv_bytes as f64 / mb;
+        if self.runs.len() <= 1 {
+            format!(
+                "{}\nlatency:   ttft={:.1} ms | tpot={:.2} ms (p50={:.2}, p95={:.2}, p99={:.2})",
+                rep.format_report(),
+                self.ttft_ms.mean,
+                self.tpot_ms.mean,
+                self.tpot_ms.p50,
+                self.tpot_ms.p95,
+                self.tpot_ms.p99,
+            )
+        } else {
+            format!(
+                "runtime:   threads={} kernel={} dtype={} kv={} runs={}\n\
+                 prefill:   {:.1} ± {:.1} tok/s (p50={:.1}, min={:.1}, max={:.1})\n\
+                 decode:    {:.1} ± {:.1} tok/s (p50={:.1}, min={:.1}, max={:.1})\n\
+                 ttft:      {:.1} ± {:.1} ms (p50={:.1}, p95={:.1}, p99={:.1})\n\
+                 tpot:      {:.2} ± {:.2} ms (p50={:.2}, p95={:.2}, p99={:.2})\n\
+                 rss peak:  {rss}\n\
+                 kv cache:  {kv_mb:.1} MB",
+                rep.threads,
+                rep.backend_label,
+                rep.dtype,
+                rep.kv_type.name(),
+                self.runs.len(),
+                self.prefill_tok_s.mean,
+                self.prefill_tok_s.std,
+                self.prefill_tok_s.p50,
+                self.prefill_tok_s.min,
+                self.prefill_tok_s.max,
+                self.decode_tok_s.mean,
+                self.decode_tok_s.std,
+                self.decode_tok_s.p50,
+                self.decode_tok_s.min,
+                self.decode_tok_s.max,
+                self.ttft_ms.mean,
+                self.ttft_ms.std,
+                self.ttft_ms.p50,
+                self.ttft_ms.p95,
+                self.ttft_ms.p99,
+                self.tpot_ms.mean,
+                self.tpot_ms.std,
+                self.tpot_ms.p50,
+                self.tpot_ms.p95,
+                self.tpot_ms.p99,
+            )
+        }
+    }
+
+    pub fn to_json(&self, model_name: &str) -> JsonValue {
+        let rep = self.representative();
+        let mb = 1024.0 * 1024.0;
+        let rss_val = match rep.rss_peak_bytes {
+            Some(b) => JsonValue::Number(b as f64 / mb),
+            None => JsonValue::Null,
+        };
+        let raw_runs: Vec<JsonValue> = self
+            .runs
+            .iter()
+            .map(|r| {
+                JsonValue::object([
+                    ("prefill_s", JsonValue::Number(r.prefill_s)),
+                    ("decode_s", JsonValue::Number(r.decode_s)),
+                    ("first_tok_s", JsonValue::Number(r.first_tok_s)),
+                    ("prefill_tok_s", JsonValue::Number(r.prefill_tok_s())),
+                    ("decode_tok_s", JsonValue::Number(r.decode_tok_s())),
+                ])
+            })
+            .collect();
+        JsonValue::object([
+            ("timestamp", JsonValue::String(utc_timestamp_iso8601())),
+            ("git_sha", JsonValue::String(current_git_sha())),
+            ("version", JsonValue::String(crate::VERSION.to_string())),
+            ("model", JsonValue::String(model_name.to_string())),
+            ("dtype", JsonValue::String(rep.dtype)),
+            ("backend", JsonValue::String(rep.backend_label)),
+            ("kv_type", JsonValue::String(rep.kv_type.name().to_string())),
+            ("threads", JsonValue::Number(rep.threads as f64)),
+            ("n_prompt", JsonValue::Number(rep.n_prompt as f64)),
+            ("n_gen", JsonValue::Number(rep.n_gen as f64)),
+            ("runs", JsonValue::Number(self.runs.len() as f64)),
+            ("load_ms", JsonValue::Number(rep.load_ms)),
+            ("rss_mb", rss_val),
+            ("kv_mb", JsonValue::Number(rep.kv_bytes as f64 / mb)),
+            ("prefill_tok_s", self.prefill_tok_s.to_json()),
+            ("decode_tok_s", self.decode_tok_s.to_json()),
+            ("ttft_ms", self.ttft_ms.to_json()),
+            ("tpot_ms", self.tpot_ms.to_json()),
+            ("raw_runs", JsonValue::Array(raw_runs)),
+        ])
+    }
+}
+
+/// Ghi báo cáo benchmark JSON (UTF-8 không BOM) để tái lập và so sánh hồi quy.
+pub fn write_bench_json(
+    path: impl AsRef<Path>,
+    model_name: &str,
+    summary: &BenchSummary,
+) -> Result<()> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|source| AppError::Io {
+                path: parent.display().to_string(),
+                source,
+            })?;
+        }
+    }
+    let body = summary.to_json(model_name).to_json_string();
+    std::fs::write(path, body.as_bytes()).map_err(|source| AppError::Io {
+        path: path.display().to_string(),
+        source,
+    })
 }
 
 /// Kết quả đo hiệu năng.
@@ -224,10 +445,19 @@ fn infer_model_dtype(model: &Model<'_>, explicit: &str, kv_type: KvType) -> Stri
     }
 }
 
-/// Chạy benchmark trên `model` và `bpe`.
+/// Chạy benchmark 1 lượt trên `model` và `bpe`.
 pub fn run_bench(model: &Model<'_>, bpe: &Bpe, cfg: &BenchConfig) -> Result<BenchResult> {
+    let mut single = cfg.clone();
+    single.runs = 1;
+    let summary = run_bench_multi(model, bpe, &single)?;
+    Ok(summary.runs.into_iter().next().expect("ít nhất 1 lượt đo"))
+}
+
+/// Chạy benchmark lặp `cfg.runs` lượt (kèm warmup) và trả về thống kê `mean ± std` + `p50/p95/p99`.
+pub fn run_bench_multi(model: &Model<'_>, bpe: &Bpe, cfg: &BenchConfig) -> Result<BenchSummary> {
     let n_prompt = cfg.n_prompt.max(1);
     let n_gen = cfg.n_gen;
+    let n_runs = cfg.runs.max(1);
     let need = match cfg.kv_mode {
         KvMode::Strict => n_prompt + n_gen + 1,
         KvMode::Shift { sink_tokens } => sink_tokens + 2,
@@ -275,58 +505,92 @@ pub fn run_bench(model: &Model<'_>, bpe: &Bpe, cfg: &BenchConfig) -> Result<Benc
             kvbits: None,
         },
     )?;
-    let mut sampler = Sampler::new(model.cfg.vocab, SamplerConfig::greedy());
 
     // Warm up GPU P0 clocks (~100 ms), cuBLASLt heuristics, and CUDA Graph capture
     // before timing (fair steady-state comparison with `llama-bench`).
-    let label = session.backend_label();
-    let is_gpu = label.contains("cuda") || label.contains("vulkan") || label.contains("wgpu");
-    if is_gpu && ctx >= 20 {
+    let backend_label = session.backend_label();
+    let is_gpu = backend_label.contains("cuda")
+        || backend_label.contains("vulkan")
+        || backend_label.contains("wgpu");
+    let warmup_n = cfg.warmup_runs.unwrap_or(usize::from(is_gpu));
+    if warmup_n > 0 && ctx >= 20 {
         let max_w = ctx.saturating_sub(17).max(1);
         let w_len = n_prompt.clamp(1, 256).min(max_w);
-        let _ = session.prefill(&prompt[..w_len])?;
-        for _ in 0..16.min(n_gen) {
-            let _ = session.step_sample(prompt_token, &mut sampler, &[], None, false)?;
+        for _ in 0..warmup_n {
+            let mut ws = Sampler::new(model.cfg.vocab, SamplerConfig::greedy());
+            let _ = session.prefill(&prompt[..w_len])?;
+            for _ in 0..16.min(n_gen) {
+                let _ = session.step_sample(prompt_token, &mut ws, &[], None, false)?;
+            }
+            session.reset();
         }
+    }
+
+    let dtype_label = infer_model_dtype(model, &cfg.dtype, cfg.kv_type);
+    let threads = session.threads();
+    let kernel_kind = session.kernel_kind();
+    let kv_bytes = session.kv_bytes();
+
+    let mut runs: Vec<BenchResult> = Vec::with_capacity(n_runs);
+    let mut prefill_rates: Vec<f64> = Vec::with_capacity(n_runs);
+    let mut decode_rates: Vec<f64> = Vec::with_capacity(n_runs);
+    let mut ttft_samples: Vec<f64> = Vec::with_capacity(n_runs);
+    let mut all_tpot_ms: Vec<f64> = Vec::with_capacity(n_runs * n_gen.max(1));
+
+    for _ in 0..n_runs {
         session.reset();
-        sampler = Sampler::new(model.cfg.vocab, SamplerConfig::greedy());
-    }
+        let mut sampler = Sampler::new(model.cfg.vocab, SamplerConfig::greedy());
 
-    let t0 = Instant::now();
-    let logits = session.prefill(&prompt)?;
-    let prefill_s = t0.elapsed().as_secs_f64();
+        let t0 = Instant::now();
+        let logits = session.prefill(&prompt)?;
+        let prefill_s = t0.elapsed().as_secs_f64();
 
-    let mut next = sampler.sample(logits, &[]);
-    let first_tok_s = t0.elapsed().as_secs_f64();
+        let mut next = sampler.sample(logits, &[]);
+        let first_tok_s = t0.elapsed().as_secs_f64();
 
-    let t1 = Instant::now();
-    let mut generated = 0usize;
-    let mut recent: Vec<u32> = Vec::with_capacity(n_gen);
-    for _ in 0..n_gen {
-        if bpe.is_stop(next) {
-            next = prompt_token;
+        let t1 = Instant::now();
+        let mut generated = 0usize;
+        let mut recent: Vec<u32> = Vec::with_capacity(n_gen);
+        for _ in 0..n_gen {
+            if bpe.is_stop(next) {
+                next = prompt_token;
+            }
+            recent.push(next);
+            let ts = Instant::now();
+            next = session.step_sample(next, &mut sampler, &recent, None, false)?;
+            all_tpot_ms.push(ts.elapsed().as_secs_f64() * 1e3);
+            generated += 1;
         }
-        recent.push(next);
-        next = session.step_sample(next, &mut sampler, &recent, None, false)?;
-        generated += 1;
-    }
-    let decode_s = t1.elapsed().as_secs_f64();
+        let decode_s = t1.elapsed().as_secs_f64();
 
-    Ok(BenchResult {
-        n_prompt,
-        n_gen: generated,
-        ctx,
-        prefill_s,
-        decode_s,
-        first_tok_s,
-        rss_peak_bytes: rss_peak_bytes(),
-        kv_bytes: session.kv_bytes(),
-        kv_type: cfg.kv_type,
-        threads: session.threads(),
-        kernel: session.kernel_kind(),
-        backend_label: session.backend_label(),
-        load_ms: cfg.load_ms,
-        dtype: infer_model_dtype(model, &cfg.dtype, cfg.kv_type),
+        let r = BenchResult {
+            n_prompt,
+            n_gen: generated,
+            ctx,
+            prefill_s,
+            decode_s,
+            first_tok_s,
+            rss_peak_bytes: rss_peak_bytes(),
+            kv_bytes,
+            kv_type: cfg.kv_type,
+            threads,
+            kernel: kernel_kind,
+            backend_label: backend_label.clone(),
+            load_ms: cfg.load_ms,
+            dtype: dtype_label.clone(),
+        };
+        prefill_rates.push(r.prefill_tok_s());
+        decode_rates.push(r.decode_tok_s());
+        ttft_samples.push(r.first_tok_s * 1e3);
+        runs.push(r);
+    }
+
+    Ok(BenchSummary {
+        runs,
+        prefill_tok_s: StatSummary::from_samples(&prefill_rates),
+        decode_tok_s: StatSummary::from_samples(&decode_rates),
+        ttft_ms: StatSummary::from_samples(&ttft_samples),
+        tpot_ms: StatSummary::from_samples(&all_tpot_ms),
     })
 }
 
@@ -523,5 +787,19 @@ mod tests {
         assert_eq!(lines[0], CSV_HEADER);
         assert!(lines[1].contains("qwen3-0.6b.gguf,q4_0,4,avx2,512,128,42.5,256.00,32.00"));
         let _ = std::fs::remove_file(&csv_path);
+    }
+
+    #[test]
+    fn stat_summary_computes_percentiles_and_std() {
+        let s = StatSummary::from_samples(&[10.0, 20.0, 30.0, 40.0, 50.0]);
+        assert!((s.mean - 30.0).abs() < 1e-9);
+        assert!(s.std > 15.0 && s.std < 16.5);
+        assert_eq!(s.min, 10.0);
+        assert_eq!(s.p50, 30.0);
+        assert!(s.p95 >= 45.0 && s.p95 <= 50.0);
+        assert!(s.p99 >= s.p95 && s.p99 <= 50.0);
+        assert_eq!(s.max, 50.0);
+        let empty = StatSummary::from_samples(&[]);
+        assert_eq!(empty.mean, 0.0);
     }
 }

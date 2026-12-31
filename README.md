@@ -148,8 +148,14 @@ docker run --rm acme-engine version
 # Inspect GGUF metadata, tensor layout, and RAM estimate
 acme-engine inspect --model Qwen3-0.6B-Q4_K_M.gguf
 
-# Benchmark prefill / decode on Vulkan with Q8 KV cache
-acme-engine bench --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type q8
+# Benchmark prefill / decode on Vulkan with Q8 KV cache (repeatable multi-run JSON stats)
+acme-engine bench --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type q8 \
+  --runs 5 --warmup 1 --json-out bench_qwen3.json
+
+# Concurrent serving benchmark (1/4/8 clients, TTFT/TPOT P95/P99) vs. llama-server
+python tools/bench_serve.py --url http://127.0.0.1:8080 --name acme-engine \
+  --concurrency 1,4,8 --requests-per-level 8 --max-tokens 64 --json-out serve_acme.json
+python tools/bench_serve.py --compare serve_acme.json serve_llama.json
 
 # Benchmark with N-gram prompt lookup speculative decoding
 acme-engine bench --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type q8 --draft-ngram 3

@@ -469,5 +469,11 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` (units: `tok/s`, `pp / tg`). Full per-release br
 ```bash
 # Build & verify on any NVIDIA sm_75+ host (or run notebooks/acme_engine_cuda_colab.ipynb on Colab)
 ./scripts/build_cuda.sh
-./target/release/acme-engine bench --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend cuda --kv-type q8 --n-prompt 512 --tokens 128
+./target/release/acme-engine bench --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend cuda --kv-type q8 --n-prompt 512 --tokens 128 --runs 5 --warmup 1 --json-out bench_qwen3.json
+
+# Concurrent HTTP/SSE serving benchmark (1/4/8 clients, TTFT/TPOT P50/P95/P99) & comparison vs. llama-server
+python3 tools/bench_serve.py --url http://127.0.0.1:8080 --name acme-engine \
+  --model Qwen3-0.6B-Q4_K_M.gguf --concurrency 1,4,8 --requests-per-level 8 \
+  --prompt-tokens 256 --max-tokens 64 --warmup 2 --json-out serve_acme.json
+python3 tools/bench_serve.py --compare serve_acme.json serve_llama.json
 ```

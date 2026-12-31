@@ -100,7 +100,13 @@ cargo build --release
 
 # Build Native Vulkan 1.3 (khuyên dùng cho AMD / NVIDIA / Intel)
 cargo build --release --features gpu-vulkan
-./target/release/acme-engine bench --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type q8
+./target/release/acme-engine bench --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type q8 \
+  --runs 5 --warmup 1 --json-out bench_qwen3.json
+
+# Đo tải đồng thời server (1/4/8 client, TTFT/TPOT P95/P99) so với llama-server
+python tools/bench_serve.py --url http://127.0.0.1:8080 --name acme-engine \
+  --concurrency 1,4,8 --requests-per-level 8 --max-tokens 64 --json-out serve_acme.json
+python tools/bench_serve.py --compare serve_acme.json serve_llama.json
 
 # Chạy chat kèm EAGLE-3 GPU
 acme-engine chat --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type q8 \

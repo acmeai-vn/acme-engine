@@ -531,5 +531,11 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` (đơn vị: `tok/s`, `pp / tg`). Số đo chi t
 ```bash
 # Build & chạy thử trên máy NVIDIA sm_75+ (hoặc mở notebooks/acme_engine_cuda_colab.ipynb trên Colab)
 ./scripts/build_cuda.sh
-./target/release/acme-engine bench --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend cuda --kv-type q8 --n-prompt 512 --tokens 128
+./target/release/acme-engine bench --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend cuda --kv-type q8 --n-prompt 512 --tokens 128 --runs 5 --warmup 1 --json-out bench_qwen3.json
+
+# Benchmark tải đồng thời HTTP/SSE (1/4/8 client, TTFT/TPOT P50/P95/P99) và so sánh với llama-server
+python3 tools/bench_serve.py --url http://127.0.0.1:8080 --name acme-engine \
+  --model Qwen3-0.6B-Q4_K_M.gguf --concurrency 1,4,8 --requests-per-level 8 \
+  --prompt-tokens 256 --max-tokens 64 --warmup 2 --json-out serve_acme.json
+python3 tools/bench_serve.py --compare serve_acme.json serve_llama.json
 ```
