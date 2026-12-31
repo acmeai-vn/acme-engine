@@ -65,15 +65,17 @@ __device__ __forceinline__ int quant_q4_subwarp8(const float4 qv, float* dq_out)
 #define ACME_FA_MAX_SPLITS 16u
 
 // WMMA Tensor Core FlashAttention-2 prefill for head_dim == 64 or 128.
+// Uses LPT causal block scheduling, direct FP16 Q/O support, and 2x4 unrolled sKV lookahead.
 // Grid: `(n_kv_heads, div_ceil(batch, 32), 1)`, Block: `(32, 4, 1)`.
-// Shared memory: 20.5 KB (fits 3 blocks/SM on T4, 4 blocks/SM on L4).
+// Shared memory: 17.5 KB (fits 3 blocks/SM on T4, 4 blocks/SM on L4).
+template <bool OUT_F16>
 __device__ __noinline__ void flash_attn_prefill_wmma(
-    const float* q,
+    const void* q,
     const uint8_t* k_cache,
     const uint8_t* v_cache,
     const float* k_scales,
     const float* v_scales,
-    float* out,
+    void* out,
     uint32_t layer,
     uint32_t n_ctx,
     uint32_t n_heads,
@@ -83,15 +85,22 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
     uint32_t q8_group_size,
     uint32_t start_pos,
     uint32_t batch,
-    float scale
+    float scale,
+    uint32_t q_is_f16
 ) {
     using namespace nvcuda;
 
     const uint32_t hkv = blockIdx.x;
-    const uint32_t t_base = blockIdx.y * 32u;
+    // LPT (Longest Processing Time First): schedule heaviest causal tiles first.
+    const uint32_t t_tile = (gridDim.y - 1u) - blockIdx.y;
+    const uint32_t t_base = t_tile * 32u;
     if (hkv >= n_kv_heads || t_base >= batch) {
         return;
     }
+
+    const float* qf = reinterpret_cast<const float*>(q);
+    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(q);
+    const uint2* q2 = reinterpret_cast<const uint2*>(q);
 
     __shared__ __align__(16) half sKV[32][136];
     __shared__ __align__(16) union {
@@ -135,22 +144,46 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
 
         // Stage Q for head g_base + 0
         if (head_dim == 128u) {
-            for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
-                const uint32_t r = idx >> 5u;
-                const uint32_t w = idx & 31u;
-                const uint32_t d = w << 2u;
-                const uint32_t gt = t_base + r;
-                if (gt < batch && g_base < group_sz) {
-                    const float4 qv = __ldg(reinterpret_cast<const float4*>(
-                        &q[static_cast<size_t>(gt) * q_width + (qh_base + g_base) * head_dim + d]
-                    ));
-                    reinterpret_cast<uint2*>(&sKV[r][d])[0] = make_uint2(
-                        acme_pack_f16x2(qv.x, qv.y),
-                        acme_pack_f16x2(qv.z, qv.w)
-                    );
-                } else {
-                    reinterpret_cast<uint2*>(&sKV[r][d])[0] = make_uint2(0u, 0u);
+            if (q_is_f16 != 0u) {
+                for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
+                    const uint32_t r = idx >> 5u;
+                    const uint32_t w = idx & 31u;
+                    const uint32_t d = w << 2u;
+                    const uint32_t gt = t_base + r;
+                    if (gt < batch && g_base < group_sz) {
+                        const size_t u2_off = ((static_cast<size_t>(gt) * q_width + (qh_base + g_base) * head_dim) >> 2u) + w;
+                        reinterpret_cast<uint2*>(&sKV[r][d])[0] = __ldg(&q2[u2_off]);
+                    } else {
+                        reinterpret_cast<uint2*>(&sKV[r][d])[0] = make_uint2(0u, 0u);
+                    }
                 }
+            } else {
+                for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
+                    const uint32_t r = idx >> 5u;
+                    const uint32_t w = idx & 31u;
+                    const uint32_t d = w << 2u;
+                    const uint32_t gt = t_base + r;
+                    if (gt < batch && g_base < group_sz) {
+                        const float4 qv = __ldg(reinterpret_cast<const float4*>(
+                            &qf[static_cast<size_t>(gt) * q_width + (qh_base + g_base) * head_dim + d]
+                        ));
+                        reinterpret_cast<uint2*>(&sKV[r][d])[0] = make_uint2(
+                            acme_pack_f16x2(qv.x, qv.y),
+                            acme_pack_f16x2(qv.z, qv.w)
+                        );
+                    } else {
+                        reinterpret_cast<uint2*>(&sKV[r][d])[0] = make_uint2(0u, 0u);
+                    }
+                }
+            }
+        } else if (q_is_f16 != 0u) {
+            for (uint32_t idx = tid; idx < (32u << d_shift); idx += 128u) {
+                const uint32_t r = idx >> d_shift;
+                const uint32_t d = idx & d_mask;
+                const uint32_t gt = t_base + r;
+                sKV[r][d] = (gt < batch && g_base < group_sz)
+                    ? __ushort_as_half(__ldg(&q16[static_cast<size_t>(gt) * q_width + (qh_base + g_base) * head_dim + d]))
+                    : zero_h;
             }
         } else {
             for (uint32_t idx = tid; idx < (32u << d_shift); idx += 128u) {
@@ -158,7 +191,7 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                 const uint32_t d = idx & d_mask;
                 const uint32_t gt = t_base + r;
                 sKV[r][d] = (gt < batch && g_base < group_sz)
-                    ? __float2half_rn(__ldg(&q[static_cast<size_t>(gt) * q_width + (qh_base + g_base) * head_dim + d]))
+                    ? __float2half_rn(__ldg(&qf[static_cast<size_t>(gt) * q_width + (qh_base + g_base) * head_dim + d]))
                     : zero_h;
             }
         }
@@ -173,22 +206,46 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
         // Stage Q for head g_base + 1 (if present)
         if (g_base + 1u < group_sz) {
             if (head_dim == 128u) {
-                for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
-                    const uint32_t r = idx >> 5u;
-                    const uint32_t w = idx & 31u;
-                    const uint32_t d = w << 2u;
-                    const uint32_t gt = t_base + r;
-                    if (gt < batch) {
-                        const float4 qv = __ldg(reinterpret_cast<const float4*>(
-                            &q[static_cast<size_t>(gt) * q_width + (qh_base + g_base + 1u) * head_dim + d]
-                        ));
-                        reinterpret_cast<uint2*>(&sKV[r][d])[0] = make_uint2(
-                            acme_pack_f16x2(qv.x, qv.y),
-                            acme_pack_f16x2(qv.z, qv.w)
-                        );
-                    } else {
-                        reinterpret_cast<uint2*>(&sKV[r][d])[0] = make_uint2(0u, 0u);
+                if (q_is_f16 != 0u) {
+                    for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
+                        const uint32_t r = idx >> 5u;
+                        const uint32_t w = idx & 31u;
+                        const uint32_t d = w << 2u;
+                        const uint32_t gt = t_base + r;
+                        if (gt < batch) {
+                            const size_t u2_off = ((static_cast<size_t>(gt) * q_width + (qh_base + g_base + 1u) * head_dim) >> 2u) + w;
+                            reinterpret_cast<uint2*>(&sKV[r][d])[0] = __ldg(&q2[u2_off]);
+                        } else {
+                            reinterpret_cast<uint2*>(&sKV[r][d])[0] = make_uint2(0u, 0u);
+                        }
                     }
+                } else {
+                    for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
+                        const uint32_t r = idx >> 5u;
+                        const uint32_t w = idx & 31u;
+                        const uint32_t d = w << 2u;
+                        const uint32_t gt = t_base + r;
+                        if (gt < batch) {
+                            const float4 qv = __ldg(reinterpret_cast<const float4*>(
+                                &qf[static_cast<size_t>(gt) * q_width + (qh_base + g_base + 1u) * head_dim + d]
+                            ));
+                            reinterpret_cast<uint2*>(&sKV[r][d])[0] = make_uint2(
+                                acme_pack_f16x2(qv.x, qv.y),
+                                acme_pack_f16x2(qv.z, qv.w)
+                            );
+                        } else {
+                            reinterpret_cast<uint2*>(&sKV[r][d])[0] = make_uint2(0u, 0u);
+                        }
+                    }
+                }
+            } else if (q_is_f16 != 0u) {
+                for (uint32_t idx = tid; idx < (32u << d_shift); idx += 128u) {
+                    const uint32_t r = idx >> d_shift;
+                    const uint32_t d = idx & d_mask;
+                    const uint32_t gt = t_base + r;
+                    sKV[r][d] = (gt < batch)
+                        ? __ushort_as_half(__ldg(&q16[static_cast<size_t>(gt) * q_width + (qh_base + g_base + 1u) * head_dim + d]))
+                        : zero_h;
                 }
             } else {
                 for (uint32_t idx = tid; idx < (32u << d_shift); idx += 128u) {
@@ -196,7 +253,7 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                     const uint32_t d = idx & d_mask;
                     const uint32_t gt = t_base + r;
                     sKV[r][d] = (gt < batch)
-                        ? __float2half_rn(__ldg(&q[static_cast<size_t>(gt) * q_width + (qh_base + g_base + 1u) * head_dim + d]))
+                        ? __float2half_rn(__ldg(&qf[static_cast<size_t>(gt) * q_width + (qh_base + g_base + 1u) * head_dim + d]))
                         : zero_h;
                 }
             }
@@ -227,39 +284,93 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
         for (uint32_t k0 = 0u; k0 <= tile_max_pos; k0 += 32u) {
             const uint32_t tile_len = (tile_max_pos + 1u - k0 < 32u) ? (tile_max_pos + 1u - k0) : 32u;
 
-            // Cooperative load K[k0..k0+32] -> sKV[32][136] (explicitly zero padded rows).
+            // Cooperative load K[k0..k0+32] -> sKV[32][136] (2x4 lookahead on full tiles).
             if (fast_q8_128) {
                 const int* kc32 = reinterpret_cast<const int*>(k_cache);
-                for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
-                    const uint32_t jt = idx >> 5u;
-                    const uint32_t w = idx & 31u;
-                    const uint32_t d = w << 2u;
-                    if (jt < tile_len) {
-                        const uint32_t g_grp = w >> 3u;
-                        const size_t p_row = static_cast<size_t>(k0 + jt);
-                        const size_t w_off = (layer_kv_base + p_row * kv_width) >> 2u;
-                        const size_t s_off = layer_s_base + p_row * n_kv_heads * 4u + g_grp;
-                        const float4 kv = unpack_i8x4_scaled(__ldg(&kc32[w_off + w]), __ldg(&k_scales[s_off]));
-                        reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(
-                            acme_pack_f16x2(kv.x, kv.y),
-                            acme_pack_f16x2(kv.z, kv.w)
-                        );
-                    } else {
-                        reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(0u, 0u);
+                if (tile_len == 32u) {
+                    const uint32_t w = lx;
+                    const uint32_t d = lx << 2u;
+                    const uint32_t g_grp = lx >> 3u;
+                    const size_t kv_words_row = static_cast<size_t>(kv_width) >> 2u;
+                    const size_t w_stride4 = kv_words_row * 4u;
+                    const size_t s_stride4 = static_cast<size_t>(n_kv_heads) * 16u;
+                    size_t base_w = (layer_kv_base >> 2u) + static_cast<size_t>(k0 + sg) * kv_words_row + w;
+                    size_t base_s = layer_s_base + static_cast<size_t>(k0 + sg) * (static_cast<size_t>(n_kv_heads) * 4u) + g_grp;
+#pragma unroll
+                    for (uint32_t half_it = 0u; half_it < 2u; ++half_it) {
+                        const uint32_t jt0 = half_it * 16u + sg;
+                        const int k0i = __ldg(&kc32[base_w]);
+                        const int k1i = __ldg(&kc32[base_w + w_stride4]);
+                        const int k2i = __ldg(&kc32[base_w + 2u * w_stride4]);
+                        const int k3i = __ldg(&kc32[base_w + 3u * w_stride4]);
+                        const float s0 = __ldg(&k_scales[base_s]);
+                        const float s1 = __ldg(&k_scales[base_s + s_stride4]);
+                        const float s2 = __ldg(&k_scales[base_s + 2u * s_stride4]);
+                        const float s3 = __ldg(&k_scales[base_s + 3u * s_stride4]);
+                        const float4 kv0 = unpack_i8x4_scaled(k0i, s0);
+                        const float4 kv1 = unpack_i8x4_scaled(k1i, s1);
+                        const float4 kv2 = unpack_i8x4_scaled(k2i, s2);
+                        const float4 kv3 = unpack_i8x4_scaled(k3i, s3);
+                        reinterpret_cast<uint2*>(&sKV[jt0][d])[0] = make_uint2(acme_pack_f16x2(kv0.x, kv0.y), acme_pack_f16x2(kv0.z, kv0.w));
+                        reinterpret_cast<uint2*>(&sKV[jt0 + 4u][d])[0] = make_uint2(acme_pack_f16x2(kv1.x, kv1.y), acme_pack_f16x2(kv1.z, kv1.w));
+                        reinterpret_cast<uint2*>(&sKV[jt0 + 8u][d])[0] = make_uint2(acme_pack_f16x2(kv2.x, kv2.y), acme_pack_f16x2(kv2.z, kv2.w));
+                        reinterpret_cast<uint2*>(&sKV[jt0 + 12u][d])[0] = make_uint2(acme_pack_f16x2(kv3.x, kv3.y), acme_pack_f16x2(kv3.z, kv3.w));
+                        base_w += 4u * w_stride4;
+                        base_s += 4u * s_stride4;
+                    }
+                } else {
+                    for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
+                        const uint32_t jt = idx >> 5u;
+                        const uint32_t w = idx & 31u;
+                        const uint32_t d = w << 2u;
+                        if (jt < tile_len) {
+                            const uint32_t g_grp = w >> 3u;
+                            const size_t p_row = static_cast<size_t>(k0 + jt);
+                            const size_t w_off = (layer_kv_base + p_row * kv_width) >> 2u;
+                            const size_t s_off = layer_s_base + p_row * n_kv_heads * 4u + g_grp;
+                            const float4 kv = unpack_i8x4_scaled(__ldg(&kc32[w_off + w]), __ldg(&k_scales[s_off]));
+                            reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(
+                                acme_pack_f16x2(kv.x, kv.y),
+                                acme_pack_f16x2(kv.z, kv.w)
+                            );
+                        } else {
+                            reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(0u, 0u);
+                        }
                     }
                 }
             } else if (fast_f16_128) {
                 const uint2* kc2 = reinterpret_cast<const uint2*>(k_cache);
-                for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
-                    const uint32_t jt = idx >> 5u;
-                    const uint32_t w = idx & 31u;
-                    const uint32_t d = w << 2u;
-                    if (jt < tile_len) {
-                        const size_t p_row = static_cast<size_t>(k0 + jt);
-                        const size_t u2_off = (layer_kv_base + p_row * kv_width) >> 2u;
-                        reinterpret_cast<uint2*>(&sKV[jt][d])[0] = __ldg(&kc2[u2_off + w]);
-                    } else {
-                        reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(0u, 0u);
+                if (tile_len == 32u) {
+                    const uint32_t w = lx;
+                    const uint32_t d = lx << 2u;
+                    const size_t kv_words_row = static_cast<size_t>(kv_width) >> 2u;
+                    const size_t u2_stride4 = kv_words_row * 4u;
+                    size_t base_u2 = (layer_kv_base >> 2u) + static_cast<size_t>(k0 + sg) * kv_words_row + w;
+#pragma unroll
+                    for (uint32_t half_it = 0u; half_it < 2u; ++half_it) {
+                        const uint32_t jt0 = half_it * 16u + sg;
+                        const uint2 v0 = __ldg(&kc2[base_u2]);
+                        const uint2 v1 = __ldg(&kc2[base_u2 + u2_stride4]);
+                        const uint2 v2 = __ldg(&kc2[base_u2 + 2u * u2_stride4]);
+                        const uint2 v3 = __ldg(&kc2[base_u2 + 3u * u2_stride4]);
+                        reinterpret_cast<uint2*>(&sKV[jt0][d])[0] = v0;
+                        reinterpret_cast<uint2*>(&sKV[jt0 + 4u][d])[0] = v1;
+                        reinterpret_cast<uint2*>(&sKV[jt0 + 8u][d])[0] = v2;
+                        reinterpret_cast<uint2*>(&sKV[jt0 + 12u][d])[0] = v3;
+                        base_u2 += 4u * u2_stride4;
+                    }
+                } else {
+                    for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
+                        const uint32_t jt = idx >> 5u;
+                        const uint32_t w = idx & 31u;
+                        const uint32_t d = w << 2u;
+                        if (jt < tile_len) {
+                            const size_t p_row = static_cast<size_t>(k0 + jt);
+                            const size_t u2_off = (layer_kv_base + p_row * kv_width) >> 2u;
+                            reinterpret_cast<uint2*>(&sKV[jt][d])[0] = __ldg(&kc2[u2_off + w]);
+                        } else {
+                            reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(0u, 0u);
+                        }
                     }
                 }
             } else {
@@ -371,39 +482,93 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
             }
             __syncthreads();
 
-            // Cooperative load V[k0..k0+32] -> sKV[32][136] (explicitly zero padded rows).
+            // Cooperative load V[k0..k0+32] -> sKV[32][136] (2x4 lookahead on full tiles).
             if (fast_q8_128) {
                 const int* vc32 = reinterpret_cast<const int*>(v_cache);
-                for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
-                    const uint32_t jt = idx >> 5u;
-                    const uint32_t w = idx & 31u;
-                    const uint32_t d = w << 2u;
-                    if (jt < tile_len) {
-                        const uint32_t g_grp = w >> 3u;
-                        const size_t p_row = static_cast<size_t>(k0 + jt);
-                        const size_t w_off = (layer_kv_base + p_row * kv_width) >> 2u;
-                        const size_t s_off = layer_s_base + p_row * n_kv_heads * 4u + g_grp;
-                        const float4 vv = unpack_i8x4_scaled(__ldg(&vc32[w_off + w]), __ldg(&v_scales[s_off]));
-                        reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(
-                            acme_pack_f16x2(vv.x, vv.y),
-                            acme_pack_f16x2(vv.z, vv.w)
-                        );
-                    } else {
-                        reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(0u, 0u);
+                if (tile_len == 32u) {
+                    const uint32_t w = lx;
+                    const uint32_t d = lx << 2u;
+                    const uint32_t g_grp = lx >> 3u;
+                    const size_t kv_words_row = static_cast<size_t>(kv_width) >> 2u;
+                    const size_t w_stride4 = kv_words_row * 4u;
+                    const size_t s_stride4 = static_cast<size_t>(n_kv_heads) * 16u;
+                    size_t base_w = (layer_kv_base >> 2u) + static_cast<size_t>(k0 + sg) * kv_words_row + w;
+                    size_t base_s = layer_s_base + static_cast<size_t>(k0 + sg) * (static_cast<size_t>(n_kv_heads) * 4u) + g_grp;
+#pragma unroll
+                    for (uint32_t half_it = 0u; half_it < 2u; ++half_it) {
+                        const uint32_t jt0 = half_it * 16u + sg;
+                        const int v0i = __ldg(&vc32[base_w]);
+                        const int v1i = __ldg(&vc32[base_w + w_stride4]);
+                        const int v2i = __ldg(&vc32[base_w + 2u * w_stride4]);
+                        const int v3i = __ldg(&vc32[base_w + 3u * w_stride4]);
+                        const float s0 = __ldg(&v_scales[base_s]);
+                        const float s1 = __ldg(&v_scales[base_s + s_stride4]);
+                        const float s2 = __ldg(&v_scales[base_s + 2u * s_stride4]);
+                        const float s3 = __ldg(&v_scales[base_s + 3u * s_stride4]);
+                        const float4 vv0 = unpack_i8x4_scaled(v0i, s0);
+                        const float4 vv1 = unpack_i8x4_scaled(v1i, s1);
+                        const float4 vv2 = unpack_i8x4_scaled(v2i, s2);
+                        const float4 vv3 = unpack_i8x4_scaled(v3i, s3);
+                        reinterpret_cast<uint2*>(&sKV[jt0][d])[0] = make_uint2(acme_pack_f16x2(vv0.x, vv0.y), acme_pack_f16x2(vv0.z, vv0.w));
+                        reinterpret_cast<uint2*>(&sKV[jt0 + 4u][d])[0] = make_uint2(acme_pack_f16x2(vv1.x, vv1.y), acme_pack_f16x2(vv1.z, vv1.w));
+                        reinterpret_cast<uint2*>(&sKV[jt0 + 8u][d])[0] = make_uint2(acme_pack_f16x2(vv2.x, vv2.y), acme_pack_f16x2(vv2.z, vv2.w));
+                        reinterpret_cast<uint2*>(&sKV[jt0 + 12u][d])[0] = make_uint2(acme_pack_f16x2(vv3.x, vv3.y), acme_pack_f16x2(vv3.z, vv3.w));
+                        base_w += 4u * w_stride4;
+                        base_s += 4u * s_stride4;
+                    }
+                } else {
+                    for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
+                        const uint32_t jt = idx >> 5u;
+                        const uint32_t w = idx & 31u;
+                        const uint32_t d = w << 2u;
+                        if (jt < tile_len) {
+                            const uint32_t g_grp = w >> 3u;
+                            const size_t p_row = static_cast<size_t>(k0 + jt);
+                            const size_t w_off = (layer_kv_base + p_row * kv_width) >> 2u;
+                            const size_t s_off = layer_s_base + p_row * n_kv_heads * 4u + g_grp;
+                            const float4 vv = unpack_i8x4_scaled(__ldg(&vc32[w_off + w]), __ldg(&v_scales[s_off]));
+                            reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(
+                                acme_pack_f16x2(vv.x, vv.y),
+                                acme_pack_f16x2(vv.z, vv.w)
+                            );
+                        } else {
+                            reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(0u, 0u);
+                        }
                     }
                 }
             } else if (fast_f16_128) {
                 const uint2* vc2 = reinterpret_cast<const uint2*>(v_cache);
-                for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
-                    const uint32_t jt = idx >> 5u;
-                    const uint32_t w = idx & 31u;
-                    const uint32_t d = w << 2u;
-                    if (jt < tile_len) {
-                        const size_t p_row = static_cast<size_t>(k0 + jt);
-                        const size_t u2_off = (layer_kv_base + p_row * kv_width) >> 2u;
-                        reinterpret_cast<uint2*>(&sKV[jt][d])[0] = __ldg(&vc2[u2_off + w]);
-                    } else {
-                        reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(0u, 0u);
+                if (tile_len == 32u) {
+                    const uint32_t w = lx;
+                    const uint32_t d = lx << 2u;
+                    const size_t kv_words_row = static_cast<size_t>(kv_width) >> 2u;
+                    const size_t u2_stride4 = kv_words_row * 4u;
+                    size_t base_u2 = (layer_kv_base >> 2u) + static_cast<size_t>(k0 + sg) * kv_words_row + w;
+#pragma unroll
+                    for (uint32_t half_it = 0u; half_it < 2u; ++half_it) {
+                        const uint32_t jt0 = half_it * 16u + sg;
+                        const uint2 v0 = __ldg(&vc2[base_u2]);
+                        const uint2 v1 = __ldg(&vc2[base_u2 + u2_stride4]);
+                        const uint2 v2 = __ldg(&vc2[base_u2 + 2u * u2_stride4]);
+                        const uint2 v3 = __ldg(&vc2[base_u2 + 3u * u2_stride4]);
+                        reinterpret_cast<uint2*>(&sKV[jt0][d])[0] = v0;
+                        reinterpret_cast<uint2*>(&sKV[jt0 + 4u][d])[0] = v1;
+                        reinterpret_cast<uint2*>(&sKV[jt0 + 8u][d])[0] = v2;
+                        reinterpret_cast<uint2*>(&sKV[jt0 + 12u][d])[0] = v3;
+                        base_u2 += 4u * u2_stride4;
+                    }
+                } else {
+                    for (uint32_t idx = tid; idx < 32u * 32u; idx += 128u) {
+                        const uint32_t jt = idx >> 5u;
+                        const uint32_t w = idx & 31u;
+                        const uint32_t d = w << 2u;
+                        if (jt < tile_len) {
+                            const size_t p_row = static_cast<size_t>(k0 + jt);
+                            const size_t u2_off = (layer_kv_base + p_row * kv_width) >> 2u;
+                            reinterpret_cast<uint2*>(&sKV[jt][d])[0] = __ldg(&vc2[u2_off + w]);
+                        } else {
+                            reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(0u, 0u);
+                        }
                     }
                 }
             } else {
@@ -471,23 +636,72 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
             float* sTile = &sWork[sg].sS[0][0];
             const uint32_t base_idx = r_local * 20u + c_half * 8u;
             const float inv_l = (row_valid && l_row > 0.0f) ? (1.0f / l_row) : 0.0f;
-            float* oh_row = out + static_cast<size_t>(my_t) * q_width + qh * head_dim + c_half * 8u;
-            for (uint32_t td = 0u; td < n_d_tiles; ++td) {
-                wmma::store_matrix_sync(sTile, accO[td], 20u, wmma::mem_row_major);
-                __syncwarp();
-                if (row_valid) {
-                    const float4* st4 = reinterpret_cast<const float4*>(&sTile[base_idx]);
-                    const float4 a0 = st4[0];
-                    const float4 a1 = st4[1];
-                    float4* dst4 = reinterpret_cast<float4*>(oh_row + td * 16u);
-                    dst4[0] = make_float4(a0.x * inv_l, a0.y * inv_l, a0.z * inv_l, a0.w * inv_l);
-                    dst4[1] = make_float4(a1.x * inv_l, a1.y * inv_l, a1.z * inv_l, a1.w * inv_l);
+            if (OUT_F16) {
+                uint16_t* oh_row = reinterpret_cast<uint16_t*>(out) + static_cast<size_t>(my_t) * q_width + qh * head_dim + c_half * 8u;
+                for (uint32_t td = 0u; td < n_d_tiles; ++td) {
+                    wmma::store_matrix_sync(sTile, accO[td], 20u, wmma::mem_row_major);
+                    __syncwarp();
+                    if (row_valid) {
+                        const float4* st4 = reinterpret_cast<const float4*>(&sTile[base_idx]);
+                        const float4 a0 = st4[0];
+                        const float4 a1 = st4[1];
+                        uint2* dst2 = reinterpret_cast<uint2*>(oh_row + td * 16u);
+                        dst2[0] = make_uint2(
+                            acme_pack_f16x2(a0.x * inv_l, a0.y * inv_l),
+                            acme_pack_f16x2(a0.z * inv_l, a0.w * inv_l)
+                        );
+                        dst2[1] = make_uint2(
+                            acme_pack_f16x2(a1.x * inv_l, a1.y * inv_l),
+                            acme_pack_f16x2(a1.z * inv_l, a1.w * inv_l)
+                        );
+                    }
+                    __syncwarp();
                 }
-                __syncwarp();
+            } else {
+                float* oh_row = reinterpret_cast<float*>(out) + static_cast<size_t>(my_t) * q_width + qh * head_dim + c_half * 8u;
+                for (uint32_t td = 0u; td < n_d_tiles; ++td) {
+                    wmma::store_matrix_sync(sTile, accO[td], 20u, wmma::mem_row_major);
+                    __syncwarp();
+                    if (row_valid) {
+                        const float4* st4 = reinterpret_cast<const float4*>(&sTile[base_idx]);
+                        const float4 a0 = st4[0];
+                        const float4 a1 = st4[1];
+                        float4* dst4 = reinterpret_cast<float4*>(oh_row + td * 16u);
+                        dst4[0] = make_float4(a0.x * inv_l, a0.y * inv_l, a0.z * inv_l, a0.w * inv_l);
+                        dst4[1] = make_float4(a1.x * inv_l, a1.y * inv_l, a1.z * inv_l, a1.w * inv_l);
+                    }
+                    __syncwarp();
+                }
             }
         }
         __syncthreads();
     }
+}
+
+// Direct FP16-output WMMA FlashAttention-2 prefill (head_dim == 64 or 128, blockDim = (32, 4, 1)).
+extern "C" __global__ __launch_bounds__(128, 3) void acme_flash_attn_prefill_f16(
+    const uint8_t* q,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const float* k_scales,
+    const float* v_scales,
+    uint16_t* out,
+    uint32_t layer,
+    uint32_t n_ctx,
+    uint32_t n_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t kv_type,
+    uint32_t q8_group_size,
+    uint32_t start_pos,
+    uint32_t batch,
+    float scale,
+    uint32_t q_is_f16
+) {
+    flash_attn_prefill_wmma<true>(
+        q, k_cache, v_cache, k_scales, v_scales, out,
+        layer, n_ctx, n_heads, n_kv_heads, head_dim, kv_type, q8_group_size, start_pos, batch, scale, q_is_f16
+    );
 }
 
 // Tiled GQA FlashAttention-2 prefill (head_dim <= 128).
@@ -511,9 +725,9 @@ extern "C" __global__ void acme_flash_attn_prefill(
     float scale
 ) {
     if ((head_dim == 128u || head_dim == 64u) && blockDim.x == 32u && blockDim.y == 4u) {
-        flash_attn_prefill_wmma(
+        flash_attn_prefill_wmma<false>(
             q, k_cache, v_cache, k_scales, v_scales, out,
-            layer, n_ctx, n_heads, n_kv_heads, head_dim, kv_type, q8_group_size, start_pos, batch, scale
+            layer, n_ctx, n_heads, n_kv_heads, head_dim, kv_type, q8_group_size, start_pos, batch, scale, 0u
         );
         return;
     }

@@ -153,6 +153,7 @@ pub struct CudaSession {
     has_output_head: bool,
     baseline_allocs: usize,
     graphs_enabled: bool,
+    fp16_inter_enabled: bool,
 
     token_embd: CudaMatrix,
     layers: Vec<CudaLayerWeights>,
@@ -274,6 +275,9 @@ impl CudaSession {
 
         let prefill_mode = CudaPrefillMode::from_env();
         let splitk_enabled = std::env::var("ACME_CUDA_SPLITK")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+        let fp16_inter_enabled = std::env::var("ACME_CUDA_FP16_INTER")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
 
@@ -436,23 +440,38 @@ impl CudaSession {
         {
             if let Some(lw0) = layers.first() {
                 if batch_cap >= 64 {
-                    let mut shapes: Vec<(usize, usize, u64)> = vec![
-                        (lw0.attn_q.out_dim, lw0.attn_q.in_dim, q_buf.ptr()),
-                        (lw0.attn_k.out_dim, lw0.attn_k.in_dim, k_buf.ptr()),
-                        (lw0.attn_v.out_dim, lw0.attn_v.in_dim, v_buf.ptr()),
-                        (lw0.attn_out.out_dim, lw0.attn_out.in_dim, x_buf.ptr()),
-                        (lw0.ffn_gate.out_dim, lw0.ffn_gate.in_dim, gate_buf.ptr()),
-                        (lw0.ffn_up.out_dim, lw0.ffn_up.in_dim, up_buf.ptr()),
-                        (lw0.ffn_down.out_dim, lw0.ffn_down.in_dim, x_buf.ptr()),
+                    let mut shapes: Vec<(usize, usize, u64, bool)> = vec![
+                        (lw0.attn_q.out_dim, lw0.attn_q.in_dim, q_buf.ptr(), false),
+                        (lw0.attn_k.out_dim, lw0.attn_k.in_dim, k_buf.ptr(), false),
+                        (lw0.attn_v.out_dim, lw0.attn_v.in_dim, v_buf.ptr(), false),
+                        (
+                            lw0.attn_out.out_dim,
+                            lw0.attn_out.in_dim,
+                            x_buf.ptr(),
+                            false,
+                        ),
+                        (
+                            lw0.ffn_gate.out_dim,
+                            lw0.ffn_gate.in_dim,
+                            gate_buf.ptr(),
+                            false,
+                        ),
+                        (lw0.ffn_up.out_dim, lw0.ffn_up.in_dim, up_buf.ptr(), false),
+                        (
+                            lw0.ffn_down.out_dim,
+                            lw0.ffn_down.in_dim,
+                            x_buf.ptr(),
+                            false,
+                        ),
                     ];
                     if let Some(ref f_buf) = fused_gemm_buf {
                         let qkv_n = q_w + 2 * kv_w;
                         if d > 0 && qkv_n * d * 2 <= W_F16_SCRATCH_BYTES {
-                            shapes.push((qkv_n, d, f_buf.ptr()));
+                            shapes.push((qkv_n, d, f_buf.ptr(), fp16_inter_enabled));
                         }
                         let gu_n = 2 * ffn;
                         if d > 0 && gu_n * d * 2 <= W_F16_SCRATCH_BYTES {
-                            shapes.push((gu_n, d, f_buf.ptr()));
+                            shapes.push((gu_n, d, f_buf.ptr(), fp16_inter_enabled));
                         }
                     }
                     let mut warm_ms: Vec<usize> = Vec::with_capacity(2);
@@ -461,25 +480,39 @@ impl CudaSession {
                             warm_ms.push(cand);
                         }
                     }
-                    let mut seen: Vec<(usize, usize)> = Vec::with_capacity(shapes.len());
-                    for (n, k, out_ptr) in shapes {
-                        if seen.contains(&(n, k)) || k == 0 || n == 0 {
+                    let mut seen: Vec<(usize, usize, bool)> = Vec::with_capacity(shapes.len());
+                    for (n, k, out_ptr, out_f16) in shapes {
+                        if seen.contains(&(n, k, out_f16)) || k == 0 || n == 0 {
                             continue;
                         }
-                        seen.push((n, k));
+                        seen.push((n, k, out_f16));
                         let n_tile = n.min((W_F16_SCRATCH_BYTES / (k * 2).max(1)).max(1));
                         for &m_warm in &warm_ms {
-                            cublas.gemm_f16_nt_to_f32(
-                                &stream,
-                                m_warm,
-                                n_tile,
-                                k,
-                                x_f16.ptr(),
-                                w_f16.ptr(),
-                                out_ptr,
-                                1.0,
-                                0.0,
-                            )?;
+                            if out_f16 {
+                                cublas.gemm_f16_nt_to_f16(
+                                    &stream,
+                                    m_warm,
+                                    n_tile,
+                                    k,
+                                    x_f16.ptr(),
+                                    w_f16.ptr(),
+                                    out_ptr,
+                                    1.0,
+                                    0.0,
+                                )?;
+                            } else {
+                                cublas.gemm_f16_nt_to_f32(
+                                    &stream,
+                                    m_warm,
+                                    n_tile,
+                                    k,
+                                    x_f16.ptr(),
+                                    w_f16.ptr(),
+                                    out_ptr,
+                                    1.0,
+                                    0.0,
+                                )?;
+                            }
                         }
                     }
                     stream.sync()?;
@@ -519,6 +552,7 @@ impl CudaSession {
             has_output_head: upload_output,
             baseline_allocs,
             graphs_enabled,
+            fp16_inter_enabled,
             token_embd,
             layers,
             kvbits_layers,
@@ -1066,7 +1100,11 @@ impl CudaSession {
             } else {
                 mat.in_dim as u32
             };
-            let block_x = if is_kquant && n_work <= 128 { 128 } else { 256 };
+            let block_x = if is_kquant && (n_work <= 128 || n_work.is_multiple_of(128)) {
+                128
+            } else {
+                256
+            };
             let gx = n_work.div_ceil(block_x).max(1);
             let mut r0 = 0usize;
             while r0 < mat.out_dim {
@@ -1167,7 +1205,11 @@ impl CudaSession {
             } else {
                 mat.in_dim as u32
             };
-            let block_x = if is_kquant && n_work <= 128 { 128 } else { 256 };
+            let block_x = if is_kquant && (n_work <= 128 || n_work.is_multiple_of(128)) {
+                128
+            } else {
+                256
+            };
             let gx = n_work.div_ceil(block_x).max(1);
             // SAFETY: Args match `acme_dequant_f16_*`.
             unsafe {
@@ -1284,6 +1326,14 @@ impl CudaSession {
             && lw.attn_k.out_dim == kv_w
             && lw.attn_v.out_dim == kv_w;
 
+        let use_fa_f16 = use_cublas_prefill
+            && self.fp16_inter_enabled
+            && self.kv.kv_type != KvType::KvBits
+            && matches!(self.cfg.head_dim, 64 | 128)
+            && self.x_f16_buf.is_some();
+        let mut q_written_f16 = false;
+        let mut attn_emitted_f16 = false;
+
         if fused_qkv_ok {
             let cublas = self.cublas.as_ref().unwrap();
             let x_f16_buf = self.x_f16_buf.as_ref().unwrap();
@@ -1293,81 +1343,163 @@ impl CudaSession {
             self.launch_dequant_mat_to_f16(&lw.attn_q, w_f16_scratch, 0)?;
             self.launch_dequant_mat_to_f16(&lw.attn_k, w_f16_scratch, q_w * d * 2)?;
             self.launch_dequant_mat_to_f16(&lw.attn_v, w_f16_scratch, (q_w + kv_w) * d * 2)?;
-            cublas.gemm_f16_nt_to_f32(
-                &self.stream,
-                batch,
-                q_w + 2 * kv_w,
-                d,
-                x_f16_buf.ptr(),
-                w_f16_scratch.ptr(),
-                fused_buf.ptr(),
-                1.0,
-                0.0,
-            )?;
-            let mut qkv_p = fused_buf.ptr();
-            let mut q_p = self.q_buf.ptr();
-            let mut qn_p = lw.attn_q_norm.as_ref().map_or(0, CudaBuffer::ptr);
-            let mut kn_p = lw.attn_k_norm.as_ref().map_or(0, CudaBuffer::ptr);
-            let mut kc_p = self.kv.k_buf.ptr();
-            let mut vc_p = self.kv.v_buf.ptr();
-            let mut ks_p = self.kv.k_scales.ptr();
-            let mut vs_p = self.kv.v_scales.ptr();
-            let mut sp_u = start_pos as u32;
-            let mut layer_u = layer as u32;
-            let mut n_ctx_u = self.kv.n_ctx as u32;
-            let mut nh_u = self.cfg.n_heads as u32;
-            let mut nkvh_u = self.cfg.n_kv_heads as u32;
-            let mut hd_u = self.cfg.head_dim as u32;
-            let mut rdim_u = self.cfg.rope_dim as u32;
-            let mut ilv_u = u32::from(self.rope_layout == RopeLayout::Interleaved);
-            let mut has_qkn = u32::from(lw.attn_q_norm.is_some() && lw.attn_k_norm.is_some());
-            let mut kv_ty_u = kv_ty;
-            let mut grp_u = self.kv.q8_group_size as u32;
-            let mut b_u = batch as u32;
-            let mut theta = self.cfg.rope_theta;
-            let mut eps = self.cfg.rms_eps;
-            let mut inv_freq_p = self.rope_inv_freq.ptr();
-            let mut params: [*mut c_void; 23] = [
-                &mut qkv_p as *mut _ as *mut c_void,
-                &mut q_p as *mut _ as *mut c_void,
-                &mut qn_p as *mut _ as *mut c_void,
-                &mut kn_p as *mut _ as *mut c_void,
-                &mut kc_p as *mut _ as *mut c_void,
-                &mut vc_p as *mut _ as *mut c_void,
-                &mut ks_p as *mut _ as *mut c_void,
-                &mut vs_p as *mut _ as *mut c_void,
-                &mut sp_u as *mut _ as *mut c_void,
-                &mut layer_u as *mut _ as *mut c_void,
-                &mut n_ctx_u as *mut _ as *mut c_void,
-                &mut nh_u as *mut _ as *mut c_void,
-                &mut nkvh_u as *mut _ as *mut c_void,
-                &mut hd_u as *mut _ as *mut c_void,
-                &mut rdim_u as *mut _ as *mut c_void,
-                &mut ilv_u as *mut _ as *mut c_void,
-                &mut has_qkn as *mut _ as *mut c_void,
-                &mut kv_ty_u as *mut _ as *mut c_void,
-                &mut grp_u as *mut _ as *mut c_void,
-                &mut b_u as *mut _ as *mut c_void,
-                &mut theta as *mut _ as *mut c_void,
-                &mut eps as *mut _ as *mut c_void,
-                &mut inv_freq_p as *mut _ as *mut c_void,
-            ];
-            // SAFETY: Args match `acme_qk_norm_rope_kv_append_packed`.
-            unsafe {
-                launch_kernel(
+            if self.fp16_inter_enabled {
+                cublas.gemm_f16_nt_to_f16(
                     &self.stream,
-                    self.mods.qk_norm_rope_kv_append_packed,
-                    (
-                        ((self.cfg.n_heads + self.cfg.n_kv_heads) as u32)
-                            .div_ceil(4)
-                            .max(1),
-                        batch as u32,
-                        1,
-                    ),
-                    (32, 4, 1),
-                    &mut params,
-                    "acme_qk_norm_rope_kv_append_packed",
+                    batch,
+                    q_w + 2 * kv_w,
+                    d,
+                    x_f16_buf.ptr(),
+                    w_f16_scratch.ptr(),
+                    fused_buf.ptr(),
+                    1.0,
+                    0.0,
                 )?;
+                let mut qkv_p = fused_buf.ptr();
+                let mut q_p = self.q_buf.ptr();
+                let mut qn_p = lw.attn_q_norm.as_ref().map_or(0, CudaBuffer::ptr);
+                let mut kn_p = lw.attn_k_norm.as_ref().map_or(0, CudaBuffer::ptr);
+                let mut kc_p = self.kv.k_buf.ptr();
+                let mut vc_p = self.kv.v_buf.ptr();
+                let mut ks_p = self.kv.k_scales.ptr();
+                let mut vs_p = self.kv.v_scales.ptr();
+                let mut sp_u = start_pos as u32;
+                let mut layer_u = layer as u32;
+                let mut n_ctx_u = self.kv.n_ctx as u32;
+                let mut nh_u = self.cfg.n_heads as u32;
+                let mut nkvh_u = self.cfg.n_kv_heads as u32;
+                let mut hd_u = self.cfg.head_dim as u32;
+                let mut rdim_u = self.cfg.rope_dim as u32;
+                let mut ilv_u = u32::from(self.rope_layout == RopeLayout::Interleaved);
+                let mut has_qkn = u32::from(lw.attn_q_norm.is_some() && lw.attn_k_norm.is_some());
+                let mut kv_ty_u = kv_ty;
+                let mut grp_u = self.kv.q8_group_size as u32;
+                let mut b_u = batch as u32;
+                let mut theta = self.cfg.rope_theta;
+                let mut eps = self.cfg.rms_eps;
+                let mut inv_freq_p = self.rope_inv_freq.ptr();
+                let mut out_q_f16 = u32::from(use_fa_f16);
+                let mut params: [*mut c_void; 24] = [
+                    &mut qkv_p as *mut _ as *mut c_void,
+                    &mut q_p as *mut _ as *mut c_void,
+                    &mut qn_p as *mut _ as *mut c_void,
+                    &mut kn_p as *mut _ as *mut c_void,
+                    &mut kc_p as *mut _ as *mut c_void,
+                    &mut vc_p as *mut _ as *mut c_void,
+                    &mut ks_p as *mut _ as *mut c_void,
+                    &mut vs_p as *mut _ as *mut c_void,
+                    &mut sp_u as *mut _ as *mut c_void,
+                    &mut layer_u as *mut _ as *mut c_void,
+                    &mut n_ctx_u as *mut _ as *mut c_void,
+                    &mut nh_u as *mut _ as *mut c_void,
+                    &mut nkvh_u as *mut _ as *mut c_void,
+                    &mut hd_u as *mut _ as *mut c_void,
+                    &mut rdim_u as *mut _ as *mut c_void,
+                    &mut ilv_u as *mut _ as *mut c_void,
+                    &mut has_qkn as *mut _ as *mut c_void,
+                    &mut kv_ty_u as *mut _ as *mut c_void,
+                    &mut grp_u as *mut _ as *mut c_void,
+                    &mut b_u as *mut _ as *mut c_void,
+                    &mut theta as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut inv_freq_p as *mut _ as *mut c_void,
+                    &mut out_q_f16 as *mut _ as *mut c_void,
+                ];
+                // SAFETY: Args match `acme_qk_norm_rope_kv_append_packed_f16`.
+                unsafe {
+                    launch_kernel(
+                        &self.stream,
+                        self.mods.qk_norm_rope_kv_append_packed_f16,
+                        (
+                            ((self.cfg.n_heads + self.cfg.n_kv_heads) as u32)
+                                .div_ceil(4)
+                                .max(1),
+                            batch as u32,
+                            1,
+                        ),
+                        (32, 4, 1),
+                        &mut params,
+                        "acme_qk_norm_rope_kv_append_packed_f16",
+                    )?;
+                }
+                q_written_f16 = use_fa_f16;
+            } else {
+                cublas.gemm_f16_nt_to_f32(
+                    &self.stream,
+                    batch,
+                    q_w + 2 * kv_w,
+                    d,
+                    x_f16_buf.ptr(),
+                    w_f16_scratch.ptr(),
+                    fused_buf.ptr(),
+                    1.0,
+                    0.0,
+                )?;
+                let mut qkv_p = fused_buf.ptr();
+                let mut q_p = self.q_buf.ptr();
+                let mut qn_p = lw.attn_q_norm.as_ref().map_or(0, CudaBuffer::ptr);
+                let mut kn_p = lw.attn_k_norm.as_ref().map_or(0, CudaBuffer::ptr);
+                let mut kc_p = self.kv.k_buf.ptr();
+                let mut vc_p = self.kv.v_buf.ptr();
+                let mut ks_p = self.kv.k_scales.ptr();
+                let mut vs_p = self.kv.v_scales.ptr();
+                let mut sp_u = start_pos as u32;
+                let mut layer_u = layer as u32;
+                let mut n_ctx_u = self.kv.n_ctx as u32;
+                let mut nh_u = self.cfg.n_heads as u32;
+                let mut nkvh_u = self.cfg.n_kv_heads as u32;
+                let mut hd_u = self.cfg.head_dim as u32;
+                let mut rdim_u = self.cfg.rope_dim as u32;
+                let mut ilv_u = u32::from(self.rope_layout == RopeLayout::Interleaved);
+                let mut has_qkn = u32::from(lw.attn_q_norm.is_some() && lw.attn_k_norm.is_some());
+                let mut kv_ty_u = kv_ty;
+                let mut grp_u = self.kv.q8_group_size as u32;
+                let mut b_u = batch as u32;
+                let mut theta = self.cfg.rope_theta;
+                let mut eps = self.cfg.rms_eps;
+                let mut inv_freq_p = self.rope_inv_freq.ptr();
+                let mut params: [*mut c_void; 23] = [
+                    &mut qkv_p as *mut _ as *mut c_void,
+                    &mut q_p as *mut _ as *mut c_void,
+                    &mut qn_p as *mut _ as *mut c_void,
+                    &mut kn_p as *mut _ as *mut c_void,
+                    &mut kc_p as *mut _ as *mut c_void,
+                    &mut vc_p as *mut _ as *mut c_void,
+                    &mut ks_p as *mut _ as *mut c_void,
+                    &mut vs_p as *mut _ as *mut c_void,
+                    &mut sp_u as *mut _ as *mut c_void,
+                    &mut layer_u as *mut _ as *mut c_void,
+                    &mut n_ctx_u as *mut _ as *mut c_void,
+                    &mut nh_u as *mut _ as *mut c_void,
+                    &mut nkvh_u as *mut _ as *mut c_void,
+                    &mut hd_u as *mut _ as *mut c_void,
+                    &mut rdim_u as *mut _ as *mut c_void,
+                    &mut ilv_u as *mut _ as *mut c_void,
+                    &mut has_qkn as *mut _ as *mut c_void,
+                    &mut kv_ty_u as *mut _ as *mut c_void,
+                    &mut grp_u as *mut _ as *mut c_void,
+                    &mut b_u as *mut _ as *mut c_void,
+                    &mut theta as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut inv_freq_p as *mut _ as *mut c_void,
+                ];
+                // SAFETY: Args match `acme_qk_norm_rope_kv_append_packed`.
+                unsafe {
+                    launch_kernel(
+                        &self.stream,
+                        self.mods.qk_norm_rope_kv_append_packed,
+                        (
+                            ((self.cfg.n_heads + self.cfg.n_kv_heads) as u32)
+                                .div_ceil(4)
+                                .max(1),
+                            batch as u32,
+                            1,
+                        ),
+                        (32, 4, 1),
+                        &mut params,
+                        "acme_qk_norm_rope_kv_append_packed",
+                    )?;
+                }
             }
         } else {
             if use_cublas_prefill {
@@ -1878,6 +2010,57 @@ impl CudaSession {
                     "acme_flash_attn_decode",
                 )?;
             }
+        } else if use_fa_f16 {
+            let x_f16_buf = self.x_f16_buf.as_ref().unwrap();
+            let mut q_p = self.q_buf.ptr();
+            let mut kc_p = self.kv.k_buf.ptr();
+            let mut vc_p = self.kv.v_buf.ptr();
+            let mut ks_p = self.kv.k_scales.ptr();
+            let mut vs_p = self.kv.v_scales.ptr();
+            let mut out_p = x_f16_buf.ptr();
+            let mut layer_u = layer as u32;
+            let mut n_ctx_u = self.kv.n_ctx as u32;
+            let mut nh_u = self.cfg.n_heads as u32;
+            let mut nkvh_u = self.cfg.n_kv_heads as u32;
+            let mut hd_u = self.cfg.head_dim as u32;
+            let mut kv_ty_u = kv_ty;
+            let mut grp_u = self.kv.q8_group_size as u32;
+            let mut sp_u = start_pos as u32;
+            let mut b_u = batch as u32;
+            let mut sc = scale;
+            let mut q_f16_u = u32::from(q_written_f16);
+            let mut params: [*mut c_void; 17] = [
+                &mut q_p as *mut _ as *mut c_void,
+                &mut kc_p as *mut _ as *mut c_void,
+                &mut vc_p as *mut _ as *mut c_void,
+                &mut ks_p as *mut _ as *mut c_void,
+                &mut vs_p as *mut _ as *mut c_void,
+                &mut out_p as *mut _ as *mut c_void,
+                &mut layer_u as *mut _ as *mut c_void,
+                &mut n_ctx_u as *mut _ as *mut c_void,
+                &mut nh_u as *mut _ as *mut c_void,
+                &mut nkvh_u as *mut _ as *mut c_void,
+                &mut hd_u as *mut _ as *mut c_void,
+                &mut kv_ty_u as *mut _ as *mut c_void,
+                &mut grp_u as *mut _ as *mut c_void,
+                &mut sp_u as *mut _ as *mut c_void,
+                &mut b_u as *mut _ as *mut c_void,
+                &mut sc as *mut _ as *mut c_void,
+                &mut q_f16_u as *mut _ as *mut c_void,
+            ];
+            let gy = (batch as u32).div_ceil(32).max(1);
+            // SAFETY: Args match `acme_flash_attn_prefill_f16`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.mods.flash_attn_prefill_f16,
+                    (self.cfg.n_kv_heads as u32, gy, 1),
+                    (32, 4, 1),
+                    &mut params,
+                    "acme_flash_attn_prefill_f16",
+                )?;
+            }
+            attn_emitted_f16 = true;
         } else {
             let mut q_p = self.q_buf.ptr();
             let mut kc_p = self.kv.k_buf.ptr();
@@ -1937,7 +2120,14 @@ impl CudaSession {
         {
             self.launch_quantize_q8_1(&self.attn_buf, batch * self.cfg.q_width())?;
         }
-        self.launch_linear(&lw.attn_out, &self.attn_buf, &self.x_buf, batch, true)?;
+        self.launch_linear_with_f16(
+            &lw.attn_out,
+            &self.attn_buf,
+            &self.x_buf,
+            batch,
+            true,
+            attn_emitted_f16,
+        )?;
 
         let post_attn = if trace_out.is_some() {
             let mut b = vec![0u8; d * 4];
@@ -1970,43 +2160,84 @@ impl CudaSession {
             self.launch_rmsnorm_f16(&self.x_buf, &lw.ffn_norm, x_f16_buf, batch)?;
             self.launch_dequant_mat_to_f16(&lw.ffn_gate, w_f16_scratch, 0)?;
             self.launch_dequant_mat_to_f16(&lw.ffn_up, w_f16_scratch, ffn * d * 2)?;
-            cublas.gemm_f16_nt_to_f32(
-                &self.stream,
-                batch,
-                2 * ffn,
-                d,
-                x_f16_buf.ptr(),
-                w_f16_scratch.ptr(),
-                fused_buf.ptr(),
-                1.0,
-                0.0,
-            )?;
-            let mut gu_p = fused_buf.ptr();
-            let mut a_p = x_f16_buf.ptr();
-            let mut ffn_u = ffn as u32;
-            let mut b_u = batch as u32;
-            let mut params: [*mut c_void; 4] = [
-                &mut gu_p as *mut _ as *mut c_void,
-                &mut a_p as *mut _ as *mut c_void,
-                &mut ffn_u as *mut _ as *mut c_void,
-                &mut b_u as *mut _ as *mut c_void,
-            ];
-            let n_threads = if ffn.is_multiple_of(4) {
-                (batch * (ffn >> 2)) as u32
-            } else {
-                (batch * ffn) as u32
-            };
-            let gx = n_threads.div_ceil(256).max(1);
-            // SAFETY: Args match `acme_swiglu_packed_f16`.
-            unsafe {
-                launch_kernel(
+            if self.fp16_inter_enabled {
+                cublas.gemm_f16_nt_to_f16(
                     &self.stream,
-                    self.mods.swiglu_packed_f16,
-                    (gx, 1, 1),
-                    (256, 1, 1),
-                    &mut params,
-                    "acme_swiglu_packed_f16",
+                    batch,
+                    2 * ffn,
+                    d,
+                    x_f16_buf.ptr(),
+                    w_f16_scratch.ptr(),
+                    fused_buf.ptr(),
+                    1.0,
+                    0.0,
                 )?;
+                let mut gu_p = fused_buf.ptr();
+                let mut a_p = x_f16_buf.ptr();
+                let mut ffn_u = ffn as u32;
+                let mut b_u = batch as u32;
+                let mut params: [*mut c_void; 4] = [
+                    &mut gu_p as *mut _ as *mut c_void,
+                    &mut a_p as *mut _ as *mut c_void,
+                    &mut ffn_u as *mut _ as *mut c_void,
+                    &mut b_u as *mut _ as *mut c_void,
+                ];
+                let n_threads = if ffn.is_multiple_of(4) {
+                    (batch * (ffn >> 2)) as u32
+                } else {
+                    (batch * ffn) as u32
+                };
+                let gx = n_threads.div_ceil(256).max(1);
+                // SAFETY: Args match `acme_swiglu_packed_f16_in`.
+                unsafe {
+                    launch_kernel(
+                        &self.stream,
+                        self.mods.swiglu_packed_f16_in,
+                        (gx, 1, 1),
+                        (256, 1, 1),
+                        &mut params,
+                        "acme_swiglu_packed_f16_in",
+                    )?;
+                }
+            } else {
+                cublas.gemm_f16_nt_to_f32(
+                    &self.stream,
+                    batch,
+                    2 * ffn,
+                    d,
+                    x_f16_buf.ptr(),
+                    w_f16_scratch.ptr(),
+                    fused_buf.ptr(),
+                    1.0,
+                    0.0,
+                )?;
+                let mut gu_p = fused_buf.ptr();
+                let mut a_p = x_f16_buf.ptr();
+                let mut ffn_u = ffn as u32;
+                let mut b_u = batch as u32;
+                let mut params: [*mut c_void; 4] = [
+                    &mut gu_p as *mut _ as *mut c_void,
+                    &mut a_p as *mut _ as *mut c_void,
+                    &mut ffn_u as *mut _ as *mut c_void,
+                    &mut b_u as *mut _ as *mut c_void,
+                ];
+                let n_threads = if ffn.is_multiple_of(4) {
+                    (batch * (ffn >> 2)) as u32
+                } else {
+                    (batch * ffn) as u32
+                };
+                let gx = n_threads.div_ceil(256).max(1);
+                // SAFETY: Args match `acme_swiglu_packed_f16`.
+                unsafe {
+                    launch_kernel(
+                        &self.stream,
+                        self.mods.swiglu_packed_f16,
+                        (gx, 1, 1),
+                        (256, 1, 1),
+                        &mut params,
+                        "acme_swiglu_packed_f16",
+                    )?;
+                }
             }
             self.launch_linear_with_f16(
                 &lw.ffn_down,

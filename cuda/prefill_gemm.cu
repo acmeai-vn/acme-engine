@@ -4,7 +4,7 @@
 // Row-slice dequantization kernels preparing FP16 scratch tiles for `cuBLASLt`
 // Tensor Core GEMMs (`CUBLAS_COMPUTE_32F`) when `ACME_CUDA_PREFILL_MODE=cublas`.
 
-extern "C" __global__ void acme_dequant_f16_q4_k(
+extern "C" __global__ __launch_bounds__(256, 4) void acme_dequant_f16_q4_k(
     const uint8_t* w,
     uint16_t* dst_f16,
     uint32_t in_dim,
@@ -58,7 +58,7 @@ extern "C" __global__ void acme_dequant_f16_q4_k(
     }
 }
 
-extern "C" __global__ void acme_dequant_f16_q6_k(
+extern "C" __global__ __launch_bounds__(256, 4) void acme_dequant_f16_q6_k(
     const uint8_t* w,
     uint16_t* dst_f16,
     uint32_t in_dim,

@@ -104,7 +104,7 @@ Ngoài lượng tử hóa cố định (`acme-engine quantize --type ...`), bộ
 | **`v0.9.1`** | Sidecar **EAGLE-3** 1 tầng (`LlamaForCausalLMEagle3` / `MMEG` v1), 3-layer Vulkan feature tap, HF converter & Colab trainer | `F16` **`35.8 tok/s`** (`+30%`); `Q4_K_M` `61.3%` accept (`K=8`) | Xong |
 | **`v0.9.2`** | **`VkEagleDraft`** chạy toàn bộ trên Vulkan (`Q8_0`/`Q4_0`), **GPU Verify Batch Argmax** (`B × 8 B`), **Auto-Bypass** (`K=0`) | Draft `10.3 →` **`1.63 ms/tok`** (`6.3×`); `Q4_K_M` `103.4`, `F16` **`77.4 tok/s`** (`2.94×`) | Xong |
 | **`v0.9.3`** | **Small-Batch `dp4a` Verify** (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, **`56` SPIR-V**) | `bench ngram` **`320.7 tok/s`** (`4.05×`), `EAGLE-3 Q4_K_M` **`131.1 tok/s`** (`1.53×`) | Xong |
-| **`v0.10.0`–`v0.10.7`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `60` kernel: WMMA FA2 không bank conflict tách union theo warp, gộp `QKV`/`Gate+Up` `cuBLASLt`, bảng `f64` RoPE precomputed, `rmsnorm_f16`/`swiglu_f16`, `Q6_K` 4-row/warp `lm_head`, Split-K-16 Flash-Decoding, WMMA MMQ, `KVBits` Split-K `dp4a`, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Colab T4 (`v0.10.7` đã xác minh): **`6/6` parity PASS (`2.33s`)**; `kv=q8: 12,951.6 / 263.0` (`+28.8%` pp / `+4.9%` `d=512`), `pp2048: 8,502.9 / 229.6` (`96.1%` pp / `+5.4%` `d=2048`), `ngram K=8: 425.5` (`1.70×`), `KVBits: 1,715.4 / 128.0`; `v0.10.5` không throttle `kv=f16: 12,613.8 / 264.3` | **Hiện tại** |
+| **`v0.10.0`–`v0.10.8`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `63` kernel: LPT WMMA FA2 không bank conflict với FP16 `Q`/`O` trực tiếp & 2×4 `sKV`, trung gian FP16 cho `QKV`/`Gate+Up` `cuBLASLt`, phần cứng `F2FP`, bảng `f64` RoPE precomputed, `rmsnorm_f16`/`swiglu_f16`, `Q6_K` 4-row/warp `lm_head`, Split-K-16 Flash-Decoding, WMMA MMQ, `KVBits` Split-K `dp4a`, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Colab T4 (`v0.10.7` đã xác minh): **`6/6` parity PASS (`2.33s`)**; `kv=q8: 12,951.6 / 263.0` (`+28.8%` pp / `+4.9%` `d=512`), `pp2048: 8,502.9 / 229.6` (`96.1%` pp / `+5.4%` `d=2048`), `ngram K=8: 425.5` (`1.70×`), `KVBits: 1,715.4 / 128.0`; `v0.10.5` không throttle `kv=f16: 12,613.8 / 264.3` | **Hiện tại** |
 
 ---
 
@@ -137,7 +137,7 @@ acme-engine/
 ├── build.rs               # Biên dịch .cu -> .fatbin + PTX đa kiến trúc khi bật gpu-cuda
 ├── Dockerfile             # multi-stage rust:1.89-slim -> debian:bookworm-slim (non-root)
 ├── .github/workflows/     # CI Linux & Windows (fmt, clippy, 0 proc-macro check, test, selftest)
-├── cuda/                  # 6 module .cu / 60 kernel: mmq_dp4a, prefill_gemm, flash_attn, kvbits_cuda, ops, eagle_cuda
+├── cuda/                  # 6 module .cu / 63 kernel: mmq_dp4a, prefill_gemm, flash_attn, kvbits_cuda, ops, eagle_cuda
 ├── notebooks/             # acme_engine_cuda_colab.ipynb (Colab T4/L4/A100 1-click)
 ├── scripts/               # build_cuda.sh
 ├── docs/                  # architecture(.vi).md, changelog(.vi).md, manual(.vi).md, specs/

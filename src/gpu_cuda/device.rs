@@ -520,7 +520,7 @@ impl Drop for CudaBuffer {
     }
 }
 
-type CublasAlgoKey = (usize, usize, usize);
+type CublasAlgoKey = (usize, usize, usize, i32);
 type CublasAlgoEntry = Option<(CublasLtMatmulAlgo, usize)>;
 
 /// Wrapper around `cuBLASLt` for FP16-input -> FP32-output Tensor Core GEMMs,
@@ -604,6 +604,46 @@ impl CudaCublasLt {
         alpha: f32,
         beta: f32,
     ) -> Result<()> {
+        self.gemm_f16_nt_typed(
+            stream, m, n, k, x_f16, w_f16, d_f32, alpha, beta, CUDA_R_32F,
+        )
+    }
+
+    /// Computes row-major `D[m, n] = alpha * X[m, k] * W[n, k]^T + beta * D[m, n]`
+    /// where `X`, `W`, and `D` are FP16 (`CUDA_R_16F`), using `CUBLAS_COMPUTE_32F`
+    /// Tensor Core accumulation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_f16_nt_to_f16(
+        &self,
+        stream: &CudaStream,
+        m: usize,
+        n: usize,
+        k: usize,
+        x_f16: CUdeviceptr,
+        w_f16: CUdeviceptr,
+        d_f16: CUdeviceptr,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        self.gemm_f16_nt_typed(
+            stream, m, n, k, x_f16, w_f16, d_f16, alpha, beta, CUDA_R_16F,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_f16_nt_typed(
+        &self,
+        stream: &CudaStream,
+        m: usize,
+        n: usize,
+        k: usize,
+        x_f16: CUdeviceptr,
+        w_f16: CUdeviceptr,
+        d_out: CUdeviceptr,
+        alpha: f32,
+        beta: f32,
+        out_dtype: i32,
+    ) -> Result<()> {
         self.ctx.make_current()?;
         let map = row_major_gemm_to_col_major(m, n, k);
         let mut a_desc: CublasLtMatrixLayout = ptr::null_mut();
@@ -629,7 +669,7 @@ impl CudaCublasLt {
             if let Err(e) = check_cublas(
                 cublasLtMatrixLayoutCreate(
                     &mut c_desc,
-                    CUDA_R_32F,
+                    out_dtype,
                     map.cm_m as u64,
                     map.cm_n as u64,
                     map.cm_ld as i64,
@@ -643,7 +683,7 @@ impl CudaCublasLt {
 
             let cached = {
                 let mut cache = self.algo_cache.borrow_mut();
-                if let Some(&entry) = cache.get(&(m, n, k)) {
+                if let Some(&entry) = cache.get(&(m, n, k, out_dtype)) {
                     entry
                 } else {
                     let mut heuristic = CublasLtMatmulHeuristicResult::default();
@@ -665,7 +705,7 @@ impl CudaCublasLt {
                     } else {
                         None
                     };
-                    cache.insert((m, n, k), entry);
+                    cache.insert((m, n, k, out_dtype), entry);
                     entry
                 }
             };
@@ -681,9 +721,9 @@ impl CudaCublasLt {
                         x_f16 as *const c_void,
                         b_desc,
                         &beta as *const f32 as *const c_void,
-                        d_f32 as *const c_void,
+                        d_out as *const c_void,
                         c_desc,
-                        d_f32 as *mut c_void,
+                        d_out as *mut c_void,
                         c_desc,
                         &algo,
                         self.workspace.ptr() as *mut c_void,
@@ -703,9 +743,9 @@ impl CudaCublasLt {
                         x_f16 as *const c_void,
                         b_desc,
                         &beta as *const f32 as *const c_void,
-                        d_f32 as *const c_void,
+                        d_out as *const c_void,
                         c_desc,
-                        d_f32 as *mut c_void,
+                        d_out as *mut c_void,
                         c_desc,
                         ptr::null(),
                         ptr::null_mut(),
@@ -758,10 +798,12 @@ pub struct CudaModules {
     pub quantize_q8_1: CUfunction,
     pub qk_norm_rope_kv_append: CUfunction,
     pub qk_norm_rope_kv_append_packed: CUfunction,
+    pub qk_norm_rope_kv_append_packed_f16: CUfunction,
     pub kv_shift_rope: CUfunction,
     pub swiglu: CUfunction,
     pub swiglu_f16: CUfunction,
     pub swiglu_packed_f16: CUfunction,
+    pub swiglu_packed_f16_in: CUfunction,
     pub add_inplace: CUfunction,
     pub f32_to_f16: CUfunction,
     pub argmax_topk_pass1: CUfunction,
@@ -810,6 +852,7 @@ pub struct CudaModules {
 
     // flash_attn.cu
     pub flash_attn_prefill: CUfunction,
+    pub flash_attn_prefill_f16: CUfunction,
     pub flash_attn_decode: CUfunction,
     pub flash_attn_decode_splitk_part: CUfunction,
     pub flash_attn_decode_splitk_reduce: CUfunction,
@@ -874,10 +917,15 @@ impl CudaModules {
             quantize_q8_1: get_fn(m_ops, "acme_quantize_q8_1")?,
             qk_norm_rope_kv_append: get_fn(m_ops, "acme_qk_norm_rope_kv_append")?,
             qk_norm_rope_kv_append_packed: get_fn(m_ops, "acme_qk_norm_rope_kv_append_packed")?,
+            qk_norm_rope_kv_append_packed_f16: get_fn(
+                m_ops,
+                "acme_qk_norm_rope_kv_append_packed_f16",
+            )?,
             kv_shift_rope: get_fn(m_ops, "acme_kv_shift_rope")?,
             swiglu: get_fn(m_ops, "acme_swiglu")?,
             swiglu_f16: get_fn(m_ops, "acme_swiglu_f16")?,
             swiglu_packed_f16: get_fn(m_ops, "acme_swiglu_packed_f16")?,
+            swiglu_packed_f16_in: get_fn(m_ops, "acme_swiglu_packed_f16_in")?,
             add_inplace: get_fn(m_ops, "acme_add_inplace")?,
             f32_to_f16: get_fn(m_ops, "acme_f32_to_f16")?,
             argmax_topk_pass1: get_fn(m_ops, "acme_argmax_topk_pass1")?,
@@ -923,6 +971,7 @@ impl CudaModules {
             mmq_prefill_f32: get_fn(m_pre, "acme_mmq_prefill_f32")?,
 
             flash_attn_prefill: get_fn(m_fa, "acme_flash_attn_prefill")?,
+            flash_attn_prefill_f16: get_fn(m_fa, "acme_flash_attn_prefill_f16")?,
             flash_attn_decode: get_fn(m_fa, "acme_flash_attn_decode")?,
             flash_attn_decode_splitk_part: get_fn(m_fa, "acme_flash_attn_decode_splitk_part")?,
             flash_attn_decode_splitk_reduce: get_fn(m_fa, "acme_flash_attn_decode_splitk_reduce")?,

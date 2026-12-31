@@ -41,15 +41,21 @@ __device__ __forceinline__ uint16_t acme_f32_to_f16_bits(float v) {
 }
 
 __device__ __forceinline__ float2 acme_unpack_f16x2(uint32_t w) {
-    float2 out;
-    out.x = acme_f16_bits_to_f32(static_cast<uint16_t>(w & 0xFFFFu));
-    out.y = acme_f16_bits_to_f32(static_cast<uint16_t>(w >> 16u));
-    return out;
+    union {
+        uint32_t u32;
+        __half2 h2;
+    } cvt;
+    cvt.u32 = w;
+    return __half22float2(cvt.h2);
 }
 
 __device__ __forceinline__ uint32_t acme_pack_f16x2(float a, float b) {
-    return static_cast<uint32_t>(acme_f32_to_f16_bits(a))
-         | (static_cast<uint32_t>(acme_f32_to_f16_bits(b)) << 16u);
+    union {
+        uint32_t u32;
+        __half2 h2;
+    } cvt;
+    cvt.h2 = __floats2half2_rn(a, b);
+    return cvt.u32;
 }
 
 __device__ __forceinline__ uint16_t acme_rd_u16_le(const uint8_t* p) {

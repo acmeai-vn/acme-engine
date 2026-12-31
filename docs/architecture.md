@@ -104,7 +104,7 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 | **`v0.9.1`** | 1-layer **EAGLE-3** sidecar (`LlamaForCausalLMEagle3` / `MMEG` v1), 3-layer Vulkan feature tap, HF converter & Colab trainer | `F16` **`35.8 tok/s`** (`+30%`); `Q4_K_M` `61.3%` accept (`K=8`) | Done |
 | **`v0.9.2`** | **`VkEagleDraft`** fully on Vulkan (`Q8_0`/`Q4_0`), **GPU Verify Batch Argmax** (`B × 8 B`), **Auto-Bypass** (`K=0`) | Draft `10.3 →` **`1.63 ms/tok`** (`6.3×`); `Q4_K_M` `103.4`, `F16` **`77.4 tok/s`** (`2.94×`) | Done |
 | **`v0.9.3`** | **Small-Batch `dp4a` Verify** (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, **`56` SPIR-V**) | `bench ngram` **`320.7 tok/s`** (`4.05×`), `EAGLE-3 Q4_K_M` **`131.1 tok/s`** (`1.53×`) | Done |
-| **`v0.10.0`–`v0.10.7`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `60` kernels: per-warp bank-free WMMA FA2, fused `QKV`/`Gate+Up` `cuBLASLt`, precomputed `f64` RoPE, `rmsnorm_f16`/`swiglu_f16`, 4-row/warp `Q6_K` `lm_head`, Split-K-16 Flash-Decoding, WMMA MMQ, `KVBits` Split-K `dp4a`, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Colab T4 (`v0.10.7` verified): **`6/6` parity PASS (`2.33s`)**; `kv=q8: 12,951.6 / 263.0` (`+28.8%` pp / `+4.9%` `d=512`), `pp2048: 8,502.9 / 229.6` (`96.1%` pp / `+5.4%` `d=2048`), `ngram K=8: 425.5` (`1.70×`), `KVBits: 1,715.4 / 128.0`; `v0.10.5` non-throttled `kv=f16: 12,613.8 / 264.3` | **Current** |
+| **`v0.10.0`–`v0.10.8`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `63` kernels: LPT bank-free WMMA FA2 w/ direct FP16 `Q`/`O` & 2×4 `sKV`, FP16 `QKV`/`Gate+Up` `cuBLASLt` intermediates, hardware `F2FP`, precomputed `f64` RoPE, `rmsnorm_f16`/`swiglu_f16`, 4-row/warp `Q6_K` `lm_head`, Split-K-16 Flash-Decoding, WMMA MMQ, `KVBits` Split-K `dp4a`, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Colab T4 (`v0.10.7` verified): **`6/6` parity PASS (`2.33s`)**; `kv=q8: 12,951.6 / 263.0` (`+28.8%` pp / `+4.9%` `d=512`), `pp2048: 8,502.9 / 229.6` (`96.1%` pp / `+5.4%` `d=2048`), `ngram K=8: 425.5` (`1.70×`), `KVBits: 1,715.4 / 128.0`; `v0.10.5` non-throttled `kv=f16: 12,613.8 / 264.3` | **Current** |
 
 ---
 
@@ -137,7 +137,7 @@ acme-engine/
 ├── build.rs               # Compiles .cu -> multi-arch .fatbin + PTX when gpu-cuda is enabled
 ├── Dockerfile             # multi-stage rust:1.89-slim -> debian:bookworm-slim (non-root)
 ├── .github/workflows/     # Linux & Windows CI (fmt, clippy, 0 proc-macro check, test, selftest)
-├── cuda/                  # 6 .cu modules / 60 kernels: mmq_dp4a, prefill_gemm, flash_attn, kvbits_cuda, ops, eagle_cuda
+├── cuda/                  # 6 .cu modules / 63 kernels: mmq_dp4a, prefill_gemm, flash_attn, kvbits_cuda, ops, eagle_cuda
 ├── notebooks/             # acme_engine_cuda_colab.ipynb (1-click Colab T4/L4/A100)
 ├── scripts/               # build_cuda.sh
 ├── docs/                  # architecture(.vi).md, changelog(.vi).md, manual(.vi).md, specs/
