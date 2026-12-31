@@ -158,7 +158,7 @@ jobs:
           set -euo pipefail
           rustup target add aarch64-unknown-linux-gnu
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
 
       - name: Install CUDA Toolkit (Linux)
@@ -191,7 +191,8 @@ jobs:
         uses: Jimver/cuda-toolkit@v0.2.23
         with:
           cuda: '12.6.3'
-          use-cache: false
+          use-github-cache: false
+          use-local-cache: false
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
 
       - name: Verify CUDA Toolkit (Windows)
