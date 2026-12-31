@@ -162,6 +162,7 @@ pub struct CudaSession {
     output: Option<CudaMatrix>,
 
     // Pre-allocated scratch buffers (zero alloc during decode)
+    rope_inv_freq: CudaBuffer,
     x_buf: CudaBuffer,
     h_buf: CudaBuffer,
     q_buf: CudaBuffer,
@@ -470,6 +471,16 @@ impl CudaSession {
             }
         }
 
+        let half_rope = (cfg.rope_dim / 2).max(1);
+        let rope_dim_f = cfg.rope_dim.max(1) as f64;
+        let ln_theta = (cfg.rope_theta as f64).ln();
+        let mut rope_inv_bytes = Vec::with_capacity(half_rope * 8);
+        for pair_idx in 0..half_rope {
+            let inv_freq = (-((2 * pair_idx) as f64) * ln_theta / rope_dim_f).exp();
+            rope_inv_bytes.extend_from_slice(&inv_freq.to_le_bytes());
+        }
+        let rope_inv_freq = CudaBuffer::from_bytes(Arc::clone(&ctx), &stream, &rope_inv_bytes)?;
+
         let graphs_enabled = std::env::var("ACME_CUDA_GRAPHS")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
@@ -496,6 +507,7 @@ impl CudaSession {
             kvbits_rank,
             output_norm,
             output,
+            rope_inv_freq,
             x_buf,
             h_buf,
             q_buf,
@@ -631,6 +643,83 @@ impl CudaSession {
                 (256, 1, 1),
                 &mut params,
                 "acme_embed_tokens",
+            )
+        }
+    }
+
+    fn will_use_cublas(&self, batch: usize) -> bool {
+        batch >= 10
+            && match self.prefill_mode {
+                CudaPrefillMode::MmqWmma => false,
+                CudaPrefillMode::Cublas => true,
+                CudaPrefillMode::Auto => batch >= 64,
+            }
+    }
+
+    fn launch_rmsnorm_f32(
+        &self,
+        x_buf: &CudaBuffer,
+        w_buf: &CudaBuffer,
+        y_f32: &CudaBuffer,
+        batch: usize,
+    ) -> Result<()> {
+        let mut x_p = x_buf.ptr();
+        let mut w_p = w_buf.ptr();
+        let mut y_p = y_f32.ptr();
+        let mut d_u = self.cfg.d_model as u32;
+        let mut b_u = batch as u32;
+        let mut eps = self.cfg.rms_eps;
+        let mut params: [*mut c_void; 6] = [
+            &mut x_p as *mut _ as *mut c_void,
+            &mut w_p as *mut _ as *mut c_void,
+            &mut y_p as *mut _ as *mut c_void,
+            &mut d_u as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        // SAFETY: Args match `acme_rmsnorm_f32`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.mods.rmsnorm_f32,
+                (batch as u32, 1, 1),
+                (256, 1, 1),
+                &mut params,
+                "acme_rmsnorm_f32",
+            )
+        }
+    }
+
+    fn launch_rmsnorm_f16(
+        &self,
+        x_buf: &CudaBuffer,
+        w_buf: &CudaBuffer,
+        y_f16: &CudaBuffer,
+        batch: usize,
+    ) -> Result<()> {
+        let mut x_p = x_buf.ptr();
+        let mut w_p = w_buf.ptr();
+        let mut y_p = y_f16.ptr();
+        let mut d_u = self.cfg.d_model as u32;
+        let mut b_u = batch as u32;
+        let mut eps = self.cfg.rms_eps;
+        let mut params: [*mut c_void; 6] = [
+            &mut x_p as *mut _ as *mut c_void,
+            &mut w_p as *mut _ as *mut c_void,
+            &mut y_p as *mut _ as *mut c_void,
+            &mut d_u as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        // SAFETY: Args match `acme_rmsnorm_f16`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.mods.rmsnorm_f16,
+                (batch as u32, 1, 1),
+                (256, 1, 1),
+                &mut params,
+                "acme_rmsnorm_f16",
             )
         }
     }
@@ -780,7 +869,15 @@ impl CudaSession {
         reuse_x_f16: bool,
     ) -> Result<()> {
         if batch == 1 {
-            let f = self.mods.matvec_fn(mat.ty)?;
+            let (f, rows_per_blk) =
+                if mat.ty == GgmlType::Q6_K && mat.in_dim == 1024 && mat.out_dim >= 8192 {
+                    (self.mods.matvec_q6_k_r4, 16u32)
+                } else {
+                    (
+                        self.mods.matvec_fn(mat.ty)?,
+                        CudaModules::matvec_rows_per_block(mat.ty),
+                    )
+                };
             let mut w_p = mat.buf.ptr();
             let mut x_p = match mat.ty {
                 GgmlType::F16 | GgmlType::F32 => x_f32.ptr(),
@@ -798,9 +895,7 @@ impl CudaSession {
                 &mut out_u as *mut _ as *mut c_void,
                 &mut acc_u as *mut _ as *mut c_void,
             ];
-            let gx = (mat.out_dim as u32)
-                .div_ceil(CudaModules::matvec_rows_per_block(mat.ty))
-                .max(1);
+            let gx = (mat.out_dim as u32).div_ceil(rows_per_blk).max(1);
             // SAFETY: Args match `acme_matvec_*`.
             return unsafe {
                 launch_kernel(
@@ -1043,6 +1138,37 @@ impl CudaSession {
         }
     }
 
+    fn launch_swiglu_f16(&self, batch: usize, act_f16: &CudaBuffer) -> Result<()> {
+        let n_elems = (batch * self.cfg.ffn_len) as u32;
+        let mut g_p = self.gate_buf.ptr();
+        let mut u_p = self.up_buf.ptr();
+        let mut a_p = act_f16.ptr();
+        let mut n_u = n_elems;
+        let mut params: [*mut c_void; 4] = [
+            &mut g_p as *mut _ as *mut c_void,
+            &mut u_p as *mut _ as *mut c_void,
+            &mut a_p as *mut _ as *mut c_void,
+            &mut n_u as *mut _ as *mut c_void,
+        ];
+        let n_threads = if n_elems.is_multiple_of(4) {
+            n_elems >> 2
+        } else {
+            n_elems
+        };
+        let gx = n_threads.div_ceil(256).max(1);
+        // SAFETY: Args match `acme_swiglu_f16`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.mods.swiglu_f16,
+                (gx, 1, 1),
+                (256, 1, 1),
+                &mut params,
+                "acme_swiglu_f16",
+            )
+        }
+    }
+
     fn launch_layer(
         &self,
         layer: usize,
@@ -1055,40 +1181,77 @@ impl CudaSession {
         let lw = &self.layers[layer];
         let d = self.cfg.d_model;
         let kv_ty = kv_type_code(self.kv.kv_type)?;
-        let need_f32_attn = batch >= 10
-            || matches!(lw.attn_q.ty, GgmlType::F16 | GgmlType::F32)
-            || matches!(lw.attn_k.ty, GgmlType::F16 | GgmlType::F32)
-            || matches!(lw.attn_v.ty, GgmlType::F16 | GgmlType::F32);
-        self.launch_rmsnorm_q8_1(
-            &self.x_buf,
-            &lw.attn_norm,
-            &self.h_buf,
-            batch,
-            need_f32_attn,
-        )?;
-        if batch == 1 && lw.attn_q.ty == GgmlType::Q4_K && lw.attn_k.ty == GgmlType::Q4_K {
-            if matches!(lw.attn_v.ty, GgmlType::Q4_K | GgmlType::Q6_K) {
-                self.launch_matvec_q4_k_multi(
-                    &lw.attn_q,
-                    &self.q_buf,
-                    &lw.attn_k,
-                    &self.k_buf,
-                    Some((&lw.attn_v, &self.v_buf)),
-                )?;
-            } else {
-                self.launch_matvec_q4_k_multi(
-                    &lw.attn_q,
-                    &self.q_buf,
-                    &lw.attn_k,
-                    &self.k_buf,
-                    None,
-                )?;
-                self.launch_linear(&lw.attn_v, &self.h_buf, &self.v_buf, 1, false)?;
-            }
-        } else {
+        let use_cublas_prefill = self.will_use_cublas(batch);
+        if use_cublas_prefill {
+            let x_f16_buf = self
+                .x_f16_buf
+                .as_ref()
+                .ok_or_else(|| AppError::Gpu("x_f16_buf chưa khởi tạo".into()))?;
+            self.launch_rmsnorm_f16(&self.x_buf, &lw.attn_norm, x_f16_buf, batch)?;
+            self.launch_linear_with_f16(&lw.attn_q, &self.h_buf, &self.q_buf, batch, false, true)?;
+            self.launch_linear_with_f16(&lw.attn_k, &self.h_buf, &self.k_buf, batch, false, true)?;
+            self.launch_linear_with_f16(&lw.attn_v, &self.h_buf, &self.v_buf, batch, false, true)?;
+        } else if batch >= 10 {
+            self.launch_rmsnorm_f32(&self.x_buf, &lw.attn_norm, &self.h_buf, batch)?;
             self.launch_linear_with_f16(&lw.attn_q, &self.h_buf, &self.q_buf, batch, false, false)?;
             self.launch_linear_with_f16(&lw.attn_k, &self.h_buf, &self.k_buf, batch, false, true)?;
             self.launch_linear_with_f16(&lw.attn_v, &self.h_buf, &self.v_buf, batch, false, true)?;
+        } else {
+            let need_f32_attn = matches!(lw.attn_q.ty, GgmlType::F16 | GgmlType::F32)
+                || matches!(lw.attn_k.ty, GgmlType::F16 | GgmlType::F32)
+                || matches!(lw.attn_v.ty, GgmlType::F16 | GgmlType::F32);
+            self.launch_rmsnorm_q8_1(
+                &self.x_buf,
+                &lw.attn_norm,
+                &self.h_buf,
+                batch,
+                need_f32_attn,
+            )?;
+            if batch == 1 && lw.attn_q.ty == GgmlType::Q4_K && lw.attn_k.ty == GgmlType::Q4_K {
+                if matches!(lw.attn_v.ty, GgmlType::Q4_K | GgmlType::Q6_K) {
+                    self.launch_matvec_q4_k_multi(
+                        &lw.attn_q,
+                        &self.q_buf,
+                        &lw.attn_k,
+                        &self.k_buf,
+                        Some((&lw.attn_v, &self.v_buf)),
+                    )?;
+                } else {
+                    self.launch_matvec_q4_k_multi(
+                        &lw.attn_q,
+                        &self.q_buf,
+                        &lw.attn_k,
+                        &self.k_buf,
+                        None,
+                    )?;
+                    self.launch_linear(&lw.attn_v, &self.h_buf, &self.v_buf, 1, false)?;
+                }
+            } else {
+                self.launch_linear_with_f16(
+                    &lw.attn_q,
+                    &self.h_buf,
+                    &self.q_buf,
+                    batch,
+                    false,
+                    false,
+                )?;
+                self.launch_linear_with_f16(
+                    &lw.attn_k,
+                    &self.h_buf,
+                    &self.k_buf,
+                    batch,
+                    false,
+                    true,
+                )?;
+                self.launch_linear_with_f16(
+                    &lw.attn_v,
+                    &self.h_buf,
+                    &self.v_buf,
+                    batch,
+                    false,
+                    true,
+                )?;
+            }
         }
 
         // QK-norm + RoPE + KV append
@@ -1118,7 +1281,8 @@ impl CudaSession {
             let mut b_u = batch as u32;
             let mut theta = self.cfg.rope_theta;
             let mut eps = self.cfg.rms_eps;
-            let mut params: [*mut c_void; 25] = [
+            let mut inv_freq_p = self.rope_inv_freq.ptr();
+            let mut params: [*mut c_void; 26] = [
                 &mut q_p as *mut _ as *mut c_void,
                 &mut k_p as *mut _ as *mut c_void,
                 &mut v_p as *mut _ as *mut c_void,
@@ -1144,6 +1308,7 @@ impl CudaSession {
                 &mut b_u as *mut _ as *mut c_void,
                 &mut theta as *mut _ as *mut c_void,
                 &mut eps as *mut _ as *mut c_void,
+                &mut inv_freq_p as *mut _ as *mut c_void,
             ];
             // SAFETY: Args match `acme_qk_norm_rope_kv_append`.
             unsafe {
@@ -1555,19 +1720,32 @@ impl CudaSession {
             None
         };
 
-        let need_f32_ffn = batch >= 10
-            || matches!(lw.ffn_gate.ty, GgmlType::F16 | GgmlType::F32)
-            || matches!(lw.ffn_up.ty, GgmlType::F16 | GgmlType::F32);
-        self.launch_rmsnorm_q8_1(&self.x_buf, &lw.ffn_norm, &self.h_buf, batch, need_f32_ffn)?;
-        if batch == 1 && lw.ffn_gate.ty == GgmlType::Q4_K && lw.ffn_up.ty == GgmlType::Q4_K {
-            self.launch_matvec_q4_k_multi(
+        if use_cublas_prefill {
+            let x_f16_buf = self
+                .x_f16_buf
+                .as_ref()
+                .ok_or_else(|| AppError::Gpu("x_f16_buf chưa khởi tạo".into()))?;
+            self.launch_rmsnorm_f16(&self.x_buf, &lw.ffn_norm, x_f16_buf, batch)?;
+            self.launch_linear_with_f16(
                 &lw.ffn_gate,
+                &self.h_buf,
                 &self.gate_buf,
-                &lw.ffn_up,
-                &self.up_buf,
-                None,
+                batch,
+                false,
+                true,
             )?;
-        } else {
+            self.launch_linear_with_f16(&lw.ffn_up, &self.h_buf, &self.up_buf, batch, false, true)?;
+            self.launch_swiglu_f16(batch, x_f16_buf)?;
+            self.launch_linear_with_f16(
+                &lw.ffn_down,
+                &self.act_buf,
+                &self.x_buf,
+                batch,
+                true,
+                true,
+            )?;
+        } else if batch >= 10 {
+            self.launch_rmsnorm_f32(&self.x_buf, &lw.ffn_norm, &self.h_buf, batch)?;
             self.launch_linear_with_f16(
                 &lw.ffn_gate,
                 &self.h_buf,
@@ -1577,11 +1755,43 @@ impl CudaSession {
                 false,
             )?;
             self.launch_linear_with_f16(&lw.ffn_up, &self.h_buf, &self.up_buf, batch, false, true)?;
+            self.launch_swiglu(batch, true, false)?;
+            self.launch_linear(&lw.ffn_down, &self.act_buf, &self.x_buf, batch, true)?;
+        } else {
+            let need_f32_ffn = matches!(lw.ffn_gate.ty, GgmlType::F16 | GgmlType::F32)
+                || matches!(lw.ffn_up.ty, GgmlType::F16 | GgmlType::F32);
+            self.launch_rmsnorm_q8_1(&self.x_buf, &lw.ffn_norm, &self.h_buf, batch, need_f32_ffn)?;
+            if batch == 1 && lw.ffn_gate.ty == GgmlType::Q4_K && lw.ffn_up.ty == GgmlType::Q4_K {
+                self.launch_matvec_q4_k_multi(
+                    &lw.ffn_gate,
+                    &self.gate_buf,
+                    &lw.ffn_up,
+                    &self.up_buf,
+                    None,
+                )?;
+            } else {
+                self.launch_linear_with_f16(
+                    &lw.ffn_gate,
+                    &self.h_buf,
+                    &self.gate_buf,
+                    batch,
+                    false,
+                    false,
+                )?;
+                self.launch_linear_with_f16(
+                    &lw.ffn_up,
+                    &self.h_buf,
+                    &self.up_buf,
+                    batch,
+                    false,
+                    true,
+                )?;
+            }
+            let down_f32 = matches!(lw.ffn_down.ty, GgmlType::F16 | GgmlType::F32);
+            let down_q8 = !down_f32;
+            self.launch_swiglu(batch, down_f32, down_q8)?;
+            self.launch_linear(&lw.ffn_down, &self.act_buf, &self.x_buf, batch, true)?;
         }
-        let down_f32 = batch >= 10 || matches!(lw.ffn_down.ty, GgmlType::F16 | GgmlType::F32);
-        let down_q8 = batch <= 9 && !matches!(lw.ffn_down.ty, GgmlType::F16 | GgmlType::F32);
-        self.launch_swiglu(batch, down_f32, down_q8)?;
-        self.launch_linear(&lw.ffn_down, &self.act_buf, &self.x_buf, batch, true)?;
 
         if let (Some(taps), Some(ref tap_buf)) = (tap_layers, &self.tap_buf) {
             for (slot, &tl) in taps.iter().enumerate() {

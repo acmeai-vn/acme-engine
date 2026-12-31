@@ -491,7 +491,8 @@ impl CudaEagleDraft {
             let mut batch_u = 1u32;
             let mut theta = self.rope_theta;
             let mut eps = self.eps;
-            let mut params: [*mut c_void; 25] = [
+            let mut inv_freq_p = 0u64;
+            let mut params: [*mut c_void; 26] = [
                 &mut q_p as *mut _ as *mut c_void,
                 &mut k_p as *mut _ as *mut c_void,
                 &mut v_p as *mut _ as *mut c_void,
@@ -517,6 +518,7 @@ impl CudaEagleDraft {
                 &mut batch_u as *mut _ as *mut c_void,
                 &mut theta as *mut _ as *mut c_void,
                 &mut eps as *mut _ as *mut c_void,
+                &mut inv_freq_p as *mut _ as *mut c_void,
             ];
             // SAFETY: Args match `acme_qk_norm_rope_kv_append`.
             unsafe {

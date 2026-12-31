@@ -18,7 +18,7 @@ Tài liệu này là nguồn chuẩn duy nhất cho mọi đóng góp và review
 - Feature tuỳ chọn **`gpu-vulkan`** (`gpu-vulkan = ["dep:ash"]`, có thể bật song song với `gpu-wgpu` qua `--gpu-backend <auto|cuda|vulkan|wgpu>`):
   - `ash = { version = "=0.38.0", optional = true, default-features = false, features = ["loaded"] }` (nạp động `vulkan-1.dll`/`libvulkan.so.1`, `0` C-SDK lúc build, shader SPIR-V biên dịch sẵn qua `include_bytes!`).
 - Feature tuỳ chọn **`gpu-cuda`** (`gpu-cuda = []`):
-  - **0 crate phụ thuộc thêm**, FFI `extern "C"` trực tiếp tới `libcuda` và `libcublasLt` cô lập trong `src/gpu_cuda/`, kernel nguồn tại `cuda/` (`6` module `.cu`, `55` kernel).
+  - **0 crate phụ thuộc thêm**, FFI `extern "C"` trực tiếp tới `libcuda` và `libcublasLt` cô lập trong `src/gpu_cuda/`, kernel nguồn tại `cuda/` (`6` module `.cu`, `58` kernel).
   - Bản build mặc định (`default`), `--features gpu-vulkan` và `--features gpu-cuda` **bắt buộc** giữ nguyên **0 crate proc-macro**.
 - FFI hệ điều hành cho `--pin-threads` (`SetThreadAffinityMask` / `sched_setaffinity`) và `--large-pages` (`madvise(MADV_HUGEPAGE)`) được khai báo `extern` thủ công, không thêm crate `libc`/`windows-sys`.
 - **Cấm** thêm `thiserror`, `clap`, `anyhow`, `bytemuck`, `fancy-regex`, `tracing`, `rand_chacha`, và từ v4 **cấm** thêm `serde`, `serde_json`, `tokio`, `hyper`, `axum`, `regex` (mọi tầng `json.rs`, `grammar/**`, `server/**` viết thuần `std`).
@@ -137,7 +137,7 @@ src/
 │                      # layer (+ fused rmsnorm/swiglu+quant, forward_layer_batch, forward_layer_decode_multi), forward (SessionOptions, repack_width, batched_decode_step), scratch
 └── ops/               # matvec (*_prequant_with), matmul (direct L1D multi-tile panel GEMM, batch=512), flash_attn (+ GQA KV-sharing), kquants, norm (rmsnorm_quantize_*), quant,
                        # rope, silu (swiglu_quantize_*), softmax, simd/{mod,scalar,avx2,avx512,neon} (+ gemv_{4,8}rows_*, gemm_mtile4_*, gemm_tile8_*, quant/swiglu/norm SIMD)
-cuda/                  # 6 module .cu / 55 kernel: mmq_dp4a, prefill_gemm, flash_attn, kvbits_cuda, ops, eagle_cuda
+cuda/                  # 6 module .cu / 58 kernel: mmq_dp4a, prefill_gemm, flash_attn, kvbits_cuda, ops, eagle_cuda
 ```
 
 **Phần mở rộng được chấp thuận so với `spec`:**

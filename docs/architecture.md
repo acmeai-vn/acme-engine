@@ -10,7 +10,7 @@
 | License | **`AGPL-3.0-only`** ([`LICENSE`](../LICENSE)) |
 | Minimum Toolchain | Rust **`1.89+`** ([`rust-toolchain.toml`](../rust-toolchain.toml), Edition 2021) |
 | Dependencies (default, CUDA & Vulkan) | **0 proc-macro crates** (`memmap2`, `half`; **`gpu-cuda = []` 0 extra crates**; dynamically loaded `ash` for `gpu-vulkan`) |
-| Goal | Self-contained, lightweight GGUF LLM inference engine on CPU (`AVX-512 VNNI`), **Native CUDA `sm_75+`** (`6` `.cu` / `55` kernels), **Native Vulkan 1.3** (`56` SPIR-V), and **`wgpu`** fallback (`35` WGSL) |
+| Goal | Self-contained, lightweight GGUF LLM inference engine on CPU (`AVX-512 VNNI`), **Native CUDA `sm_75+`** (`6` `.cu` / `58` kernels), **Native Vulkan 1.3** (`56` SPIR-V), and **`wgpu`** fallback (`35` WGSL) |
 | Related Docs | [Technical Manual](manual.md) · [Changelog](changelog.md) · [Coding Standards](../CODING_STANDARDS.md) · [README](../README.md) |
 | Version Specs (archive, VI) | [`B-v0`](specs/B-v0-spec.md) · [`B-v1`](specs/B-v1-spec.md) · [`B-v2`](specs/B-v2-spec.md) · [`B-v3`](specs/B-v3-spec.md) · [`B-v4`](specs/B-v4-spec.md) · [`B-v5`](specs/B-v5-spec.md) · [`B-v6`](specs/B-v6-spec.md) · [`B-v7`](specs/B-v7-spec.md) · [`B-ilp-quant`](specs/B-ilp-quant-spec.md) |
 
@@ -104,7 +104,7 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 | **`v0.9.1`** | 1-layer **EAGLE-3** sidecar (`LlamaForCausalLMEagle3` / `MMEG` v1), 3-layer Vulkan feature tap, HF converter & Colab trainer | `F16` **`35.8 tok/s`** (`+30%`); `Q4_K_M` `61.3%` accept (`K=8`) | Done |
 | **`v0.9.2`** | **`VkEagleDraft`** fully on Vulkan (`Q8_0`/`Q4_0`), **GPU Verify Batch Argmax** (`B × 8 B`), **Auto-Bypass** (`K=0`) | Draft `10.3 →` **`1.63 ms/tok`** (`6.3×`); `Q4_K_M` `103.4`, `F16` **`77.4 tok/s`** (`2.94×`) | Done |
 | **`v0.9.3`** | **Small-Batch `dp4a` Verify** (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, **`56` SPIR-V**) | `bench ngram` **`320.7 tok/s`** (`4.05×`), `EAGLE-3 Q4_K_M` **`131.1 tok/s`** (`1.53×`) | Done |
-| **`v0.10.0`–`v0.10.4`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `55` kernels: Split-K-16 Flash-Decoding, Reg-WMMA FA2, WMMA MMQ + `Auto`/`cuBLASLt`, mixed `QKV`, IEEE RoPE, `KVBits` Split-K `dp4a`, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Colab T4: `6/6` parity PASS; `kv=f16: 9,220.7 / 260.7`, `kv=q8: 8,944.2 / 259.1`, `ngram K=8: 463.7`, `KVBits: 1,691.6 / 129.3` | **Current** |
+| **`v0.10.0`–`v0.10.5`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `58` kernels: precomputed `f64` RoPE, fused `rmsnorm_f16`/`swiglu_f16`, 4-row/warp `Q6_K` `lm_head`, Split-K-16 Flash-Decoding, Reg-WMMA FA2, WMMA MMQ + `Auto`/`cuBLASLt`, mixed `QKV`, `KVBits` Split-K `dp4a`, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Colab T4 (`v0.10.4` measured): `6/6` parity PASS; `kv=f16: 9,220.7 / 260.7`, `kv=q8: 8,944.2 / 259.1`, `ngram K=8: 463.7`, `KVBits: 1,691.6 / 129.3` *(pending `v0.10.5` run)* | **Current** |
 
 ---
 
@@ -129,7 +129,7 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 
 ## 6. Crate Layout
 
-Repository layout: Rust source under `src/`, **`6` `.cu` modules (`55` kernels)** for Native CUDA, **`56` `.comp` + `56` `.spv`** Native Vulkan 1.3 shaders, **`35` `.wgsl`** `wgpu` shaders, and integration test suites in `tests/`.
+Repository layout: Rust source under `src/`, **`6` `.cu` modules (`58` kernels)** for Native CUDA, **`56` `.comp` + `56` `.spv`** Native Vulkan 1.3 shaders, **`35` `.wgsl`** `wgpu` shaders, and integration test suites in `tests/`.
 
 ```text
 acme-engine/
@@ -137,7 +137,7 @@ acme-engine/
 ├── build.rs               # Compiles .cu -> multi-arch .fatbin + PTX when gpu-cuda is enabled
 ├── Dockerfile             # multi-stage rust:1.89-slim -> debian:bookworm-slim (non-root)
 ├── .github/workflows/     # Linux & Windows CI (fmt, clippy, 0 proc-macro check, test, selftest)
-├── cuda/                  # 6 .cu modules / 55 kernels: mmq_dp4a, prefill_gemm, flash_attn, kvbits_cuda, ops, eagle_cuda
+├── cuda/                  # 6 .cu modules / 58 kernels: mmq_dp4a, prefill_gemm, flash_attn, kvbits_cuda, ops, eagle_cuda
 ├── notebooks/             # acme_engine_cuda_colab.ipynb (1-click Colab T4/L4/A100)
 ├── scripts/               # build_cuda.sh
 ├── docs/                  # architecture(.vi).md, changelog(.vi).md, manual(.vi).md, specs/

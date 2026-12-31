@@ -45,9 +45,18 @@ extern "C" __global__ void acme_rmsnorm_f32(
     float* yr = y + static_cast<size_t>(row) * d_model;
 
     float sum_sq = 0.0f;
-    for (uint32_t i = threadIdx.x; i < d_model; i += blockDim.x) {
-        const float v = xr[i];
-        sum_sq += v * v;
+    if ((d_model & 3u) == 0u) {
+        const uint32_t d4 = d_model >> 2u;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        for (uint32_t i = threadIdx.x; i < d4; i += blockDim.x) {
+            const float4 v = x4[i];
+            sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < d_model; i += blockDim.x) {
+            const float v = xr[i];
+            sum_sq += v * v;
+        }
     }
     sum_sq = acme_warp_sum(sum_sq);
 
@@ -71,8 +80,96 @@ extern "C" __global__ void acme_rmsnorm_f32(
     __syncthreads();
 
     const float scale = warp_sums[0];
-    for (uint32_t i = threadIdx.x; i < d_model; i += blockDim.x) {
-        yr[i] = xr[i] * scale * w[i];
+    if ((d_model & 3u) == 0u) {
+        const uint32_t d4 = d_model >> 2u;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        float4* y4 = reinterpret_cast<float4*>(yr);
+        for (uint32_t i = threadIdx.x; i < d4; i += blockDim.x) {
+            const float4 xv = x4[i];
+            const float4 wv = __ldg(&w4[i]);
+            y4[i] = make_float4(
+                xv.x * scale * wv.x,
+                xv.y * scale * wv.y,
+                xv.z * scale * wv.z,
+                xv.w * scale * wv.w
+            );
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < d_model; i += blockDim.x) {
+            yr[i] = xr[i] * scale * w[i];
+        }
+    }
+}
+
+// Fused RMSNorm -> packed FP16 output (eliminates redundant Q8_1 & F32->F16 round-trips for cuBLASLt).
+extern "C" __global__ void acme_rmsnorm_f16(
+    const float* x,
+    const float* w,
+    uint16_t* y_f16,
+    uint32_t d_model,
+    uint32_t batch,
+    float eps
+) {
+    const uint32_t row = blockIdx.x;
+    if (row >= batch) {
+        return;
+    }
+    const float* xr = x + static_cast<size_t>(row) * d_model;
+    uint16_t* yr = y_f16 + static_cast<size_t>(row) * d_model;
+
+    float sum_sq = 0.0f;
+    if ((d_model & 3u) == 0u) {
+        const uint32_t d4 = d_model >> 2u;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        for (uint32_t i = threadIdx.x; i < d4; i += blockDim.x) {
+            const float4 v = x4[i];
+            sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < d_model; i += blockDim.x) {
+            const float v = xr[i];
+            sum_sq += v * v;
+        }
+    }
+    sum_sq = acme_warp_sum(sum_sq);
+
+    __shared__ float warp_sums[8];
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t num_warps = (blockDim.x + 31u) >> 5u;
+    if (lane == 0u) {
+        warp_sums[warp] = sum_sq;
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        float total = (lane < num_warps) ? warp_sums[lane] : 0.0f;
+        total = acme_warp_sum(total);
+        if (lane == 0u) {
+            warp_sums[0] = rsqrtf(total / static_cast<float>(d_model) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float scale = warp_sums[0];
+    if ((d_model & 3u) == 0u) {
+        const uint32_t d4 = d_model >> 2u;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        uint2* y2 = reinterpret_cast<uint2*>(yr);
+        for (uint32_t i = threadIdx.x; i < d4; i += blockDim.x) {
+            const float4 xv = x4[i];
+            const float4 wv = __ldg(&w4[i]);
+            y2[i] = make_uint2(
+                acme_pack_f16x2(xv.x * scale * wv.x, xv.y * scale * wv.y),
+                acme_pack_f16x2(xv.z * scale * wv.z, xv.w * scale * wv.w)
+            );
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < d_model; i += blockDim.x) {
+            yr[i] = acme_f32_to_f16_bits(xr[i] * scale * __ldg(&w[i]));
+        }
     }
 }
 
@@ -97,9 +194,18 @@ extern "C" __global__ void acme_rmsnorm_q8_1(
     uint32_t* q8r = q8_out + static_cast<size_t>(row) * n_blocks * ACME_Q8_1_WORDS;
 
     float sum_sq = 0.0f;
-    for (uint32_t i = threadIdx.x; i < d_model; i += blockDim.x) {
-        const float v = xr[i];
-        sum_sq += v * v;
+    if ((d_model & 3u) == 0u) {
+        const uint32_t d4 = d_model >> 2u;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        for (uint32_t i = threadIdx.x; i < d4; i += blockDim.x) {
+            const float4 v = x4[i];
+            sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < d_model; i += blockDim.x) {
+            const float v = xr[i];
+            sum_sq += v * v;
+        }
     }
     sum_sq = acme_warp_sum(sum_sq);
 
@@ -125,7 +231,7 @@ extern "C" __global__ void acme_rmsnorm_q8_1(
     const float scale = warp_sums[0];
     for (uint32_t blk = warp; blk < n_blocks; blk += num_warps) {
         const uint32_t col = blk * 32u + lane;
-        const float val = xr[col] * scale * w[col];
+        const float val = xr[col] * scale * __ldg(&w[col]);
         if (yr != nullptr) {
             yr[col] = val;
         }
@@ -205,15 +311,18 @@ __device__ __forceinline__ void acme_rope_sincos(
     uint32_t rope_dim,
     float theta,
     uint32_t pair_idx,
+    const double* inv_freq_tbl,
     float* s_out,
     float* c_out
 ) {
     constexpr double TWO_PI = 6.283185307179586476925286766559;
     constexpr double INV_TWO_PI = 0.15915494309189533576888376337251;
-    const double inv_freq = exp(
-        -static_cast<double>(2u * pair_idx) * log(static_cast<double>(theta))
-        / static_cast<double>(rope_dim)
-    );
+    const double inv_freq = (inv_freq_tbl != nullptr)
+        ? __ldg(&inv_freq_tbl[pair_idx])
+        : exp(
+            -static_cast<double>(2u * pair_idx) * log(static_cast<double>(theta))
+            / static_cast<double>(rope_dim)
+        );
     const double ang = static_cast<double>(signed_pos) * inv_freq;
     const double wraps = rint(ang * INV_TWO_PI);
     const float reduced = static_cast<float>(ang - wraps * TWO_PI);
@@ -226,10 +335,11 @@ __device__ __forceinline__ void apply_rope_pair(
     uint32_t pos,
     float theta,
     uint32_t interleaved,
-    uint32_t pair_idx
+    uint32_t pair_idx,
+    const double* inv_freq_tbl
 ) {
     float s = 0.0f, c = 1.0f;
-    acme_rope_sincos(static_cast<int32_t>(pos), rope_dim, theta, pair_idx, &s, &c);
+    acme_rope_sincos(static_cast<int32_t>(pos), rope_dim, theta, pair_idx, inv_freq_tbl, &s, &c);
     if (interleaved != 0u) {
         const uint32_t i0 = 2u * pair_idx;
         const uint32_t i1 = i0 + 1u;
@@ -276,7 +386,8 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
     uint32_t q8_group_size,
     uint32_t batch,
     float rope_theta,
-    float eps
+    float eps,
+    const double* rope_inv_freq
 ) {
     __shared__ __align__(16) float s_h[4][256];
     const uint32_t sg = threadIdx.y;
@@ -317,7 +428,7 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
                 __syncwarp();
             }
             for (uint32_t p_i = lane; p_i < half_rope; p_i += 32u) {
-                apply_rope_pair(sh, rope_dim, pos, rope_theta, interleaved, p_i);
+                apply_rope_pair(sh, rope_dim, pos, rope_theta, interleaved, p_i, rope_inv_freq);
             }
             __syncwarp();
             if (head_dim == 128u) {
@@ -342,7 +453,7 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
             __syncwarp();
         }
         for (uint32_t p_i = lane; p_i < half_rope; p_i += 32u) {
-            apply_rope_pair(qh, rope_dim, pos, rope_theta, interleaved, p_i);
+            apply_rope_pair(qh, rope_dim, pos, rope_theta, interleaved, p_i, rope_inv_freq);
         }
         return;
     }
@@ -376,7 +487,7 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
         __syncwarp();
     }
     for (uint32_t p_i = lane; p_i < half_rope; p_i += 32u) {
-        apply_rope_pair(sh, rope_dim, pos, rope_theta, interleaved, p_i);
+        apply_rope_pair(sh, rope_dim, pos, rope_theta, interleaved, p_i, rope_inv_freq);
     }
     __syncwarp();
 
@@ -554,7 +665,7 @@ extern "C" __global__ void acme_kv_shift_rope(
     const uint32_t half_rope = rope_dim >> 1u;
     for (uint32_t p_i = lane; p_i < half_rope; p_i += 32u) {
         float s = 0.0f, c = 1.0f;
-        acme_rope_sincos(-static_cast<int32_t>(shift_delta), rope_dim, rope_theta, p_i, &s, &c);
+        acme_rope_sincos(-static_cast<int32_t>(shift_delta), rope_dim, rope_theta, p_i, nullptr, &s, &c);
         const uint32_t i0 = (interleaved != 0u) ? (2u * p_i) : p_i;
         const uint32_t i1 = (interleaved != 0u) ? (i0 + 1u) : (p_i + half_rope);
         const float x0 = sk[i0];
@@ -664,6 +775,35 @@ extern "C" __global__ void acme_swiglu(
     }
 }
 
+// Fused SwiGLU -> packed FP16 output for zero-round-trip cuBLASLt `ffn_down` prefill.
+extern "C" __global__ void acme_swiglu_f16(
+    const float* gate,
+    const float* up,
+    uint16_t* act_f16,
+    uint32_t n_elems
+) {
+    if ((n_elems & 3u) == 0u) {
+        const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx < (n_elems >> 2u)) {
+            const float4 g = reinterpret_cast<const float4*>(gate)[idx];
+            const float4 u = reinterpret_cast<const float4*>(up)[idx];
+            const float a0 = acme_silu(g.x) * u.x;
+            const float a1 = acme_silu(g.y) * u.y;
+            const float a2 = acme_silu(g.z) * u.z;
+            const float a3 = acme_silu(g.w) * u.w;
+            reinterpret_cast<uint2*>(act_f16)[idx] = make_uint2(
+                acme_pack_f16x2(a0, a1),
+                acme_pack_f16x2(a2, a3)
+            );
+        }
+        return;
+    }
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_elems) {
+        act_f16[i] = acme_f32_to_f16_bits(acme_silu(gate[i]) * up[i]);
+    }
+}
+
 extern "C" __global__ void acme_add_inplace(
     float* y,
     const float* x,
@@ -718,17 +858,42 @@ extern "C" __global__ void acme_argmax_topk_pass1(
     if (top_k <= 1u) {
         float best_v = -INFINITY;
         uint32_t best_i = 0u;
-        for (uint32_t i = start; i < vocab; i += stride) {
-            if (use_mask != 0u) {
-                const uint64_t word = mask[i >> 6u];
-                if (((word >> (i & 63u)) & 1ull) == 0ull) {
-                    continue;
+        if (use_mask == 0u && (vocab & 3u) == 0u) {
+            const uint32_t v4 = vocab >> 2u;
+            const float4* l4 = reinterpret_cast<const float4*>(logits);
+            for (uint32_t i4 = start; i4 < v4; i4 += stride) {
+                const float4 vv = __ldg(&l4[i4]);
+                const uint32_t base = i4 << 2u;
+                if (vv.x > best_v || (vv.x == best_v && base < best_i)) {
+                    best_v = vv.x;
+                    best_i = base;
+                }
+                if (vv.y > best_v || (vv.y == best_v && (base + 1u) < best_i)) {
+                    best_v = vv.y;
+                    best_i = base + 1u;
+                }
+                if (vv.z > best_v || (vv.z == best_v && (base + 2u) < best_i)) {
+                    best_v = vv.z;
+                    best_i = base + 2u;
+                }
+                if (vv.w > best_v || (vv.w == best_v && (base + 3u) < best_i)) {
+                    best_v = vv.w;
+                    best_i = base + 3u;
                 }
             }
-            const float v = logits[i];
-            if (v > best_v || (v == best_v && i < best_i)) {
-                best_v = v;
-                best_i = i;
+        } else {
+            for (uint32_t i = start; i < vocab; i += stride) {
+                if (use_mask != 0u) {
+                    const uint64_t word = mask[i >> 6u];
+                    if (((word >> (i & 63u)) & 1ull) == 0ull) {
+                        continue;
+                    }
+                }
+                const float v = logits[i];
+                if (v > best_v || (v == best_v && i < best_i)) {
+                    best_v = v;
+                    best_i = i;
+                }
             }
         }
         s_val[tid] = best_v;

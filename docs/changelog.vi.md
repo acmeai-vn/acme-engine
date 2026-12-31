@@ -42,6 +42,7 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **ACME Engine 
 | **`v0.10.2`** *(Gói tối ưu CUDA v2)* | `7cb0712` | **`kv=f16`**: **`8841.6 / 222.5`** · **`ngram`**: **`396.7`** *(+40.5% vs `llama.cpp`)* · **`KVBits pp2048`**: **`1607.3 / 121.1`** | Gộp residual `attn_out` + `Q8_1` trong Split-K-16, `Auto` pre-warmed `cuBLASLt`, `dequant_f16` `uint2`, greedy GPU `batch_argmax` |
 | **`v0.10.3`** *(WMMA FA2 + SWAR)* | `2e1b207` | **`kv=f16`**: **`12138.5 / 235.7`** · **`kv=q8`**: **`11737.5 / 235.5`** · **`ngram K=8`**: **`438.9`** | **Thắng `llama.cpp` 4/6 hạng mục** (`pp512 q8/f16`, `tg128 q8`, `ngram 1.94×`); `pp2048`: `6376.0 / 203.7` (`+89%`), `KVBits`: `1655.2 / 123.2` |
 | **`v0.10.4`** *(Reg-WMMA + Unroll-4)* | `76d72a0` | **`kv=f16`**: **`9220.7 / 260.7`** · **`kv=q8`**: **`8944.2 / 259.1`** · **`ngram K=8`**: **`463.7`** | `6/6` `cuda_parity` PASS; decode `+10.6–11.8%` (`pp2048`: `6658.8 / 227.8`, `KVBits`: `1691.6 / 129.3`); phát hiện nút thắt `double log/exp` RoPE |
+| **`v0.10.5`** *(RoPE table + FP16 Prefill + `Q6_K r4`)* | đang phát hành | *(chờ đo Colab T4)* | **`58` kernel CUDA**: bảng `f64` `rope_inv_freq` precomputed, gộp `rmsnorm_f16`/`swiglu_f16` (prefill `cuBLASLt`), `Q6_K` 4-row/warp `lm_head`, vector hóa `sKV`/`rmsnorm_q8_1`/`argmax`, thêm dòng `llama-bench -d 512/2048` |
 
 ### Tiến trình benchmark Native CUDA vs. `llama.cpp`
 
@@ -571,3 +572,14 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
 | *`llama.cpp` CUDA (`kv=q8_0` / `f16` `pp512`, `q8_0` `pp2048`)* | `10,274.7` / `10,942.8` / `9,085.1` | `285.4` / `287.9` / `284.7` | `llama-bench` đo `tg` ở `-d 0` |
 
 - *Chẩn đoán cho `v0.10.5`:* `double log()/exp()` trong `acme_rope_sincos` làm chậm prefill trên Tesla T4 (`1:32` FP64 rate, ~`13 ms` ở `pp512`, ~`53 ms` ở `pp2048`); precompute bảng `512 B` `rope_inv_freq` + gộp `rmsnorm_f16`/`swiglu_f16` và `Q6_K` 4-row/warp dự kiến kéo cả prefill lẫn decode vượt mốc `v0.10.3`/`llama.cpp`.
+
+---
+
+### `v0.10.5` — Precomputed `f64` RoPE Table, Fused FP16 Prefill, Register-Pinned `Q6_K r4` & Vectorized Micro-Ops
+- **Các thay đổi đã triển khai (`6` module `.cu`, `58` kernel CUDA):**
+  1. **Bảng `f64` `rope_inv_freq` tính sẵn trên GPU (`cuda/ops.cu`, `src/gpu_cuda/session.rs`, `src/gpu_cuda/eagle.rs`):** Nâng cấp `acme_qk_norm_rope_kv_append` từ `25` → **`26` tham số** (giữ nguyên `acme_kv_shift_rope` ở `17` tham số với fallback `nullptr`), loại bỏ hàng chục triệu lệnh `double log()/exp()` trên Tesla T4 (`1:32` FP64 rate) trong khi giữ nguyên độ chính xác IEEE `f64` RoPE.
+  2. **Zero-waste fused FP16 prefill (`cuda/ops.cu`, `src/gpu_cuda/session.rs`):** Thêm `acme_rmsnorm_f16` (`6` tham số, `float4` + `uint2` `4×FP16` store) và `acme_swiglu_f16` (`4` tham số, `float4` + `uint2`), đồng thời vector hóa `acme_rmsnorm_f32` (`float4` + `__ldg`). Trong `launch_layer`, nhánh `cuBLASLt` prefill (`will_use_cublas`) gọi thẳng `rmsnorm_f16` / `swiglu_f16` kèm `reuse_x_f16 = true` (bỏ hẳn vòng tròn `rmsnorm_q8_1` + `f32_to_f16` thừa); nhánh `WMMA MMQ` (`batch >= 10`) gọi `rmsnorm_f32` thay vì `rmsnorm_q8_1`.
+  3. **Register-pinned 4-row/warp `acme_matvec_q6_k_r4_dp4a` (`cuda/mmq_dp4a.cu`, `src/gpu_cuda/device.rs`, `src/gpu_cuda/session.rs`):** `6` tham số, `__launch_bounds__(128, 8)`, 4 dòng/warp (`16` dòng/block), chỉ đọc `uint32_t*` căn lề 4 byte (an toàn với khối `Q6_K` `212 B`), ghim sẵn `x_q8` vào thanh ghi cho `in_dim == 1024` và dispatch khi `batch == 1 && Q6_K && in_dim == 1024 && out_dim >= 8192` (tối ưu `lm_head` `128.8 MB`).
+  4. **Vi tối ưu vector hóa (`cuda/flash_attn.cu`, `cuda/ops.cu`):** Ghi `sKV` K/V trong `flash_attn_prefill_wmma` (`fast_q8_128`) bằng 1 lệnh `uint2` (`acme_pack_f16x2`) thay vì 4 scalar; vector hóa `sum_sq` của `acme_rmsnorm_q8_1` (`float4` + `__ldg`) và đường `top_k <= 1` không mask của `acme_argmax_topk_pass1` (`float4` + `__ldg`, giữ nguyên tie-break `idx < best_i`).
+  5. **Notebook Colab so sánh công bằng độ sâu KV ([`acme_engine_cuda_colab.ipynb`](../notebooks/acme_engine_cuda_colab.ipynb)):** Cập nhật banner Cell 4 `[A]` sang `v0.10.5`, sửa định dạng `run_llama` khi `pp is None`, và bổ sung 2 dòng `llama-bench` tại đúng độ sâu KV (`-p 0 -n 128 -d 512` và `-p 0 -n 128 -d 2048`).
+- **Kết quả đo:** *Chờ chạy [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb) trên GPU NVIDIA thật (T4/L4/A100); đã kiểm chứng tĩnh `58/58` ký hiệu kernel, kiểm toán ABI & căn lề `Q6_K`, `clippy -D warnings` (`ACME_CUDA_CHECK_ONLY=1`), `0` proc-macro và test hồi quy CPU/Vulkan cục bộ.*

@@ -197,10 +197,10 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                         const size_t w_off = (layer_kv_base + p_row * kv_width) >> 2u;
                         const size_t s_off = layer_s_base + p_row * n_kv_heads * 4u + g_grp;
                         const float4 kv = unpack_i8x4_scaled(__ldg(&kc32[w_off + w]), __ldg(&k_scales[s_off]));
-                        sKV[jt][d + 0u] = __float2half_rn(kv.x);
-                        sKV[jt][d + 1u] = __float2half_rn(kv.y);
-                        sKV[jt][d + 2u] = __float2half_rn(kv.z);
-                        sKV[jt][d + 3u] = __float2half_rn(kv.w);
+                        reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(
+                            acme_pack_f16x2(kv.x, kv.y),
+                            acme_pack_f16x2(kv.z, kv.w)
+                        );
                     } else {
                         reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(0u, 0u);
                     }
@@ -295,10 +295,10 @@ __device__ __noinline__ void flash_attn_prefill_wmma(
                         const size_t w_off = (layer_kv_base + p_row * kv_width) >> 2u;
                         const size_t s_off = layer_s_base + p_row * n_kv_heads * 4u + g_grp;
                         const float4 vv = unpack_i8x4_scaled(__ldg(&vc32[w_off + w]), __ldg(&v_scales[s_off]));
-                        sKV[jt][d + 0u] = __float2half_rn(vv.x);
-                        sKV[jt][d + 1u] = __float2half_rn(vv.y);
-                        sKV[jt][d + 2u] = __float2half_rn(vv.z);
-                        sKV[jt][d + 3u] = __float2half_rn(vv.w);
+                        reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(
+                            acme_pack_f16x2(vv.x, vv.y),
+                            acme_pack_f16x2(vv.z, vv.w)
+                        );
                     } else {
                         reinterpret_cast<uint2*>(&sKV[jt][d])[0] = make_uint2(0u, 0u);
                     }

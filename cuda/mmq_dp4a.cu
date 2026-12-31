@@ -369,6 +369,88 @@ extern "C" __global__ __launch_bounds__(128, 8) void acme_matvec_q6_k_dp4a(
     }
 }
 
+// Register-pinned 4-row/warp (16 rows/block) Q6_K SWAR decode GEMV (strictly 4-byte aligned uint32_t loads only; 212 % 8 == 4).
+extern "C" __global__ __launch_bounds__(128, 8) void acme_matvec_q6_k_r4_dp4a(
+    const uint8_t* w,
+    const uint32_t* x_q8,
+    float* y_out,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    uint32_t accum_y
+) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row0 = (blockIdx.x * (blockDim.x >> 5u) + warp) * 4u;
+    if (row0 >= out_dim) return;
+    const uint32_t nb = in_dim >> 8u;
+
+    if (in_dim == 1024u) {
+        const uint32_t n_half = lane >> 4u;
+        const uint32_t q_odd = (lane >> 3u) & 1u;
+        const uint32_t k = lane & 7u;
+        const uint32_t is = k >> 2u;
+        const uint32_t sc_sh = (q_odd * 2u + is) * 8u;
+        const uint32_t bs_sh = is * 16u;
+
+        float dxa[4], dxb[4];
+        int xqa[4], xqb[4], bsa_off[4], bsb_off[4];
+#pragma unroll
+        for (uint32_t sb = 0u; sb < 4u; ++sb) {
+            const uint32_t* x_sb = x_q8 + static_cast<size_t>(sb) * 80u;
+            const uint32_t* xq_a = x_sb + (n_half * 4u + q_odd) * ACME_Q8_1_WORDS;
+            const uint32_t* xq_b = xq_a + 2u * ACME_Q8_1_WORDS;
+            dxa[sb] = __uint_as_float(__ldg(&xq_a[0]));
+            dxb[sb] = __uint_as_float(__ldg(&xq_b[0]));
+            xqa[sb] = static_cast<int>(__ldg(&xq_a[2u + k]));
+            xqb[sb] = static_cast<int>(__ldg(&xq_b[2u + k]));
+            const int bsa = static_cast<int>(static_cast<int16_t>((__ldg(&xq_a[1]) >> bs_sh) & 0xFFFFu));
+            const int bsb = static_cast<int>(static_cast<int16_t>((__ldg(&xq_b[1]) >> bs_sh) & 0xFFFFu));
+            bsa_off[sb] = ((k & 3u) == 0u) ? (-32 * bsa) : 0;
+            bsb_off[sb] = ((k & 3u) == 0u) ? (-32 * bsb) : 0;
+        }
+
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const uint32_t row = row0 + r;
+            if (row >= out_dim) break;
+            const uint8_t* wr = w + static_cast<size_t>(row) * 848u;
+            float acc = 0.0f;
+#pragma unroll
+            for (uint32_t sb = 0u; sb < 4u; ++sb) {
+                const uint32_t* bp32 = reinterpret_cast<const uint32_t*>(wr + static_cast<size_t>(sb) * 212u);
+                const uint32_t ql_w = __ldg(&bp32[lane]);
+                const uint32_t qh_s = __ldg(&bp32[32u + n_half * 8u + k]) >> (q_odd * 2u);
+                const int u4_a = static_cast<int>((ql_w & 0x0F0F0F0Fu) | ((qh_s & 0x03030303u) << 4u));
+                const int u4_b = static_cast<int>(((ql_w >> 4u) & 0x0F0F0F0Fu) | (qh_s & 0x30303030u));
+                const int sc_a = static_cast<int>(static_cast<int8_t>((__ldg(&bp32[48u + n_half * 2u]) >> sc_sh) & 0xFFu));
+                const int sc_b = static_cast<int>(static_cast<int8_t>((__ldg(&bp32[49u + n_half * 2u]) >> sc_sh) & 0xFFu));
+                const float d = acme_f16_bits_to_f32(static_cast<uint16_t>(__ldg(&bp32[52]) & 0xFFFFu));
+                const int ia = acme_dp4a(u4_a, xqa[sb], bsa_off[sb]);
+                const int ib = acme_dp4a(u4_b, xqb[sb], bsb_off[sb]);
+                acc += d * (dxa[sb] * static_cast<float>(sc_a) * static_cast<float>(ia)
+                          + dxb[sb] * static_cast<float>(sc_b) * static_cast<float>(ib));
+            }
+            acc = acme_warp_sum(acc);
+            if (lane == 0u) {
+                if (accum_y != 0u) y_out[row] += acc;
+                else y_out[row] = acc;
+            }
+        }
+        return;
+    }
+
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        const uint32_t row = row0 + r;
+        if (row >= out_dim) break;
+        const uint8_t* wr = w + static_cast<size_t>(row) * nb * 212u;
+        const float acc = q6k_row_dot(wr, x_q8, nb, lane);
+        if (lane == 0u) {
+            if (accum_y != 0u) y_out[row] += acc;
+            else y_out[row] = acc;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Generic macro: 32-elem block Decode GEMV (B = 1, 4 warps/block = 4 rows/block)
 // ---------------------------------------------------------------------------
