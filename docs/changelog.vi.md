@@ -4,16 +4,16 @@
 
 # Lịch sử phiên bản & Công nghệ — Engine B (`minimind-engine`)
 
-Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`minimind-engine`)** từ `v0.0.0` đến **`v0.9.3`**. Mỗi mốc ghi rõ:
+Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`minimind-engine`)** từ `v0.0.0` đến **`v0.10.4`**. Mỗi mốc ghi rõ:
 1. **Công nghệ / kỹ thuật áp dụng** (kèm link tài liệu gốc & spec/code nội bộ).
 2. **Vấn đề / điểm nghẽn được khắc phục**.
-3. **Kết quả đo thực tế** (trên máy chuẩn `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics`, model `Qwen3-0.6B` & `MiniMind-3`).
+3. **Kết quả đo thực tế** (trên máy chuẩn `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics` cho CPU/`wgpu`/Vulkan và `Google Colab NVIDIA Tesla T4` cho Native CUDA `v0.10.x`, model `Qwen3-0.6B` & `MiniMind-3`).
 
 > Mốc so sánh đối thủ: **`llama.cpp b13141`** (Vulkan `-ngl 99 -fa 1` trên `qwen3-0.6b-q4_k_m-pad.gguf`): `pp512 / tg128` = **`2393.88 / 79.79 tok/s`** (`kv=q8_0`), **`2594.68 / 79.94 tok/s`** (`kv=f16`).
 
 ---
 
-## Bảng tổng quan tiến hóa (`v0` → `v0.9.3`)
+## Bảng tổng quan tiến hóa (`v0` → `v0.10.4`)
 
 | Phiên bản | Commit / Trạng thái | `Qwen3-0.6B` `pp512 / tg128` | Cột mốc chính |
 |---|---|---:|---|
@@ -41,7 +41,22 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`m
 | **`v0.10.1`** *(Gói 4 tối ưu CUDA)* | `d2d1ce1` | **`kv=f16`**: `3166.5 / 227.7` · **`kv=q8`**: `3171.2 / 225.1` · **`ngram`**: **`244.4`** | `32/32`-lane `dp4a`, 4-warp GQA Split-K + tiled GQA FA2, `BK=64` WMMA, `lm_head` token cuối (**`+3.60×` decode, `+6.36×` `pp2048`**) |
 | **`v0.10.2`** *(Gói tối ưu CUDA v2)* | `7cb0712` | **`kv=f16`**: **`8841.6 / 222.5`** · **`ngram`**: **`396.7`** *(+40.5% vs `llama.cpp`)* · **`KVBits pp2048`**: **`1607.3 / 121.1`** | Gộp residual `attn_out` + `Q8_1` trong Split-K-16, `Auto` pre-warmed `cuBLASLt`, `dequant_f16` `uint2`, greedy GPU `batch_argmax` |
 | **`v0.10.3`** *(WMMA FA2 + SWAR)* | `2e1b207` | **`kv=f16`**: **`12138.5 / 235.7`** · **`kv=q8`**: **`11737.5 / 235.5`** · **`ngram K=8`**: **`438.9`** | **Thắng `llama.cpp` 4/6 hạng mục** (`pp512 q8/f16`, `tg128 q8`, `ngram 1.94×`); `pp2048`: `6376.0 / 203.7` (`+89%`), `KVBits`: `1655.2 / 123.2` |
-| **`v0.10.4`** *(Reg-WMMA + Unroll-4)* | hiện tại | *chờ đo lại trên Colab GPU* | `accO[8]` register-resident WMMA FA2, `uint4`/Unroll-4 `Q4_K`/`Q6_K`, mixed `QKV`, IEEE RoPE, 1-pass `pp2048`, 4-warp `ops`/`reduce`, sửa `cuda_parity` `6/6` |
+| **`v0.10.4`** *(Reg-WMMA + Unroll-4)* | `76d72a0` | **`kv=f16`**: **`9220.7 / 260.7`** · **`kv=q8`**: **`8944.2 / 259.1`** · **`ngram K=8`**: **`463.7`** | `6/6` `cuda_parity` PASS; decode `+10.6–11.8%` (`pp2048`: `6658.8 / 227.8`, `KVBits`: `1691.6 / 129.3`); phát hiện nút thắt `double log/exp` RoPE |
+
+### Tiến trình benchmark Native CUDA (`v0.10.0` → `v0.10.4` vs `llama.cpp`)
+
+Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn vị: `tok/s`, `pp / tg`).
+
+| Phiên bản | `kv=q8 pp512/tg128` | `kv=f16 pp512/tg128` | `kv=q8 pp2048/tg128` | `ngram K=4 / K=8` | `KVBits r=64 pp2048` | `cuda_parity` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`v0.10.0`** (`ac96d85`) | `721.0 / 50.8` | `1271.6 / 63.3` | `340.4 / 27.0` | `44.9` / — | `893.0 / 58.3` | `5/5` (`1.56s`) |
+| **`v0.10.1`** (`d2d1ce1`) | `3149.7 / 225.1` *(No-Graphs)* | `3166.5 / 227.7` | `2058.8 / 171.8` | `244.4` / — | — | `5/5` (`1.65s`) |
+| **`v0.10.2`** (`7cb0712`) | `8805.9 / 219.7` *(No-Graphs)* | `8841.6 / 222.5` | `3370.9 / 186.1` | `396.7` / — | `1607.3 / 121.1` | `5/5` (`1.51s`) |
+| **`v0.10.3`** (`2e1b207`) | **`11737.5 / 234.4`** *(`cuBLASLt`)* | **`12138.5 / 235.7`** | `6376.0 / 203.7` | `391.8` / `438.9` | `1655.2 / 123.2` | `5/6` |
+| **`v0.10.4`** (`76d72a0`) | `8944.2 / 258.5` *(No-Graphs)* · `8942.7 /` **`259.1`** *(`cuBLASLt`)* | `9220.7 /` **`260.7`** | **`6658.8 / 227.8`** | **`409.3`** / **`463.7`** | **`1691.6 / 129.3`** | **`6/6` (`2.45s`)** |
+| **`llama.cpp` CUDA** *(phiên `v0.10.4`)* | `10274.7 / 285.4` | `10942.8 / 287.9` | `9085.1 / 284.7` | — | — | — |
+
+> Lưu ý phương pháp đo: `llama-bench` đo `tg128` tại KV cache rỗng (`-d 0`), trong khi `acme-engine bench` giải mã `tg128` ở đúng độ sâu KV sau prompt (`pos=512..639` cho `pp512` và `pos=2048..2175` cho `pp2048`). Các bản `v0.10.0`–`v0.10.4` cũng ghi nhận dao động nhẹ từ GPU Colab dùng chung theo từng phiên (`llama.cpp` `kv=q8_0 pp512/tg128`: `8990.3/247.8` ở `v0.10.0`, `9762.3/281.4` ở `v0.10.1`, `10164.9/282.4` ở `v0.10.2`, `9268.7/226.1` ở `v0.10.3`, `10274.7/285.4` ở `v0.10.4`).
 
 ---
 
@@ -403,6 +418,13 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`m
   - **`CUDA Graphs` (`cuGraphLaunch`)** bật mặc định cho decode `B=1` (`ACME_CUDA_GRAPHS=0` để tắt), chỉ cập nhật `[token_id, pos]` (8 byte) trước mỗi lượt launch.
   - Ưu tiên backend tự động: **`cuda` → `vulkan` → `wgpu` → `cpu`** (`--gpu-backend auto|cuda|vulkan|wgpu`).
   - Bổ sung **notebook Colab 1-click** [`notebooks/acme_engine_cuda_colab.ipynb`](../notebooks/acme_engine_cuda_colab.ipynb), [`scripts/build_cuda.sh`](../scripts/build_cuda.sh) và [`tests/cuda_parity.rs`](../tests/cuda_parity.rs) (`MM_REQUIRE_CUDA=1`, kèm test `KVBits`).
+- **Kết quả đo thật trên Colab NVIDIA GPU (`Qwen3-0.6B Q4_K_M`, `ac96d85`, `5/5` `cuda_parity` PASS trong `1.56s`, `1-cos = 2.65e-8`):**
+  - `MMQ + Split-K + Graphs (kv=q8, pp512/tg128)`: `721.0 / 50.8 tok/s` (`cuBLASLt`: `422.5 / 50.3`, `No-SplitK`: `824.0 / 15.6`, `No-Graphs`: `820.0 / 50.2`)
+  - `MMQ + Split-K + Graphs (kv=f16, pp512/tg128)`: `1.271,6 / 63,3 tok/s`
+  - `MMQ + Split-K + Graphs (kv=q8, pp2048/tg128)`: `340,4 / 27,0 tok/s`
+  - `--draft-ngram 3 (K=4, 100% accept, kv=q8)`: `800,2 / 44,9 tok/s`
+  - `KVBits r=64 (ctx=2304, 4.4 MB KV, nén 56.9×)`: `893,0 / 58,3 tok/s`
+  - Tham chiếu `llama.cpp` CUDA (cùng phiên đo): `kv=q8_0 pp512/tg128` `8.990,3 / 247,8`, `kv=f16` `10.456,7 / 272,1`, `kv=q8_0 pp2048` `8.000,1 / 261,6`.
 - **Lưu ý kiểm chứng:** Máy phát triển cục bộ dùng GPU AMD (không có `nvcc`/`nvidia-smi`), nên đã xác minh bằng `ACME_CUDA_CHECK_ONLY=1` trên **7 target `clippy`**, `PROC_MACRO_CUDA=0`, kiểm đếm tĩnh **54/54 ký hiệu kernel**, kiểm tra JSON/flag notebook, unit test và toàn bộ test hồi quy Vulkan. Mở notebook Colab (T4/L4/A100) hoặc chạy `./scripts/build_cuda.sh` trên máy NVIDIA GPU để biên dịch `.fatbin` và đo benchmark phần cứng thật.
 - **Giới hạn đã biết ở `v0.10.0`:** `KVBits` trên CUDA hiện chỉ hỗ trợ `--kv-mode strict` (chưa hỗ trợ `shift`); `profile-kernels` báo lỗi rõ ràng nếu truyền `--gpu-backend cuda`.
 
@@ -471,3 +493,15 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`m
   3. **Register-resident WMMA FA2 & 2×-unrolled Split-K (`cuda/flash_attn.cu`):** Giữ `accO[8]` nằm nguyên trong thanh ghi `wmma::accumulator` xuyên suốt `k0`, chỉ đưa qua `sTile` khi `__all_sync` phát hiện thực sự có rescale `alpha` (cắt ~90% lượt ghi/đọc SMEM), và ghi output trong `if (warp_active)` an toàn khi `batch % 16 != 0`; unroll 2× prefetch K/V cho `Fast Path A (Q8_G)` & `Fast Path B (F16)` trong `splitk_part`; nâng `splitk_reduce` lên 4 warp/block.
   4. **1-pass `pp2048` prefill & giữ VRAM gọn (`src/gpu_cuda/session.rs`, `src/gpu_backend.rs`, `src/model/forward.rs`):** Tự scale `eff_prefill_batch` lên tới `2048` cho CUDA (qua `BackendSession::effective_prefill_chunk`, giữ nguyên giới hạn `512` của `Vulkan`/`wgpu` TDR), giới hạn `logits_rows = MAX_VERIFY_BATCH (16)` để tiết kiệm ~300 MB VRAM, pre-warm `cuBLASLt` cả `512` lẫn `batch_cap`, và dùng `LastToken` cho `run_forward_*` khi `batch > 16`.
   5. **Sửa `test_cuda_hd128_q4km_wmma_fa2_and_swar_parity` (`tests/cuda_parity.rs`):** Đổi trọng số 1D rank-2 sang ma trận full-rank trộn số nguyên tố 2D `mat_fn(cols, seed)`, so cùng `kv_type`, sửa `cos_tol: 1e-2` (`1 - cos <= 0.01`), `abs_tol: 0.5` và bổ sung assertion `top5_overlap >= 4`, `kl_div < 1e-2`.
+- **Kết quả đo thật trên Colab NVIDIA GPU (`Qwen3-0.6B Q4_K_M`, `76d72a0`, `6/6` `cuda_parity` PASS trong `2.45s`, `1-cos = 3.38e-10`):**
+  - `Auto + Split-K-16 + Graphs (kv=f16, pp512/tg128)`: **`9.220,7 / 260,7 tok/s`** (`+10.6%` decode so với `v0.10.3` `235,7`)
+  - `Auto + No-Graphs (kv=q8, pp512/tg128)`: **`8.944,2 / 258,5 tok/s`**
+  - `cuBLASLt + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`8.942,7 / 259,1 tok/s`** (`+10.5%` decode so với `v0.10.3` `234,4`)
+  - `Auto + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`7.734,3 / 254,6 tok/s`**
+  - `MMQ + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: `2.948,6 / 237,9 tok/s`
+  - `Auto 1-Pass pp2048 + Reg-WMMA FA2 (kv=q8, pp2048/tg128)`: **`6.658,8 / 227,8 tok/s`** (`+4.4%` prefill / `+11.8%` decode so với `v0.10.3` `6.376,0 / 203,7`)
+  - `--draft-ngram 3 (K=4, 100% accept, kv=q8)`: **`8.803,4 / 409,3 tok/s`**
+  - `--draft-ngram 3 -k 8 --draft-adaptive (K=8, 94.1% accept, kv=q8)`: **`8.803,0 / 463,7 tok/s`** (**`+62.5%` vượt `llama.cpp` `285,4`**)
+  - `KVBits r=64 (ctx=2304, 4.4 MB KV, nén 56.9×)`: **`1.691,6 / 129,3 tok/s`**
+  - Tham chiếu `llama.cpp` CUDA (cùng file GGUF): `kv=q8_0 pp512/tg128` **`10.274,7 / 285,4`**, `kv=f16 pp512/tg128` **`10.942,8 / 287,9`**, `kv=q8_0 pp2048/tg128` **`9.085,1 / 284,7`** (lưu ý `llama-bench` đo `tg128` ở KV rỗng `-d 0`, còn ACME đo tại độ sâu KV `512`/`2048`).
+  - *Chẩn đoán cho `v0.10.5`:* `double log()/exp()` trong `acme_rope_sincos` làm chậm prefill trên Tesla T4 (`1:32` FP64 rate, ~`13 ms` ở `pp512`, ~`53 ms` ở `pp2048`); precompute bảng `512 B` `rope_inv_freq` + gộp `rmsnorm_f16`/`swiglu_f16` và `Q6_K` 4-row/warp dự kiến kéo cả prefill lẫn decode vượt mốc `v0.10.3`/`llama.cpp`.

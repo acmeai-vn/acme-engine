@@ -4,16 +4,16 @@
 
 # Version & Technology History — ACME Engine (`acme-engine`)
 
-This document tracks every release of **ACME Engine (`acme-engine`, originally developed as Engine B / `minimind-engine`)** from `v0.0.0` through **`v0.9.3`**. Each milestone documents:
+This document tracks every release of **ACME Engine (`acme-engine`, originally developed as Engine B / `minimind-engine`)** from `v0.0.0` through **`v0.10.4`**. Each milestone documents:
 1. **Technologies & techniques applied** (with upstream paper/documentation links and internal specs/code).
 2. **Bottlenecks or problems solved**.
-3. **Measured results** (on reference hardware `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics`, models `Qwen3-0.6B` and `MiniMind-3`).
+3. **Measured results** (on reference hardware `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics` for CPU/`wgpu`/Vulkan and `Google Colab NVIDIA Tesla T4` for Native CUDA `v0.10.x`, models `Qwen3-0.6B` and `MiniMind-3`).
 
 > Competitor baseline: **`llama.cpp b13141`** (Vulkan `-ngl 99 -fa 1` on `qwen3-0.6b-q4_k_m-pad.gguf`): `pp512 / tg128` = **`2393.88 / 79.79 tok/s`** (`kv=q8_0`), **`2594.68 / 79.94 tok/s`** (`kv=f16`).
 
 ---
 
-## Evolution Overview (`v0` → `v0.9.3`)
+## Evolution Overview (`v0` → `v0.10.4`)
 
 | Version | Commit / Status | `Qwen3-0.6B` `pp512 / tg128` | Key Milestone |
 |---|---|---:|---|
@@ -41,7 +41,22 @@ This document tracks every release of **ACME Engine (`acme-engine`, originally d
 | **`v0.10.1`** *(CUDA 4-Point Pack)* | `d2d1ce1` | **`kv=f16`**: `3166.5 / 227.7` · **`kv=q8`**: `3171.2 / 225.1` · **`ngram`**: **`244.4`** | `32/32`-lane `dp4a`, 4-warp GQA Split-K + tiled GQA FA2, `BK=64` WMMA, last-token `lm_head` (**`+3.60×` decode, `+6.36×` `pp2048`**) |
 | **`v0.10.2`** *(CUDA Opt Pack)* | `7cb0712` | **`kv=f16`**: **`8841.6 / 222.5`** · **`ngram`**: **`396.7`** *(+40.5% vs `llama.cpp`)* · **`KVBits pp2048`**: **`1607.3 / 121.1`** | Decode fusion (`attn_out` residual + `Q8_1` in Split-K-16), `Auto` pre-warmed `cuBLASLt`, vectorized `dequant_f16`, greedy GPU `batch_argmax` |
 | **`v0.10.3`** *(WMMA FA2 + SWAR)* | `2e1b207` | **`kv=f16`**: **`12,138.5 / 235.7`** · **`kv=q8`**: **`11,737.5 / 235.5`** · **`ngram K=8`**: **`438.9`** | **Beats `llama.cpp` on 4/6 metrics** (`pp512 q8/f16`, `tg128 q8`, `ngram 1.94×`); `pp2048`: `6,376.0 / 203.7` (`+89%`), `KVBits`: `1,655.2 / 123.2` |
-| **`v0.10.4`** *(Reg-WMMA + Unroll-4)* | current | *pending Colab GPU run* | Register-resident WMMA FA2 `accO[8]`, `uint4`/Unroll-4 `Q4_K`/`Q6_K`, mixed `QKV`, IEEE RoPE, 1-pass `pp2048`, 4-warp `ops`/`reduce`, `cuda_parity` `6/6` fix |
+| **`v0.10.4`** *(Reg-WMMA + Unroll-4)* | `76d72a0` | **`kv=f16`**: **`9,220.7 / 260.7`** · **`kv=q8`**: **`8,944.2 / 259.1`** · **`ngram K=8`**: **`463.7`** | `6/6` `cuda_parity` PASS; decode `+10.6–11.8%` (`pp2048`: `6,658.8 / 227.8`, `KVBits`: `1,691.6 / 129.3`); identified `double log/exp` RoPE bottleneck |
+
+### Native CUDA Benchmark Progression (`v0.10.0` → `v0.10.4` vs `llama.cpp`)
+
+Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok/s`, `pp / tg`).
+
+| Version | `kv=q8 pp512/tg128` | `kv=f16 pp512/tg128` | `kv=q8 pp2048/tg128` | `ngram K=4 / K=8` | `KVBits r=64 pp2048` | `cuda_parity` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`v0.10.0`** (`ac96d85`) | `721.0 / 50.8` | `1,271.6 / 63.3` | `340.4 / 27.0` | `44.9` / — | `893.0 / 58.3` | `5/5` (`1.56s`) |
+| **`v0.10.1`** (`d2d1ce1`) | `3,149.7 / 225.1` *(No-Graphs)* | `3,166.5 / 227.7` | `2,058.8 / 171.8` | `244.4` / — | — | `5/5` (`1.65s`) |
+| **`v0.10.2`** (`7cb0712`) | `8,805.9 / 219.7` *(No-Graphs)* | `8,841.6 / 222.5` | `3,370.9 / 186.1` | `396.7` / — | `1,607.3 / 121.1` | `5/5` (`1.51s`) |
+| **`v0.10.3`** (`2e1b207`) | **`11,737.5 / 234.4`** *(`cuBLASLt`)* | **`12,138.5 / 235.7`** | `6,376.0 / 203.7` | `391.8` / `438.9` | `1,655.2 / 123.2` | `5/6` |
+| **`v0.10.4`** (`76d72a0`) | `8,944.2 / 258.5` *(No-Graphs)* · `8,942.7 /` **`259.1`** *(`cuBLASLt`)* | `9,220.7 /` **`260.7`** | **`6,658.8 / 227.8`** | **`409.3`** / **`463.7`** | **`1,691.6 / 129.3`** | **`6/6` (`2.45s`)** |
+| **`llama.cpp` CUDA** *(`v0.10.4` session)* | `10,274.7 / 285.4` | `10,942.8 / 287.9` | `9,085.1 / 284.7` | — | — | — |
+
+> Measurement note: `llama-bench` measures `tg128` at an empty KV cache (`-d 0`), whereas `acme-engine bench` decodes `tg128` at full prompt KV depth (`pos=512..639` for `pp512`, `pos=2048..2175` for `pp2048`). Sessions on shared Colab GPUs also exhibit minor run-to-run clock variance (`llama.cpp` `kv=q8_0 pp512/tg128`: `8,990.3/247.8` in `v0.10.0`, `9,762.3/281.4` in `v0.10.1`, `10,164.9/282.4` in `v0.10.2`, `9,268.7/226.1` in `v0.10.3`, `10,274.7/285.4` in `v0.10.4`).
 
 ---
 
@@ -371,6 +386,13 @@ This document tracks every release of **ACME Engine (`acme-engine`, originally d
   - **CUDA Graphs (`cuGraphLaunch`)** enabled by default for `B=1` token decode (`ACME_CUDA_GRAPHS=0` to disable), updating `[token_id, pos]` via one 8-byte HtoD copy per step.
   - Auto backend priority: **`cuda` → `vulkan` → `wgpu` → `cpu`** (`--gpu-backend auto|cuda|vulkan|wgpu`).
   - Added **1-click Google Colab notebook** [`notebooks/acme_engine_cuda_colab.ipynb`](../notebooks/acme_engine_cuda_colab.ipynb), [`scripts/build_cuda.sh`](../scripts/build_cuda.sh), and [`tests/cuda_parity.rs`](../tests/cuda_parity.rs) (`MM_REQUIRE_CUDA=1`, including `KVBits` parity).
+- **Measured on real NVIDIA Colab GPU (`Qwen3-0.6B Q4_K_M`, `ac96d85`, `5/5` `cuda_parity` PASS in `1.56s`, `1-cos = 2.65e-8`):**
+  - `MMQ + Split-K + Graphs (kv=q8, pp512/tg128)`: `721.0 / 50.8 tok/s` (`cuBLASLt`: `422.5 / 50.3`, `No-SplitK`: `824.0 / 15.6`, `No-Graphs`: `820.0 / 50.2`)
+  - `MMQ + Split-K + Graphs (kv=f16, pp512/tg128)`: `1,271.6 / 63.3 tok/s`
+  - `MMQ + Split-K + Graphs (kv=q8, pp2048/tg128)`: `340.4 / 27.0 tok/s`
+  - `--draft-ngram 3 (K=4, 100% accept, kv=q8)`: `800.2 / 44.9 tok/s`
+  - `KVBits r=64 (ctx=2304, 4.4 MB KV, 56.9× compression)`: `893.0 / 58.3 tok/s`
+  - Reference `llama.cpp` CUDA (same session): `kv=q8_0 pp512/tg128` `8,990.3 / 247.8`, `kv=f16` `10,456.7 / 272.1`, `kv=q8_0 pp2048` `8,000.1 / 261.6`.
 - **Verification note:** Because the local development host is AMD without `nvcc`/`nvidia-smi`, local verification runs `ACME_CUDA_CHECK_ONLY=1` 7-target `clippy`, `PROC_MACRO_CUDA=0`, static **54/54** kernel symbol audit, notebook JSON/flag check, unit tests, and full Vulkan regression tests. Run the Colab notebook (T4/L4/A100) or `./scripts/build_cuda.sh` on an NVIDIA GPU host for full `.fatbin` compilation and hardware parity benchmarks.
 - **Known `v0.10.0` scope limit:** `KVBits` on CUDA currently requires `--kv-mode strict` (no `shift`); `profile-kernels` reports a clear message if `--gpu-backend cuda` is explicitly requested.
 
@@ -439,3 +461,15 @@ This document tracks every release of **ACME Engine (`acme-engine`, originally d
   3. **Register-resident WMMA FA2 & 2×-unrolled Split-K (`cuda/flash_attn.cu`):** Kept `accO[8]` directly inside `wmma::accumulator` registers across `k0` tiles, staging through `sTile` only when `__all_sync` detects actual `alpha` rescaling (~90% less SMEM traffic), with warp-uniform `if (warp_active)` output stores safe for `batch % 16 != 0`; 2×-unrolled K/V prefetch in `splitk_part` (`Q8_G` and `F16` fast paths); upgraded `splitk_reduce` to 4 warps/block.
   4. **1-pass `pp2048` prefill & VRAM cap (`src/gpu_cuda/session.rs`, `src/gpu_backend.rs`, `src/model/forward.rs`):** Auto-scaled CUDA `eff_prefill_batch` up to `2048` via `BackendSession::effective_prefill_chunk` (preserving `512` cap for `Vulkan`/`wgpu` TDR), capped `logits_rows = MAX_VERIFY_BATCH (16)` (~300 MB VRAM saved), pre-warmed `cuBLASLt` at both `512` and `batch_cap`, and used `LastToken` for `run_forward_*` when `batch > 16`.
   5. **Fixed `test_cuda_hd128_q4km_wmma_fa2_and_swar_parity` (`tests/cuda_parity.rs`):** Replaced rank-2 1D weights with 2D prime-mixed full-rank `mat_fn(cols, seed)`, matched `kv_type` on CPU ref, fixed `cos_tol: 1e-2` (`1 - cos <= 0.01`), `abs_tol: 0.5`, and added `top5_overlap >= 4` / `kl_div < 1e-2` checks.
+- **Measured on real NVIDIA Colab GPU (`Qwen3-0.6B Q4_K_M`, `76d72a0`, `6/6` `cuda_parity` PASS in `2.45s`, `1-cos = 3.38e-10`):**
+  - `Auto + Split-K-16 + Graphs (kv=f16, pp512/tg128)`: **`9,220.7 / 260.7 tok/s`** (`+10.6%` decode vs `v0.10.3` `235.7`)
+  - `Auto + No-Graphs (kv=q8, pp512/tg128)`: **`8,944.2 / 258.5 tok/s`**
+  - `cuBLASLt + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`8,942.7 / 259.1 tok/s`** (`+10.5%` decode vs `v0.10.3` `234.4`)
+  - `Auto + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`7,734.3 / 254.6 tok/s`**
+  - `MMQ + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: `2,948.6 / 237.9 tok/s`
+  - `Auto 1-Pass pp2048 + Reg-WMMA FA2 (kv=q8, pp2048/tg128)`: **`6,658.8 / 227.8 tok/s`** (`+4.4%` prefill / `+11.8%` decode vs `v0.10.3` `6,376.0 / 203.7`)
+  - `--draft-ngram 3 (K=4, 100% accept, kv=q8)`: **`8,803.4 / 409.3 tok/s`**
+  - `--draft-ngram 3 -k 8 --draft-adaptive (K=8, 94.1% accept, kv=q8)`: **`8,803.0 / 463.7 tok/s`** (**`+62.5%` faster than `llama.cpp` `285.4`**)
+  - `KVBits r=64 (ctx=2304, 4.4 MB KV, 56.9× compression)`: **`1,691.6 / 129.3 tok/s`**
+  - Reference `llama.cpp` CUDA (same GGUF): `kv=q8_0 pp512/tg128` **`10,274.7 / 285.4`**, `kv=f16 pp512/tg128` **`10,942.8 / 287.9`**, `kv=q8_0 pp2048/tg128` **`9,085.1 / 284.7`** (note: `llama-bench` decodes `tg128` at empty KV `-d 0`, while ACME decodes at KV depth `512`/`2048`).
+  - *Diagnosis for `v0.10.5`:* `double log()/exp()` in `acme_rope_sincos` slowed prefill on Tesla T4 (`1:32` FP64 rate, ~`13 ms` at `pp512`, ~`53 ms` at `pp2048`); precomputing a `512 B` `rope_inv_freq` table plus fused `rmsnorm_f16`/`swiglu_f16` and 4-row/warp `Q6_K` is expected to push both prefill and decode past `v0.10.3`/`llama.cpp`.
