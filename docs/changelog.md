@@ -765,4 +765,19 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
 | *`llama.cpp` CUDA (`kv=q8_0` / `f16` `pp512`, `q8_0` `pp2048`, `-d 0`)* | `9,845.0` / `11,398.5` / `8,944.2` | `273.5` / `289.2` / `281.6` | — | Default `llama-bench` (empty KV) |
 | *`llama.cpp` CUDA fair-depth (`kv=q8_0 -d 512`, `kv=f16 -d 512`, `kv=q8_0 -d 2048`)* | — | **`254.3`** / **`266.4`** / **`220.4`** | — | **ACME sweeps 7/7 fair-depth targets** |
 
-- **`v0.11.2` Summary:** Beyond adding reproducible multi-run statistics and `TTFT`/`TPOT` `p50/p95/p99` telemetry, the live Colab T4 run confirmed ultra-tight tail latency (**`tpot p99 = 3.93 ms`** on `kv=f16`, **`4.02 ms`** on `kv=q8`, **`4.70 ms`** on `pp2048`) and delivered a **complete 7/7 fair-depth sweep** (including ACME Engine's first-ever `kv=f16 -d 512` decode win: `266.6` vs `266.4 tok/s`, **`19,299.6`** `pp512 q8`, **`16,372.5`** `pp2048`, and **`1,775.1 / 131.7`** `KVBits r=64`). *(Optional Cell 10 `RUN_MULTI_CONC_BENCH` / `RUN_QWEN3_4B` was not enabled in this run.)*
+- **`v0.11.2` Summary:** Beyond adding reproducible multi-run statistics and `TTFT`/`TPOT` `p50/p95/p99` telemetry, the live Colab T4 run confirmed ultra-tight tail latency (**`tpot p99 = 3.93 ms`** on `kv=f16`, **`4.02 ms`** on `kv=q8`, **`4.70 ms`** on `pp2048`) and delivered a **complete 7/7 fair-depth sweep** (including ACME Engine's first-ever `kv=f16 -d 512` decode win: `266.6` vs `266.4 tok/s`, **`19,299.6`** `pp512 q8`, **`16,372.5`** `pp2048`, and **`1,775.1 / 131.7`** `KVBits r=64`).
+
+- **Multi-run statistical & concurrent serving verification (`Cell 10`, `Qwen3-0.6B-Q4_K_M`, `kv=q8`):**
+  - **`bench --runs 5 --warmup 1`** (`pp512/tg128`, `load=1695.3 ms`, `rss=1198 MB`, `kv=126.0 MB`):
+    - Prefill: **`17,856.3 ± 974.8 tok/s`** (`p50=18,275.9`, `min=16,123.9`, `max=18,439.9` — **`+81.4%` / `1.81×`** vs `llama.cpp` `9,845.0`)
+    - Decode: **`261.3 ± 3.5 tok/s`** (`p50=262.7`, `min=255.1`, `max=263.0` — **`+2.8%`** vs `llama.cpp -d 512` `254.3`; even `min=255.1` beats `254.3` on 5/5 runs)
+    - `TTFT`: **`29.0 ± 1.7 ms`** (`p50=28.3`, `p95=31.3`, `p99=31.9`) · `TPOT`: **`3.83 ± 0.14 ms`** (`p50=3.78`, `p95=4.31`, `p99=4.34`)
+  - **`acme-engine serve --parallel 4 --ctx-size 8192`** (`prompt=256`, `max_tokens=64`, `8 req/level`, `0` errors / `0` HTTP `503`):
+
+| Concurrency | OK/Total | `503` | `Agg tok/s` | `Req/s` | `TTFT mean±std (p50/p95/p99 ms)` | `TPOT mean±std (p50/p95/p99 ms)` | `E2E p95 ms` |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| `1` | `8/8` | `0` | **`232.5`** | `3.63` | `12.4±3.3 (12.3/16.3/16.4)` | `4.16±0.03 (4.17/4.19/4.19)` | `278.7` |
+| `4` | `8/8` | `0` | `208.5` | `3.26` | `98.7±128.6 (18.5/310.5/345.1)` | `17.65±1.44 (17.16/19.79/20.03)` | `1417.6` |
+| `8` | `8/8` | `0` | **`231.3`** | `3.61` | `581.5±585.1 (577.9/1150.0/1155.1)` | `17.05±0.17 (17.08/17.21/17.22)` | `2209.1` |
+
+  - *Root-cause note for `c=4/8`:* In [`src/model/forward.rs`](../src/model/forward.rs), `batched_decode_step` currently falls back to sequential `sess.step(tok)` per slot when `s.is_full_gpu()`, so `c=4` reads weights `4×` per step (`TPOT` `4.16 → 17.65 ms`, flat `Agg tok/s ~208–232`), and `c=8` queues requests 5–8 behind the 4 slots (`TTFT p50 = 577.9 ms`, `0` errors). True **GPU Batched Decode** is the top `3×–5×` multi-client target for `v0.12.0`. *(The earlier `Qwen3-4B` Cell 10 step hit `SIGKILL` during HF FP16 conversion; updated to download prebuilt `Qwen/Qwen3-4B-GGUF` `Q4_K_M` directly.)*

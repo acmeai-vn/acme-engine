@@ -529,6 +529,17 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` (đơn vị: `tok/s`, `pp / tg`). Số đo chi t
 
 > Lưu ý: **`v0.11.2` (`93c68e9`, `6/6` `cuda_parity` PASS trong `3.06s`)** xác nhận **`0 bytes stack frame / 0 bytes spill`** qua `ptxas -v` (SMEM `17,920 B`), đo kèm độ trễ `TTFT`/`TPOT` (`p99 = 3.93 ms` ở `kv=f16`, `4.02 ms` ở `kv=q8` No-Graphs, `4.70 ms` ở `pp2048`), và **thắng trọn 7/7 mốc fair-depth** — gồm lần đầu thắng cả **`kv=f16 -d 512` (`266.6` vs `266.4`, `+0.1%`)**, **`pp512 q8` `19,299.6` (`+96.0%` / `1.96×`)**, **`pp512 f16` `18,260.5` (`+60.2%`)**, **`pp2048` `16,372.5 / 229.9` (`+83.1%` / `+4.3%`)**, **`ngram K=8` `448.6` (`1.76×`)**, và kỷ lục **`KVBits r=64` (`1,775.1 / 131.7`)**. `llama-bench` mặc định đo `tg128` tại KV cache rỗng (`-d 0`), còn `-d 512` / `-d 2048` khớp đúng độ sâu KV của `acme-engine bench` (`pos=512..639` / `2048..2175`).
 
+**Kiểm chứng thống kê đa lượt (`--runs 5`, `kv=q8`) & tải đồng thời (`serve --parallel 4`, `0` lỗi / `0` `503`):**
+- `bench --runs 5 --warmup 1`: prefill **`17,856.3 ± 974.8 tok/s`** (`p50=18,275.9`), decode **`261.3 ± 3.5 tok/s`** (`p50=262.7`, `min=255.1 > 254.3` `-d 512` trên cả 5/5 lượt), `TTFT 29.0 ± 1.7 ms` (`p95=31.3`), `TPOT 3.83 ± 0.14 ms` (`p95=4.31`, `p99=4.34`).
+
+| Concurrency (`prompt=256`, `max=64`) | OK/Total | `503` | `Agg tok/s` | `TTFT (p50/p95/p99 ms)` | `TPOT (p50/p95/p99 ms)` | `E2E p95 ms` |
+|---:|---:|---:|---:|---:|---:|---:|
+| `1` | `8/8` | `0` | **`232.5`** | `12.3/16.3/16.4` | `4.17/4.19/4.19` | `278.7` |
+| `4` | `8/8` | `0` | `208.5` | `18.5/310.5/345.1` | `17.16/19.79/20.03` | `1417.6` |
+| `8` | `8/8` | `0` | **`231.3`** | `577.9/1150.0/1155.1` | `17.08/17.21/17.22` | `2209.1` |
+
+*(Hiện `batched_decode_step` ở `src/model/forward.rs` đang fallback tuần tự `sess.step(tok)` trên full-GPU nên `Agg tok/s` đi ngang ở `c=4/8`; GPU Batched Decode là nâng cấp trọng tâm kế tiếp.)*
+
 ```bash
 # Build & chạy thử trên máy NVIDIA sm_75+ (hoặc mở notebooks/acme_engine_cuda_colab.ipynb trên Colab)
 ./scripts/build_cuda.sh

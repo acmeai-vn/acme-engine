@@ -467,6 +467,17 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` (units: `tok/s`, `pp / tg`). Full per-release br
 
 > Note: **`v0.11.2` (`93c68e9`, `6/6` `cuda_parity` PASS in `3.06s`)** confirmed **`0 bytes stack frame / 0 bytes spill`** in `ptxas -v` (`17,920 B` smem), captured `TTFT`/`TPOT` latency telemetry (`p99 = 3.93 ms` on `kv=f16`, `4.02 ms` on `kv=q8` No-Graphs, `4.70 ms` on `pp2048`), and achieved a **complete 7/7 fair-depth sweep** — including ACME Engine's first-ever **`kv=f16 -d 512` decode win (`266.6` vs `266.4`, `+0.1%`)**, **`pp512 q8` `19,299.6` (`+96.0%` / `1.96×`)**, **`pp512 f16` `18,260.5` (`+60.2%`)**, **`pp2048` `16,372.5 / 229.9` (`+83.1%` / `+4.3%`)**, **`ngram K=8` `448.6` (`1.76×`)**, and an all-time **`KVBits r=64` record (`1,775.1 / 131.7`)**. Default `llama-bench` measures `tg128` at an empty KV cache (`-d 0`), while `-d 512` / `-d 2048` match `acme-engine bench` depth (`pos=512..639` / `2048..2175`).
 
+**Multi-run statistical (`--runs 5`, `kv=q8`) & concurrent serving (`serve --parallel 4`, `0` errors / `0` `503`):**
+- `bench --runs 5 --warmup 1`: prefill **`17,856.3 ± 974.8 tok/s`** (`p50=18,275.9`), decode **`261.3 ± 3.5 tok/s`** (`p50=262.7`, `min=255.1 > 254.3` `-d 512` on all 5/5 runs), `TTFT 29.0 ± 1.7 ms` (`p95=31.3`), `TPOT 3.83 ± 0.14 ms` (`p95=4.31`, `p99=4.34`).
+
+| Concurrency (`prompt=256`, `max=64`) | OK/Total | `503` | `Agg tok/s` | `TTFT (p50/p95/p99 ms)` | `TPOT (p50/p95/p99 ms)` | `E2E p95 ms` |
+|---:|---:|---:|---:|---:|---:|---:|
+| `1` | `8/8` | `0` | **`232.5`** | `12.3/16.3/16.4` | `4.17/4.19/4.19` | `278.7` |
+| `4` | `8/8` | `0` | `208.5` | `18.5/310.5/345.1` | `17.16/19.79/20.03` | `1417.6` |
+| `8` | `8/8` | `0` | **`231.3`** | `577.9/1150.0/1155.1` | `17.08/17.21/17.22` | `2209.1` |
+
+*(Currently `batched_decode_step` in `src/model/forward.rs` falls back to sequential `sess.step(tok)` on full-GPU, explaining the flat `Agg tok/s` at `c=4/8`; true GPU Batched Decode is the next concurrency multiplier.)*
+
 ```bash
 # Build & verify on any NVIDIA sm_75+ host (or run notebooks/acme_engine_cuda_colab.ipynb on Colab)
 ./scripts/build_cuda.sh
