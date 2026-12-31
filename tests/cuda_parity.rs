@@ -4,7 +4,11 @@
 use acme_engine::cuda_build_spec::{
     parse_nvcc_list_gpu_code, resolve_cuda_arch_flags, EXPECTED_KERNEL_STEMS, MIN_SUPPORTED_SM,
 };
-use acme_engine::gpu_backend::{check_backend_compile_support, row_major_gemm_to_col_major};
+use acme_engine::gpu_backend::{
+    check_backend_compile_support, cuda_w_f16_scratch_bytes, row_major_gemm_to_col_major,
+    row_major_gemm_to_col_major_strided, CUDA_W_F16_SCRATCH_MAX_BYTES,
+    CUDA_W_F16_SCRATCH_MIN_BYTES,
+};
 use acme_engine::{DeviceMode, GpuBackend};
 
 #[test]
@@ -49,6 +53,28 @@ fn cuda_backend_config_and_gemm_mapping() {
     assert_eq!(map.cm_n, 128);
     assert_eq!(map.cm_k, 1024);
     assert_eq!(map.cm_ld, 3072);
+
+    let smap = row_major_gemm_to_col_major_strided(512, 4096, 2560, 9728);
+    assert_eq!(smap.cm_m, 4096);
+    assert_eq!(smap.cm_n, 512);
+    assert_eq!(smap.cm_k, 2560);
+    assert_eq!(smap.cm_ld, 9728);
+
+    // Qwen3-0.6B stays at 32 MiB floor
+    assert_eq!(
+        cuda_w_f16_scratch_bytes(1024, 2048, 1024, 3072),
+        CUDA_W_F16_SCRATCH_MIN_BYTES
+    );
+    // Qwen3-4B allocates 95 MiB so fused Gate+Up fits in a single cuBLASLt call
+    assert_eq!(
+        cuda_w_f16_scratch_bytes(2560, 4096, 1024, 9728),
+        2 * 9728 * 2560 * 2
+    );
+    // 14B+ clamps to 128 MiB ceiling and uses strided 1-GEMM-per-tile path
+    assert_eq!(
+        cuda_w_f16_scratch_bytes(5120, 5120, 1024, 13824),
+        CUDA_W_F16_SCRATCH_MAX_BYTES
+    );
 
     let res = check_backend_compile_support(DeviceMode::Gpu, GpuBackend::Cuda);
     if cfg!(feature = "gpu-cuda") {

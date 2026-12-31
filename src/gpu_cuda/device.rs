@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::cuda_build_spec::MIN_SUPPORTED_SM;
 use crate::error::{AppError, Result};
 use crate::gguf::GgmlType;
-use crate::gpu_backend::row_major_gemm_to_col_major;
+use crate::gpu_backend::row_major_gemm_to_col_major_strided;
 use crate::gpu_cuda::ffi::{
     check_cu, check_cublas, cuCtxCreate_v2, cuCtxDestroy_v2, cuCtxSetCurrent, cuDeviceGet,
     cuDeviceGetAttribute, cuDeviceGetCount, cuDeviceGetName, cuDeviceTotalMem_v2, cuGraphDestroy,
@@ -520,7 +520,7 @@ impl Drop for CudaBuffer {
     }
 }
 
-type CublasAlgoKey = (usize, usize, usize, i32);
+type CublasAlgoKey = (usize, usize, usize, usize, i32);
 type CublasAlgoEntry = Option<(CublasLtMatmulAlgo, usize)>;
 
 /// Wrapper around `cuBLASLt` for FP16-input -> FP32-output Tensor Core GEMMs,
@@ -605,7 +605,28 @@ impl CudaCublasLt {
         beta: f32,
     ) -> Result<()> {
         self.gemm_f16_nt_typed(
-            stream, m, n, k, x_f16, w_f16, d_f32, alpha, beta, CUDA_R_32F,
+            stream, m, n, k, n, x_f16, w_f16, d_f32, alpha, beta, CUDA_R_32F,
+        )
+    }
+
+    /// Computes a strided row-major output slice `D[m, n]` with row stride `ld_d` (`>= n`),
+    /// enabling tiled `cuBLASLt` prefill in a single GEMM launch per tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_f16_nt_to_f32_strided(
+        &self,
+        stream: &CudaStream,
+        m: usize,
+        n: usize,
+        k: usize,
+        ld_d: usize,
+        x_f16: CUdeviceptr,
+        w_f16: CUdeviceptr,
+        d_f32: CUdeviceptr,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        self.gemm_f16_nt_typed(
+            stream, m, n, k, ld_d, x_f16, w_f16, d_f32, alpha, beta, CUDA_R_32F,
         )
     }
 
@@ -626,7 +647,7 @@ impl CudaCublasLt {
         beta: f32,
     ) -> Result<()> {
         self.gemm_f16_nt_typed(
-            stream, m, n, k, x_f16, w_f16, d_f16, alpha, beta, CUDA_R_16F,
+            stream, m, n, k, n, x_f16, w_f16, d_f16, alpha, beta, CUDA_R_16F,
         )
     }
 
@@ -637,6 +658,7 @@ impl CudaCublasLt {
         m: usize,
         n: usize,
         k: usize,
+        ld_d: usize,
         x_f16: CUdeviceptr,
         w_f16: CUdeviceptr,
         d_out: CUdeviceptr,
@@ -645,7 +667,7 @@ impl CudaCublasLt {
         out_dtype: i32,
     ) -> Result<()> {
         self.ctx.make_current()?;
-        let map = row_major_gemm_to_col_major(m, n, k);
+        let map = row_major_gemm_to_col_major_strided(m, n, k, ld_d);
         let mut a_desc: CublasLtMatrixLayout = ptr::null_mut();
         let mut b_desc: CublasLtMatrixLayout = ptr::null_mut();
         let mut c_desc: CublasLtMatrixLayout = ptr::null_mut();
@@ -681,9 +703,10 @@ impl CudaCublasLt {
                 return Err(e);
             }
 
+            let key = (m, n, k, map.cm_ld, out_dtype);
             let cached = {
                 let mut cache = self.algo_cache.borrow_mut();
-                if let Some(&entry) = cache.get(&(m, n, k, out_dtype)) {
+                if let Some(&entry) = cache.get(&key) {
                     entry
                 } else {
                     let mut heuristic = CublasLtMatmulHeuristicResult::default();
@@ -705,7 +728,7 @@ impl CudaCublasLt {
                     } else {
                         None
                     };
-                    cache.insert((m, n, k, out_dtype), entry);
+                    cache.insert(key, entry);
                     entry
                 }
             };

@@ -10,8 +10,8 @@ use crate::eagle3::{Eagle3Weights, EagleGpuFeatSource, EagleGpuQuant, EagleGpuSt
 use crate::error::{AppError, Result};
 use crate::gguf::{GgmlType, TensorView};
 use crate::gpu_backend::{
-    bytes_to_f32_slice, f32_slice_to_bytes, pack_rows_for_gpu, row_byte_strides,
-    u32_slice_to_bytes, GPU_ARGMAX_MAX_WGS, GPU_TOPK_MAX, Q8_1_BLOCK_BYTES,
+    bytes_to_f32_slice, cuda_w_f16_scratch_bytes, f32_slice_to_bytes, pack_rows_for_gpu,
+    row_byte_strides, u32_slice_to_bytes, GPU_ARGMAX_MAX_WGS, GPU_TOPK_MAX, Q8_1_BLOCK_BYTES,
 };
 use crate::gpu_cuda::device::{
     launch_kernel, CudaBuffer, CudaContext, CudaCublasLt, CudaGraphExec, CudaModules, CudaStream,
@@ -24,7 +24,6 @@ use crate::model::{Model, ModelConfig};
 use crate::ops::RopeLayout;
 use crate::parity::{ForwardTrace, LayerTrace};
 
-const W_F16_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_VERIFY_BATCH: usize = 16;
 const FA_MAX_SPLITS: usize = 16;
 const CUDA_DEFAULT_PREFILL_BATCH_CAP: usize = 2048;
@@ -396,6 +395,7 @@ impl CudaSession {
         let act_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * ffn * 4)?;
         let q8_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, q8_bytes)?;
         let fused_out = (2 * ffn).max(q_w + 2 * kv_w);
+        let w_f16_scratch_bytes = cuda_w_f16_scratch_bytes(d, q_w, kv_w, ffn);
         let (x_f16_buf, w_f16_scratch, fused_gemm_buf) = if prefill_mode != CudaPrefillMode::MmqWmma
         {
             (
@@ -403,7 +403,7 @@ impl CudaSession {
                 Some(CudaBuffer::zeroed(
                     Arc::clone(&ctx),
                     &stream,
-                    W_F16_SCRATCH_BYTES,
+                    w_f16_scratch_bytes,
                 )?),
                 Some(CudaBuffer::zeroed(
                     Arc::clone(&ctx),
@@ -466,11 +466,11 @@ impl CudaSession {
                     ];
                     if let Some(ref f_buf) = fused_gemm_buf {
                         let qkv_n = q_w + 2 * kv_w;
-                        if d > 0 && qkv_n * d * 2 <= W_F16_SCRATCH_BYTES {
+                        if d > 0 && qkv_n * d * 2 <= w_f16_scratch_bytes {
                             shapes.push((qkv_n, d, f_buf.ptr(), fp16_inter_enabled));
                         }
                         let gu_n = 2 * ffn;
-                        if d > 0 && gu_n * d * 2 <= W_F16_SCRATCH_BYTES {
+                        if d > 0 && gu_n * d * 2 <= w_f16_scratch_bytes {
                             shapes.push((gu_n, d, f_buf.ptr(), fp16_inter_enabled));
                         }
                     }
@@ -486,7 +486,14 @@ impl CudaSession {
                             continue;
                         }
                         seen.push((n, k, out_f16));
-                        let n_tile = n.min((W_F16_SCRATCH_BYTES / (k * 2).max(1)).max(1));
+                        let raw_tile = (w_f16_scratch_bytes / (k * 2).max(1)).max(1);
+                        let n_tile = if raw_tile >= n {
+                            n
+                        } else if raw_tile >= 16 {
+                            raw_tile & !15
+                        } else {
+                            raw_tile
+                        };
                         for &m_warm in &warm_ms {
                             if out_f16 {
                                 cublas.gemm_f16_nt_to_f16(
@@ -494,6 +501,19 @@ impl CudaSession {
                                     m_warm,
                                     n_tile,
                                     k,
+                                    x_f16.ptr(),
+                                    w_f16.ptr(),
+                                    out_ptr,
+                                    1.0,
+                                    0.0,
+                                )?;
+                            } else if n_tile < n {
+                                cublas.gemm_f16_nt_to_f32_strided(
+                                    &stream,
+                                    m_warm,
+                                    n_tile,
+                                    k,
+                                    n,
                                     x_f16.ptr(),
                                     w_f16.ptr(),
                                     out_ptr,
@@ -922,10 +942,13 @@ impl CudaSession {
         reuse_x_f16: bool,
     ) -> Result<()> {
         if batch == 1 {
-            let (f, rows_per_blk) =
-                if mat.ty == GgmlType::Q6_K && mat.in_dim == 1024 && mat.out_dim >= 8192 {
-                    (self.mods.matvec_q6_k_r4, 16u32)
-                } else {
+            let (f, rows_per_blk) = if mat.ty == GgmlType::Q6_K
+                && mat.in_dim >= 1024
+                && mat.in_dim.is_multiple_of(256)
+                && mat.out_dim >= 2048
+            {
+                (self.mods.matvec_q6_k_r4, 16u32)
+            } else {
                     (
                         self.mods.matvec_fn(mat.ty)?,
                         CudaModules::matvec_rows_per_block(mat.ty),
@@ -1079,7 +1102,14 @@ impl CudaSession {
 
         let beta = if accum_y { 1.0f32 } else { 0.0f32 };
         if let Some(dq_fn) = self.mods.dequant_f16_fn(mat.ty)? {
-            let max_rows_per_tile = (W_F16_SCRATCH_BYTES / (mat.in_dim * 2)).max(1);
+            let raw_rows = (w_f16_scratch.bytes() / (mat.in_dim * 2).max(1)).max(1);
+            let max_rows_per_tile = if raw_rows >= mat.out_dim {
+                mat.out_dim
+            } else if raw_rows >= 16 {
+                raw_rows & !15
+            } else {
+                raw_rows
+            };
             if max_rows_per_tile >= mat.out_dim {
                 self.launch_dequant_mat_to_f16(mat, w_f16_scratch, 0)?;
                 return cublas.gemm_f16_nt_to_f32(
@@ -1132,36 +1162,19 @@ impl CudaSession {
                         "acme_dequant_f16",
                     )?;
                 }
-                if r0 == 0 && n_rows == mat.out_dim {
-                    cublas.gemm_f16_nt_to_f32(
-                        &self.stream,
-                        batch,
-                        n_rows,
-                        mat.in_dim,
-                        x_f16_buf.ptr(),
-                        w_f16_scratch.ptr(),
-                        y_out.ptr(),
-                        1.0,
-                        beta,
-                    )?;
-                } else {
-                    // Tiled output: launch 1 row-slice per batch row so stride matches `mat.out_dim`.
-                    for b in 0..batch {
-                        let d_ptr = y_out.ptr() + ((b * mat.out_dim + r0) * 4) as u64;
-                        let x_ptr = x_f16_buf.ptr() + (b * mat.in_dim * 2) as u64;
-                        cublas.gemm_f16_nt_to_f32(
-                            &self.stream,
-                            1,
-                            n_rows,
-                            mat.in_dim,
-                            x_ptr,
-                            w_f16_scratch.ptr(),
-                            d_ptr,
-                            1.0,
-                            beta,
-                        )?;
-                    }
-                }
+                let d_ptr = y_out.ptr() + (r0 * 4) as u64;
+                cublas.gemm_f16_nt_to_f32_strided(
+                    &self.stream,
+                    batch,
+                    n_rows,
+                    mat.in_dim,
+                    mat.out_dim,
+                    x_f16_buf.ptr(),
+                    w_f16_scratch.ptr(),
+                    d_ptr,
+                    1.0,
+                    beta,
+                )?;
                 r0 += n_rows;
             }
             Ok(())
@@ -1312,13 +1325,14 @@ impl CudaSession {
         let q_w = self.cfg.q_width();
         let kv_w = self.cfg.kv_width();
         let ffn = self.cfg.ffn_len;
+        let w_f16_scratch_bytes = self.w_f16_scratch.as_ref().map_or(0, |b| b.bytes());
         let fused_qkv_ok = use_cublas_prefill
             && self.kv.kv_type != KvType::KvBits
             && self.cublas.is_some()
             && self.x_f16_buf.is_some()
             && self.w_f16_scratch.is_some()
             && self.fused_gemm_buf.is_some()
-            && (q_w + 2 * kv_w) * d * 2 <= W_F16_SCRATCH_BYTES
+            && (q_w + 2 * kv_w) * d * 2 <= w_f16_scratch_bytes
             && lw.attn_q.in_dim == d
             && lw.attn_k.in_dim == d
             && lw.attn_v.in_dim == d
@@ -2146,7 +2160,7 @@ impl CudaSession {
             && self.x_f16_buf.is_some()
             && self.w_f16_scratch.is_some()
             && self.fused_gemm_buf.is_some()
-            && 2 * ffn * d * 2 <= W_F16_SCRATCH_BYTES
+            && 2 * ffn * d * 2 <= w_f16_scratch_bytes
             && lw.ffn_gate.in_dim == d
             && lw.ffn_up.in_dim == d
             && lw.ffn_gate.out_dim == ffn

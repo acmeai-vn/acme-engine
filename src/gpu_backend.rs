@@ -27,12 +27,46 @@ pub struct ColMajorGemmMapping {
 
 #[inline]
 pub fn row_major_gemm_to_col_major(m: usize, n: usize, k: usize) -> ColMajorGemmMapping {
+    row_major_gemm_to_col_major_strided(m, n, k, n)
+}
+
+#[inline]
+pub fn row_major_gemm_to_col_major_strided(
+    m: usize,
+    n: usize,
+    k: usize,
+    ld_d: usize,
+) -> ColMajorGemmMapping {
     ColMajorGemmMapping {
         cm_m: n,
         cm_n: m,
         cm_k: k,
-        cm_ld: n,
+        cm_ld: ld_d.max(n),
     }
+}
+
+/// Minimum FP16 weight-dequant scratch buffer for CUDA `cuBLASLt` prefill (`32 MiB`).
+pub const CUDA_W_F16_SCRATCH_MIN_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum FP16 weight-dequant scratch buffer for CUDA `cuBLASLt` prefill (`128 MiB`).
+pub const CUDA_W_F16_SCRATCH_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// Sizes the CUDA FP16 weight-dequant scratch buffer dynamically so fused
+/// `QKV` and `Gate+Up` projections fit in one `cuBLASLt` call on 0.6B–4B+ models
+/// while capping VRAM overhead at `128 MiB` for 14B+ models.
+#[inline]
+pub fn cuda_w_f16_scratch_bytes(
+    d_model: usize,
+    q_width: usize,
+    kv_width: usize,
+    ffn_len: usize,
+) -> usize {
+    let qkv_out = q_width.saturating_add(kv_width.saturating_mul(2));
+    let gu_out = ffn_len.saturating_mul(2);
+    let need = qkv_out
+        .max(gu_out)
+        .saturating_mul(d_model)
+        .saturating_mul(2);
+    need.clamp(CUDA_W_F16_SCRATCH_MIN_BYTES, CUDA_W_F16_SCRATCH_MAX_BYTES)
 }
 
 /// Căn lề chuẩn 4 byte cho buffer lưu trữ trên WGSL (`array<u32>`) và SPIR-V.
