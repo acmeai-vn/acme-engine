@@ -344,7 +344,7 @@ Phần này đối chiếu trực tiếp **ACME Engine (`acme-engine`)** với *
 
 ### 6.7 Benchmark đối đầu trực tiếp ACME Engine `v0.5.0` vs `llama.cpp b13141` (`Qwen3-0.6B`, cùng phiên đo)
 
-Để loại bỏ khác biệt phương pháp tính `n_kv` khi đo decode (chạy `-p 512` rồi `-n 128` liền mạch trên cùng KV context), phiên đo v5 đối chiếu trực tiếp `engine.exe bench --n-prompt 512 --tokens 128 --threads 8 --llamacpp-layout` với `llama-bench.exe -ngl <99|0> -t 8 -fa 1 -p 512 -n 128 -pg 512,128` (báo cáo phần combined `-pg 512,128`) trên cùng file trọng số `Qwen3-0.6B` trên máy `AMD Ryzen 7 7840HS + Radeon 780M`:
+Để loại bỏ khác biệt phương pháp tính `n_kv` khi đo decode (chạy `-p 512` rồi `-n 128` liền mạch trên cùng KV context), phiên đo v5 đối chiếu trực tiếp `acme-engine.exe bench --n-prompt 512 --tokens 128 --threads 8 --llamacpp-layout` với `llama-bench.exe -ngl <99|0> -t 8 -fa 1 -p 512 -n 128 -pg 512,128` (báo cáo phần combined `-pg 512,128`) trên cùng file trọng số `Qwen3-0.6B` trên máy `AMD Ryzen 7 7840HS + Radeon 780M`:
 
 | Cấu hình (`Qwen3-0.6B`, 8T) | ACME Engine `v0.4.0` (`pp512 / tg128`) | ACME Engine `v0.5.0` (`pp512 / tg128`) | `llama.cpp b13141` (`-pg 512,128`) | Ghi chú so sánh `v0.5.0` vs `v0.4.0` & `llama.cpp` |
 |---|---:|---:|---:|---|
