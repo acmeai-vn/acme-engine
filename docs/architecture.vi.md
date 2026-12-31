@@ -2,17 +2,17 @@
   <a href="architecture.md">English</a> | <a href="architecture.vi.md">Tiếng Việt</a>
 </p>
 
-# Kiến trúc Thiết kế — ACME Engine (`v0.9.3`)
+# Kiến trúc Thiết kế — ACME Engine
 
 | Trường | Giá trị |
 |---|---|
-| Tên / Phiên bản | **ACME Engine** (`acme-engine` **`0.10.0`**) |
+| Tên sản phẩm | **ACME Engine** (`acme-engine`) |
 | Giấy phép | **`AGPL-3.0-only`** ([`LICENSE`](../LICENSE)) |
 | Toolchain tối thiểu | Rust **`1.89+`** ([`rust-toolchain.toml`](../rust-toolchain.toml), Edition 2021) |
-| Phụ thuộc mặc định & Vulkan | **0 crate proc-macro** (`memmap2`, `half`; thêm `ash` nạp động khi bật `gpu-vulkan`) |
-| Mục tiêu | Engine suy luận LLM GGUF tự chủ, gọn nhẹ, tốc độ cao trên CPU (`AVX-512 VNNI`), **Native Vulkan 1.3** (`56` SPIR-V) và fallback **`wgpu`** (`35` WGSL) |
+| Phụ thuộc mặc định, CUDA & Vulkan | **0 crate proc-macro** (`memmap2`, `half`; **`gpu-cuda = []` 0 crate thêm**; `ash` nạp động khi bật `gpu-vulkan`) |
+| Mục tiêu | Engine suy luận LLM GGUF tự chủ, gọn nhẹ, tốc độ cao trên CPU (`AVX-512 VNNI`), **Native CUDA `sm_75+`** (`6` `.cu` / `55` kernel), **Native Vulkan 1.3** (`56` SPIR-V) và fallback **`wgpu`** (`35` WGSL) |
 | Tài liệu liên quan | [Sổ tay kỹ thuật](manual.vi.md) · [Lịch sử phiên bản](changelog.vi.md) · [Tiêu chuẩn code](../CODING_STANDARDS.md) · [README (VI)](../README.vi.md) |
-| Đặc tả từng phiên bản | [`B-v0`](specs/B-v0-spec.md) · [`B-v1`](specs/B-v1-spec.md) · [`B-v2`](specs/B-v2-spec.md) · [`B-v3`](specs/B-v3-spec.md) · [`B-v4`](specs/B-v4-spec.md) · [`B-v5`](specs/B-v5-spec.md) · [`B-v6`](specs/B-v6-spec.md) · [`B-v7`](specs/B-v7-spec.md) · [`B-ilp-quant`](specs/B-ilp-quant-spec.md) |
+| Đặc tả từng phiên bản (lưu trữ) | [`B-v0`](specs/B-v0-spec.md) · [`B-v1`](specs/B-v1-spec.md) · [`B-v2`](specs/B-v2-spec.md) · [`B-v3`](specs/B-v3-spec.md) · [`B-v4`](specs/B-v4-spec.md) · [`B-v5`](specs/B-v5-spec.md) · [`B-v6`](specs/B-v6-spec.md) · [`B-v7`](specs/B-v7-spec.md) · [`B-ilp-quant`](specs/B-ilp-quant-spec.md) |
 
 ---
 
@@ -67,7 +67,7 @@ GGUF header
 └── tensors: trọng số ánh xạ trực tiếp từ mmap
 ```
 
-### 2.1 Tập kiểu lượng tử hóa được hỗ trợ (`v0.9.3`)
+### 2.1 Tập kiểu lượng tử hóa được hỗ trợ
 
 | Kiểu | Bit / trọng số | Vai trò & tối ưu đặc thù |
 |---|---:|---|
@@ -84,7 +84,7 @@ Ngoài lượng tử hóa cố định (`acme-engine quantize --type ...`), bộ
 
 ---
 
-## 3. Lộ trình tiến hóa (`v0` → `v0.9.3` → `v0.10.0`)
+## 3. Lộ trình tiến hóa
 
 | Phiên bản | Nội dung chính | Cột mốc (`Qwen3-0.6B` / `MiniMind-3`) | Trạng thái |
 |---|---|---|---|
@@ -104,7 +104,7 @@ Ngoài lượng tử hóa cố định (`acme-engine quantize --type ...`), bộ
 | **`v0.9.1`** | Sidecar **EAGLE-3** 1 tầng (`LlamaForCausalLMEagle3` / `MMEG` v1), 3-layer Vulkan feature tap, HF converter & Colab trainer | `F16` **`35.8 tok/s`** (`+30%`); `Q4_K_M` `61.3%` accept (`K=8`) | Xong |
 | **`v0.9.2`** | **`VkEagleDraft`** chạy toàn bộ trên Vulkan (`Q8_0`/`Q4_0`), **GPU Verify Batch Argmax** (`B × 8 B`), **Auto-Bypass** (`K=0`) | Draft `10.3 →` **`1.63 ms/tok`** (`6.3×`); `Q4_K_M` `103.4`, `F16` **`77.4 tok/s`** (`2.94×`) | Xong |
 | **`v0.9.3`** | **Small-Batch `dp4a` Verify** (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, **`56` SPIR-V**) | `bench ngram` **`320.7 tok/s`** (`4.05×`), `EAGLE-3 Q4_K_M` **`131.1 tok/s`** (`1.53×`) | Xong |
-| **`v0.10.0`** | Backend **Native CUDA (`sm_75+`)** 0-dependency (`gpu-cuda = []`, `6` `.cu` / `54` kernel: **Split-K Flash-Decoding**, **fused WMMA MMQ prefill** + fallback `cuBLASLt`, **`KVBits` Split-K `dp4a`**, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Đã kiểm check-only cục bộ (`ACME_CUDA_CHECK_ONLY=1`); build/đo NVIDIA qua Colab hoặc `scripts/build_cuda.sh` | **Hiện tại** |
+| **`v0.10.0`–`v0.10.4`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `55` kernel: Split-K-16 Flash-Decoding, Reg-WMMA FA2, WMMA MMQ + `Auto`/`cuBLASLt`, mixed `QKV`, IEEE RoPE, `KVBits` Split-K `dp4a`, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Colab T4: `6/6` parity PASS; `kv=f16: 9220.7 / 260.7`, `kv=q8: 8944.2 / 259.1`, `ngram K=8: 463.7`, `KVBits: 1691.6 / 129.3` | **Hiện tại** |
 
 ---
 
@@ -127,15 +127,19 @@ Ngoài lượng tử hóa cố định (`acme-engine quantize --type ...`), bộ
 
 ---
 
-## 6. Cấu trúc crate (`acme-engine v0.9.3`)
+## 6. Cấu trúc crate
 
-Tổng cộng trong repository: **`77` file `.rs`** trong `src/`, **`56` file `.comp` + `56` file `.spv`** Native Vulkan 1.3, **`35` file `.wgsl`** `wgpu`, và **`21` test suite** trong `tests/`.
+Tổng cộng trong repository: mã nguồn Rust trong `src/`, **`6` module `.cu` (`55` kernel)** Native CUDA, **`56` file `.comp` + `56` file `.spv`** Native Vulkan 1.3, **`35` file `.wgsl`** `wgpu`, và bộ integration test trong `tests/`.
 
 ```text
 acme-engine/
-├── Cargo.toml             # acme-engine 0.9.3, rust-version 1.89, AGPL-3.0-only, 0 proc-macro mặc định & gpu-vulkan
+├── Cargo.toml             # acme-engine, rust-version 1.89, AGPL-3.0-only, 0 proc-macro (default, gpu-cuda, gpu-vulkan)
+├── build.rs               # Biên dịch .cu -> .fatbin + PTX đa kiến trúc khi bật gpu-cuda
 ├── Dockerfile             # multi-stage rust:1.89-slim -> debian:bookworm-slim (non-root)
-├── .github/workflows/     # CI Linux & Windows (fmt, 5-target clippy, 0 proc-macro check, test, selftest)
+├── .github/workflows/     # CI Linux & Windows (fmt, clippy, 0 proc-macro check, test, selftest)
+├── cuda/                  # 6 module .cu / 55 kernel: mmq_dp4a, prefill_gemm, flash_attn, kvbits_cuda, ops, eagle_cuda
+├── notebooks/             # acme_engine_cuda_colab.ipynb (Colab T4/L4/A100 1-click)
+├── scripts/               # build_cuda.sh
 ├── docs/                  # architecture(.vi).md, changelog(.vi).md, manual(.vi).md, specs/
 ├── tools/
 │   ├── ilp_quant/         # calibrate_fisher.py, solve_ilp.py, compensate_aquapic.py, recalibrate_latency.py, quant_sim.py
@@ -147,9 +151,11 @@ acme-engine/
 │   ├── lib.rs             # Public Rust API
 │   ├── error.rs           # AppError + mã thoát 1..=9
 │   ├── json.rs            # RFC 8259 parser/serializer thuần std (0 unsafe)
-│   ├── gpu_config.rs      # DeviceMode, GpuBackend (Auto/Vulkan/Wgpu), GpuOffload
-│   ├── gpu_backend.rs     # Abstraction hợp nhất Cpu / Vulkan / Wgpu
+│   ├── cuda_build_spec.rs # Đặc tả biên dịch CUDA sm_75+ dùng chung với build.rs
+│   ├── gpu_config.rs      # DeviceMode, GpuBackend (Auto/Cuda/Vulkan/Wgpu), GpuOffload
+│   ├── gpu_backend.rs     # Abstraction hợp nhất Cpu / Cuda / Vulkan / Wgpu
 │   ├── gguf/              # reader (+ mmap prefetch), tensor, types (F32/F16/Q8_0/Q4_0/Q5_0/IQ4_NL/Q4_K/Q6_K), value
+│   ├── gpu_cuda/          # (#[cfg(feature = "gpu-cuda")], 0 crate thêm): ffi, device, kv_cache, eagle, session
 │   ├── gpu_vk/            # (#[cfg(feature = "gpu-vulkan")]): device, memory, buffer, pipelines, kv_cache, eagle (VkEagleDraft), session
 │   │   └── shaders/       # 56 *.comp -> 56 *.spv (coopmat_128, dp4a, mmq_small_dp4a, kvbits Split-K, masked argmax)
 │   ├── gpu/               # (#[cfg(feature = "gpu-wgpu")], 0 unsafe): device, buffer, pipelines, kv_cache, session
@@ -170,7 +176,7 @@ acme-engine/
 │   ├── sampler.rs         # Temp -> RepeatPenalty -> TopK -> TopP -> Mask -> ChaCha20Rng / sample_residual
 │   ├── bench.rs           # Prefill/decode/speculative benchmark + RSS peak + CSV
 │   └── testkit.rs         # Sinh GGUF tổng hợp cho selftest & kiểm thử
-└── tests/                 # 21 integration test suites (vk_parity, eagle3, kvbits, ilp_quant, parity_bridge, grammar, speculative, zero_alloc, ...)
+└── tests/                 # integration test suites (cuda_parity, vk_parity, eagle3, kvbits, ilp_quant, parity_bridge, grammar, speculative, zero_alloc, ...)
 ```
 
 ### 6.1 Chính sách phụ thuộc
@@ -179,13 +185,14 @@ acme-engine/
 |---|---|---|
 | `memmap2 = "=0.9.5"` | Mặc định | Ánh xạ `mmap` file GGUF zero-copy |
 | `half = "=2.4.1"` | Mặc định | Chuyển đổi `f16` ↔ `f32` (`cfg-if` transitive) |
+| `gpu-cuda = []` | Tuỳ chọn (`--features gpu-cuda`) | FFI trực tiếp `libcuda` + `libcublasLt` (**0 crate thêm, 0 proc-macro**) |
 | `ash = "=0.38.0"` | Tuỳ chọn (`--features gpu-vulkan`) | Nạp động Vulkan 1.3 runtime (**0 proc-macro, 0 C-SDK**) |
 | `wgpu = "=24.0.5"`, `pollster = "=0.4.0"` | Tuỳ chọn (`--features gpu-wgpu`) | Fallback GPU đa nền tảng DX12 / Metal / WebGPU (`WGSL`) |
 | `serde`, `tokio`, `hyper`, `axum`, `clap`, `anyhow`, `thiserror`, `rayon`, `regex` | **Không dùng** | Giữ binary siêu gọn (`3.84 MB` Windows Vulkan) và **0 proc-macro** |
 
 ---
 
-## 6.5 Kiến trúc thiết kế thực tế (`v0.9.3`)
+## 6.5 Kiến trúc Runtime
 
 ### 6.5.1 Kiến trúc phân tầng tổng thể
 
@@ -312,11 +319,11 @@ flowchart TD
 
 ---
 
-## 7. Hiệu năng thực đo (`v0.9.3` vs `llama.cpp b13141`)
+## 7. Hiệu năng thực đo vs. `llama.cpp`
 
-Đo trên **AMD Ryzen 7 7840HS + Radeon 780M (Vulkan 1.3)** với **`Qwen3-0.6B`**:
+### 7.1 Vulkan 1.3 & CPU (AMD Ryzen 7 7840HS + Radeon 780M, `Qwen3-0.6B`)
 
-| Kịch bản đo | ACME Engine `v0.9.3` | `llama.cpp b13141` | Ghi chú |
+| Kịch bản đo | ACME Engine | `llama.cpp b13141` | Ghi chú |
 |---|---:|---:|---|
 | **Vulkan `Q4_K_M`, `kv=q8` (`pp512`)** | **`2448.9 tok/s`** | `2374–2394 tok/s` | Nhanh hơn **`+2.3%..+3.1%`** |
 | **Vulkan `Q4_K_M`, `kv=q8` (`tg128`)** | `79.1–80.7 tok/s` | `79.8–80.8 tok/s` | Ngang ngửa (`~100%`) |
@@ -331,30 +338,40 @@ flowchart TD
 | **CPU 8T `Q4_K_M`, `kv=f16` (`pp512 / tg128`)** | `691.6 / 75.4 tok/s` | `1662 / 93.7–100.2 tok/s` | Chưa gộp `vcvtph2ps` & GEMM rộng |
 | **`KVBits r=64` (`ctx=2304`)** | **`4.4 MB` KV**, `1004.8 / 62.0 tok/s` | — | Nén KV **`57.3×`** (`pp2048 / tg128`) |
 
+### 7.2 Native CUDA (Google Colab NVIDIA Tesla T4, `Qwen3-0.6B-Q4_K_M`)
+
+| Kịch bản đo | ACME Engine (CUDA) | `llama.cpp` (CUDA) | Ghi chú |
+|---|---:|---:|---|
+| **`kv=q8` (`pp512 / tg128`)** | `8,942.7 / 259.1 tok/s` | `10,274.7 / 285.4 tok/s` | Đỉnh `pp512`: `11,737.5`; `6/6` parity PASS |
+| **`kv=f16` (`pp512 / tg128`)** | `9,220.7 / 260.7 tok/s` | `10,942.8 / 287.9 tok/s` | Đỉnh `pp512`: `12,138.5` |
+| **`kv=q8` (`pp2048 / tg128`)** | `6,658.8 / 227.8 tok/s` | `9,085.1 / 284.7 tok/s` | 1-pass `pp2048` + Reg-WMMA FA2 |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`463.7 tok/s`** | `285.4 tok/s` *(không draft)* | Nhanh hơn **`+62.5%`** (`94.1%` accept) |
+| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, `1,691.6 / 129.3 tok/s` | — | Nén KV **`56.9×`** |
+
 *(Chi tiết số đo từng mốc xem tại [`changelog.vi.md`](changelog.vi.md) và [`manual.vi.md §6`](manual.vi.md).)*
 
 ---
 
-## 8. Rủi ro đã kiểm soát & Hạng mục ngoài scope sau `v0.9.3`
+## 8. Rủi ro đã kiểm soát & Hạng mục ngoài scope
 
 ### 8.1 Rủi ro đã xử lý trong mã nguồn
 
 | Rủi ro | Cách khắc phục |
 |---|---|
 | Lệch số âm thầm qua các tầng tối ưu | Golden logit tests + `NumericBridge` (`acme-engine parity`) tự định vị `first_divergent_stage` |
-| Cấp phát heap / VRAM ngầm gây giật decode | `#[global_allocator]` (`tests/zero_alloc.rs`, `tests/grammar.rs`) & kiểm đếm GPU alloc (`tests/vk_parity.rs`) |
+| Cấp phát heap / VRAM ngầm gây giật decode | `#[global_allocator]` (`tests/zero_alloc.rs`, `tests/grammar.rs`) & kiểm đếm GPU alloc (`tests/vk_parity.rs`, `tests/cuda_parity.rs`) |
 | Lỗi driver Windows TDR (`LiveKernelEvent 141`) | Chia chunk `--gpu-prefill-chunk` (`<= 512`) và tách slab lớn |
 | VGPR spill trong shader lô nhỏ `B = 2..9` | 18 thanh ghi vô hướng phẳng (`a0..a8`, `b0..b8`), `0` shared mem, xác thực qua `spirv-val` |
 | Vỡ UTF-8 (`U+FFFD`) khi stream SSE | `StopStreamBuffer` và holdback `<tool_call>` luôn lùi về ranh giới UTF-8 hợp lệ |
 
-### 8.2 Hạng mục còn ngoài scope sau `v0.9.3`
+### 8.2 Hạng mục còn ngoài scope
 
-| Nhóm | Chưa hỗ trợ tại `v0.9.3` | Hướng phát triển tiếp theo |
+| Nhóm | Chưa hỗ trợ | Hướng phát triển tiếp theo |
 |---|---|---|
 | **Kiến trúc model** | **MoE**, Encoder-Decoder, Vision/Multimodal, `value_length != key_length` | Mở rộng `ModelConfig` & router |
 | **GGUF & Quant** | **`Q2_K`, `Q3_K`, `Q5_K`, `IQ1..IQ3`**; chưa tự đảo hoán vị `Wq`/`Wk` của mọi GGUF `llama.cpp` | Thêm block decode & converter map |
 | **Tokenizer & Template** | **SentencePiece / Unigram / BPE-dropout**, **Full Jinja2 template** | Nạp thêm tokenizer model & template engine |
-| **GPU & Phân tán** | **Native CUDA** *(lộ trình `v0.10.0` `sm_75+` học từ `jepa-rs`)*, ROCm, **Multi-GPU / Tensor Parallel**, SSD streaming | Feature `gpu-cuda = []`, `libcuda` + `libcublasLt` + `CUDA Graphs` |
+| **GPU & Phân tán** | ROCm, **Multi-GPU / Tensor Parallel**, SSD streaming, `KVBits` chế độ `shift` trên CUDA | Mở rộng backend đa GPU & `shift` CUDA |
 | **KV Cache & Serving** | **PagedAttention** 16-token, **HTTP/2 / gRPC / TLS nội tại**, `Connection: keep-alive`, **Dynamic LoRA**, **Tree-attention verify** | Dùng Nginx/Caddy cho TLS; mở rộng scheduler & speculative batch |
 | **Grammar & EAGLE-3** | JSON Schema `pattern` regex / `maximum` đầy đủ; `chat` CLI chưa nối speculative; `serve` chạy speculative theo từng slot | Mở rộng compiler schema & nối CLI/scheduler |
 

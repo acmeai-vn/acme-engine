@@ -2,17 +2,17 @@
   <a href="architecture.md">English</a> | <a href="architecture.vi.md">Tiếng Việt</a>
 </p>
 
-# Architecture Overview — ACME Engine (`v0.9.3`)
+# Architecture Overview — ACME Engine
 
 | Field | Value |
 |---|---|
-| Name / Version | **ACME Engine** (`acme-engine` **`0.10.0`**) |
+| Product | **ACME Engine** (`acme-engine`) |
 | License | **`AGPL-3.0-only`** ([`LICENSE`](../LICENSE)) |
 | Minimum Toolchain | Rust **`1.89+`** ([`rust-toolchain.toml`](../rust-toolchain.toml), Edition 2021) |
-| Dependencies (default & Vulkan) | **0 proc-macro crates** (`memmap2`, `half`; plus dynamically loaded `ash` for `gpu-vulkan`) |
-| Goal | Self-contained, lightweight GGUF LLM inference engine on CPU (`AVX-512 VNNI`), **Native Vulkan 1.3** (`56` SPIR-V), and **`wgpu`** fallback (`35` WGSL) |
+| Dependencies (default, CUDA & Vulkan) | **0 proc-macro crates** (`memmap2`, `half`; **`gpu-cuda = []` 0 extra crates**; dynamically loaded `ash` for `gpu-vulkan`) |
+| Goal | Self-contained, lightweight GGUF LLM inference engine on CPU (`AVX-512 VNNI`), **Native CUDA `sm_75+`** (`6` `.cu` / `55` kernels), **Native Vulkan 1.3** (`56` SPIR-V), and **`wgpu`** fallback (`35` WGSL) |
 | Related Docs | [Technical Manual](manual.md) · [Changelog](changelog.md) · [Coding Standards](../CODING_STANDARDS.md) · [README](../README.md) |
-| Version Specs (VI) | [`B-v0`](specs/B-v0-spec.md) · [`B-v1`](specs/B-v1-spec.md) · [`B-v2`](specs/B-v2-spec.md) · [`B-v3`](specs/B-v3-spec.md) · [`B-v4`](specs/B-v4-spec.md) · [`B-v5`](specs/B-v5-spec.md) · [`B-v6`](specs/B-v6-spec.md) · [`B-v7`](specs/B-v7-spec.md) · [`B-ilp-quant`](specs/B-ilp-quant-spec.md) |
+| Version Specs (archive, VI) | [`B-v0`](specs/B-v0-spec.md) · [`B-v1`](specs/B-v1-spec.md) · [`B-v2`](specs/B-v2-spec.md) · [`B-v3`](specs/B-v3-spec.md) · [`B-v4`](specs/B-v4-spec.md) · [`B-v5`](specs/B-v5-spec.md) · [`B-v6`](specs/B-v6-spec.md) · [`B-v7`](specs/B-v7-spec.md) · [`B-ilp-quant`](specs/B-ilp-quant-spec.md) |
 
 ---
 
@@ -67,7 +67,7 @@ GGUF header
 └── tensors: weights mapped directly from read-only mmap
 ```
 
-### 2.1 Supported Quantization Formats (`v0.9.3`)
+### 2.1 Supported Quantization Formats
 
 | Format | Bits / Weight | Role & Hardware-Specific Layout |
 |---|---:|---|
@@ -84,7 +84,7 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 
 ---
 
-## 3. Evolution Roadmap (`v0` → `v0.9.3` → `v0.10.0`)
+## 3. Evolution Roadmap
 
 | Version | Highlights | Milestone (`Qwen3-0.6B` / `MiniMind-3`) | Status |
 |---|---|---|---|
@@ -104,7 +104,7 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 | **`v0.9.1`** | 1-layer **EAGLE-3** sidecar (`LlamaForCausalLMEagle3` / `MMEG` v1), 3-layer Vulkan feature tap, HF converter & Colab trainer | `F16` **`35.8 tok/s`** (`+30%`); `Q4_K_M` `61.3%` accept (`K=8`) | Done |
 | **`v0.9.2`** | **`VkEagleDraft`** fully on Vulkan (`Q8_0`/`Q4_0`), **GPU Verify Batch Argmax** (`B × 8 B`), **Auto-Bypass** (`K=0`) | Draft `10.3 →` **`1.63 ms/tok`** (`6.3×`); `Q4_K_M` `103.4`, `F16` **`77.4 tok/s`** (`2.94×`) | Done |
 | **`v0.9.3`** | **Small-Batch `dp4a` Verify** (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, **`56` SPIR-V**) | `bench ngram` **`320.7 tok/s`** (`4.05×`), `EAGLE-3 Q4_K_M` **`131.1 tok/s`** (`1.53×`) | Done |
-| **`v0.10.0`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `54` kernels: **Split-K Flash-Decoding**, **fused WMMA MMQ prefill** + `cuBLASLt` fallback, **`KVBits` Split-K `dp4a`**, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Check-only verified locally (`ACME_CUDA_CHECK_ONLY=1`); NVIDIA build/bench via Colab or `scripts/build_cuda.sh` | **Current** |
+| **`v0.10.0`–`v0.10.4`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `55` kernels: Split-K-16 Flash-Decoding, Reg-WMMA FA2, WMMA MMQ + `Auto`/`cuBLASLt`, mixed `QKV`, IEEE RoPE, `KVBits` Split-K `dp4a`, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Colab T4: `6/6` parity PASS; `kv=f16: 9,220.7 / 260.7`, `kv=q8: 8,944.2 / 259.1`, `ngram K=8: 463.7`, `KVBits: 1,691.6 / 129.3` | **Current** |
 
 ---
 
@@ -127,15 +127,19 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 
 ---
 
-## 6. Crate Layout (`acme-engine v0.9.3`)
+## 6. Crate Layout
 
-Repository totals: **`77` `.rs` files** in `src/`, **`56` `.comp` + `56` `.spv`** Native Vulkan 1.3 shaders, **`35` `.wgsl`** `wgpu` shaders, and **`21` test suites** in `tests/`.
+Repository layout: Rust source under `src/`, **`6` `.cu` modules (`55` kernels)** for Native CUDA, **`56` `.comp` + `56` `.spv`** Native Vulkan 1.3 shaders, **`35` `.wgsl`** `wgpu` shaders, and integration test suites in `tests/`.
 
 ```text
 acme-engine/
-├── Cargo.toml             # acme-engine 0.9.3, rust-version 1.89, AGPL-3.0-only, 0 proc-macros (default & gpu-vulkan)
+├── Cargo.toml             # acme-engine, rust-version 1.89, AGPL-3.0-only, 0 proc-macros (default, gpu-cuda, gpu-vulkan)
+├── build.rs               # Compiles .cu -> multi-arch .fatbin + PTX when gpu-cuda is enabled
 ├── Dockerfile             # multi-stage rust:1.89-slim -> debian:bookworm-slim (non-root)
-├── .github/workflows/     # Linux & Windows CI (fmt, 5-target clippy, 0 proc-macro check, test, selftest)
+├── .github/workflows/     # Linux & Windows CI (fmt, clippy, 0 proc-macro check, test, selftest)
+├── cuda/                  # 6 .cu modules / 55 kernels: mmq_dp4a, prefill_gemm, flash_attn, kvbits_cuda, ops, eagle_cuda
+├── notebooks/             # acme_engine_cuda_colab.ipynb (1-click Colab T4/L4/A100)
+├── scripts/               # build_cuda.sh
 ├── docs/                  # architecture(.vi).md, changelog(.vi).md, manual(.vi).md, specs/
 ├── tools/
 │   ├── ilp_quant/         # calibrate_fisher.py, solve_ilp.py, compensate_aquapic.py, recalibrate_latency.py, quant_sim.py
@@ -147,9 +151,11 @@ acme-engine/
 │   ├── lib.rs             # Public Rust API
 │   ├── error.rs           # AppError + exit codes 1..=9
 │   ├── json.rs            # Pure-std RFC 8259 parser/serializer (0 unsafe)
-│   ├── gpu_config.rs      # DeviceMode, GpuBackend (Auto/Vulkan/Wgpu), GpuOffload
-│   ├── gpu_backend.rs     # Unified Cpu / Vulkan / Wgpu abstraction
+│   ├── cuda_build_spec.rs # CUDA sm_75+ build specification shared with build.rs
+│   ├── gpu_config.rs      # DeviceMode, GpuBackend (Auto/Cuda/Vulkan/Wgpu), GpuOffload
+│   ├── gpu_backend.rs     # Unified Cpu / Cuda / Vulkan / Wgpu abstraction
 │   ├── gguf/              # reader (+ mmap prefetch), tensor, types (F32/F16/Q8_0/Q4_0/Q5_0/IQ4_NL/Q4_K/Q6_K), value
+│   ├── gpu_cuda/          # (#[cfg(feature = "gpu-cuda")], 0 extra crates): ffi, device, kv_cache, eagle, session
 │   ├── gpu_vk/            # (#[cfg(feature = "gpu-vulkan")]): device, memory, buffer, pipelines, kv_cache, eagle (VkEagleDraft), session
 │   │   └── shaders/       # 56 *.comp -> 56 *.spv (coopmat_128, dp4a, mmq_small_dp4a, kvbits Split-K, masked argmax)
 │   ├── gpu/               # (#[cfg(feature = "gpu-wgpu")], 0 unsafe): device, buffer, pipelines, kv_cache, session
@@ -170,7 +176,7 @@ acme-engine/
 │   ├── sampler.rs         # Temp -> RepeatPenalty -> TopK -> TopP -> Mask -> ChaCha20Rng / sample_residual
 │   ├── bench.rs           # Prefill/decode/speculative benchmark + peak RSS + CSV
 │   └── testkit.rs         # Synthetic GGUF generator for selftest & integration tests
-└── tests/                 # 21 integration test suites (vk_parity, eagle3, kvbits, ilp_quant, parity_bridge, grammar, speculative, zero_alloc, ...)
+└── tests/                 # integration test suites (cuda_parity, vk_parity, eagle3, kvbits, ilp_quant, parity_bridge, grammar, speculative, zero_alloc, ...)
 ```
 
 ### 6.1 Dependency Policy
@@ -179,13 +185,14 @@ acme-engine/
 |---|---|---|
 | `memmap2 = "=0.9.5"` | Default | Zero-copy `mmap` for GGUF files |
 | `half = "=2.4.1"` | Default | `f16` ↔ `f32` conversion (`cfg-if` transitive) |
+| `gpu-cuda = []` | Optional (`--features gpu-cuda`) | Direct `libcuda` + `libcublasLt` FFI (**0 extra crates, 0 proc-macros**) |
 | `ash = "=0.38.0"` | Optional (`--features gpu-vulkan`) | Dynamic Vulkan 1.3 loader (**0 proc-macros, 0 C-SDK**) |
 | `wgpu = "=24.0.5"`, `pollster = "=0.4.0"` | Optional (`--features gpu-wgpu`) | Cross-platform DX12 / Metal / WebGPU fallback (`WGSL`) |
 | `serde`, `tokio`, `hyper`, `axum`, `clap`, `anyhow`, `thiserror`, `rayon`, `regex` | **Forbidden** | Preserves minimal binary size (`3.84 MB` Windows Vulkan) and **0 proc-macros** |
 
 ---
 
-## 6.5 Runtime Architecture (`v0.9.3`)
+## 6.5 Runtime Architecture
 
 ### 6.5.1 Layered Overview
 
@@ -312,11 +319,11 @@ flowchart TD
 
 ---
 
-## 7. Verified Benchmarks (`v0.9.3` vs. `llama.cpp b13141`)
+## 7. Verified Benchmarks vs. `llama.cpp`
 
-Measured on **AMD Ryzen 7 7840HS + Radeon 780M (Vulkan 1.3)** running **`Qwen3-0.6B`**:
+### 7.1 Vulkan 1.3 & CPU (AMD Ryzen 7 7840HS + Radeon 780M, `Qwen3-0.6B`)
 
-| Workload | ACME Engine `v0.9.3` | `llama.cpp b13141` | Notes |
+| Workload | ACME Engine | `llama.cpp b13141` | Notes |
 |---|---:|---:|---|
 | **Vulkan `Q4_K_M`, `kv=q8` (`pp512`)** | **`2448.9 tok/s`** | `2374–2394 tok/s` | **`+2.3% to +3.1%` faster** |
 | **Vulkan `Q4_K_M`, `kv=q8` (`tg128`)** | `79.1–80.7 tok/s` | `79.8–80.8 tok/s` | `~100%` parity |
@@ -331,30 +338,40 @@ Measured on **AMD Ryzen 7 7840HS + Radeon 780M (Vulkan 1.3)** running **`Qwen3-0
 | **CPU 8T `Q4_K_M`, `kv=f16` (`pp512 / tg128`)** | `691.6 / 75.4 tok/s` | `1662 / 93.7–100.2 tok/s` | No fused `vcvtph2ps` / wide GEMM yet |
 | **`KVBits r=64` (`ctx=2304`)** | **`4.4 MB` KV**, `1004.8 / 62.0 tok/s` | — | **`57.3×` KV compression** (`pp2048 / tg128`) |
 
+### 7.2 Native CUDA (Google Colab NVIDIA Tesla T4, `Qwen3-0.6B-Q4_K_M`)
+
+| Workload | ACME Engine (CUDA) | `llama.cpp` (CUDA) | Notes |
+|---|---:|---:|---|
+| **`kv=q8` (`pp512 / tg128`)** | `8,942.7 / 259.1 tok/s` | `10,274.7 / 285.4 tok/s` | Peak `pp512`: `11,737.5`; `6/6` parity PASS |
+| **`kv=f16` (`pp512 / tg128`)** | `9,220.7 / 260.7 tok/s` | `10,942.8 / 287.9 tok/s` | Peak `pp512`: `12,138.5` |
+| **`kv=q8` (`pp2048 / tg128`)** | `6,658.8 / 227.8 tok/s` | `9,085.1 / 284.7 tok/s` | 1-pass `pp2048` + Reg-WMMA FA2 |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`463.7 tok/s`** | `285.4 tok/s` *(no draft)* | **`+62.5%` faster** (`94.1%` accept) |
+| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, `1,691.6 / 129.3 tok/s` | — | **`56.9×` KV compression** |
+
 *(See [`changelog.md`](changelog.md) and [`manual.md §6`](manual.md) for full historical comparisons.)*
 
 ---
 
-## 8. Mitigated Risks & Out-of-Scope Items (`v0.9.3`)
+## 8. Mitigated Risks & Out-of-Scope Items
 
 ### 8.1 Mitigated Risks
 
 | Risk | Mitigation in Code |
 |---|---|
 | Silent numerical drift across optimizations | Golden logit tests + `NumericBridge` (`acme-engine parity`) pinpointing `first_divergent_stage` |
-| Hidden heap / VRAM allocations causing stutter | `#[global_allocator]` (`tests/zero_alloc.rs`, `tests/grammar.rs`) & GPU alloc checks (`tests/vk_parity.rs`) |
+| Hidden heap / VRAM allocations causing stutter | `#[global_allocator]` (`tests/zero_alloc.rs`, `tests/grammar.rs`) & GPU alloc checks (`tests/vk_parity.rs`, `tests/cuda_parity.rs`) |
 | Windows TDR driver timeouts (`LiveKernelEvent 141`) | Chunked prefill `--gpu-prefill-chunk` (`<= 512`) and slab splitting |
 | VGPR spilling in small-batch shaders (`B = 2..9`) | 18 flat scalar registers (`a0..a8`, `b0..b8`), `0` shared mem, validated via `spirv-val` |
 | Broken UTF-8 (`U+FFFD`) during SSE streaming | `StopStreamBuffer` and `<tool_call>` holdback always snap to valid UTF-8 boundaries |
 
-### 8.2 Remaining Out-of-Scope Items After `v0.9.3`
+### 8.2 Remaining Out-of-Scope Items
 
-| Area | Not Supported in `v0.9.3` | Future Direction |
+| Area | Not Supported Yet | Future Direction |
 |---|---|---|
 | **Model Architectures** | **MoE**, Encoder-Decoder, Vision/Multimodal, `value_length != key_length` | Extend `ModelConfig` & router |
 | **GGUF & Quantization** | **`Q2_K`, `Q3_K`, `Q5_K`, `IQ1..IQ3`**; automatic `Wq`/`Wk` permutation for all external `llama.cpp` GGUFs | Additional block decoders & converter map |
 | **Tokenizer & Templates** | **SentencePiece / Unigram / BPE-dropout**, **Full Jinja2 engine** | Pluggable tokenizer & template engine |
-| **GPU & Scaling** | **Native CUDA** *(`v0.10.0` `sm_75+` roadmap modeled on `jepa-rs`)*, ROCm, **Multi-GPU / Tensor Parallel**, SSD streaming | `gpu-cuda = []`, `libcuda` + `libcublasLt` + `CUDA Graphs` |
+| **GPU & Scaling** | ROCm, **Multi-GPU / Tensor Parallel**, SSD streaming, CUDA `KVBits` `shift` mode | Multi-GPU backend & CUDA `shift` support |
 | **KV Cache & Serving** | **PagedAttention** 16-token blocks, built-in **HTTP/2 / gRPC / TLS**, `Connection: keep-alive`, **Dynamic LoRA**, **Tree-attention verify** | Reverse-proxy TLS; extend scheduler & batched speculative verify |
 | **Grammar & EAGLE-3** | Full JSON Schema `pattern` regex / `maximum`; speculative flags not yet wired into `chat` CLI; per-slot sequential speculative in `serve` | Expand schema compiler & CLI/scheduler wiring |
 

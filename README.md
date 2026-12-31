@@ -27,16 +27,16 @@
   <a href="llms.txt">llms.txt</a>
 </p>
 
-**`ACME Engine`** (`acme-engine` `v0.10.0`) is a standalone, zero-bloat **GGUF LLM inference engine** written in pure Rust with native **NVIDIA CUDA `sm_75+`** (`libcuda` + **CUDA Graphs** + **Split-K Flash-Decoding** + **fused WMMA Tensor Core MMQ prefill** + **`KVBits`** + optional `libcublasLt`, `6` `.cu` modules / `54` kernels), native **Vulkan 1.3** compute shaders (`56` SPIR-V shaders with `coopmat` / `dp4a` + Small-Batch verify), cross-platform **`wgpu`** fallback (`35` WGSL shaders), and **AVX-512 VNNI / L1D-tiled CPU** kernels. Built with **0 proc-macro crates** (only `memmap2` and `half` by default, zero extra crates for `gpu-cuda`), it ships an OpenAI-compatible HTTP/SSE server, GPU **EAGLE-3** speculative decoding, **N-gram** prompt lookup, **XGrammar** JSON Schema decoding, **KVBits** extreme KV compression, and a True-Fisher **ILP** mixed-precision quantization pipeline in a single native binary.
+**`ACME Engine`** (`acme-engine`) is a standalone, zero-bloat **GGUF LLM inference engine** written in pure Rust with native **NVIDIA CUDA `sm_75+`** (`libcuda` + **CUDA Graphs** + **Split-K Flash-Decoding** + **WMMA FlashAttention-2 & MMQ prefill** + **`KVBits`** + `Auto`/`cuBLASLt`, `6` `.cu` modules / `55` kernels), native **Vulkan 1.3** compute shaders (`56` SPIR-V shaders with `coopmat` / `dp4a` + Small-Batch verify), cross-platform **`wgpu`** fallback (`35` WGSL shaders), and **AVX-512 VNNI / L1D-tiled CPU** kernels. Built with **0 proc-macro crates** (only `memmap2` and `half` by default, zero extra crates for `gpu-cuda`), it ships an OpenAI-compatible HTTP/SSE server, GPU **EAGLE-3** speculative decoding, **N-gram** prompt lookup, **XGrammar** JSON Schema decoding, **KVBits** extreme KV compression, and a True-Fisher **ILP** mixed-precision quantization pipeline in a single native binary.
 
 ---
 
-## Benchmarks: ACME Engine `v0.9.3` vs. `llama.cpp b13141`
+## Benchmarks: ACME Engine vs. `llama.cpp`
 
-Measured on **AMD Ryzen 7 7840HS + Radeon 780M (Vulkan 1.3)** running **`Qwen3-0.6B`**:
+### Vulkan 1.3 & CPU (AMD Ryzen 7 7840HS + Radeon 780M, `Qwen3-0.6B`)
 
-| Workload | ACME Engine `v0.9.3` | `llama.cpp b13141` | Delta / Result |
-|----------|----------------------|--------------------|----------------|
+| Workload | ACME Engine | `llama.cpp b13141` | Delta / Result |
+|----------|-------------|--------------------|----------------|
 | **Vulkan `Q4_K_M`, `kv=q8` (`pp512`)** | **`2448.9 tok/s`** | `2374–2394 tok/s` | **`+2.3% to +3.1%` faster** |
 | **Vulkan `Q4_K_M`, `kv=q8` (`tg128`)** | `79.1–80.7 tok/s` | `79.8–80.8 tok/s` | `~100%` parity |
 | **Vulkan `ilp-fast + AquaPIC`, `kv=q8`** (`370 MB`, PPL `96.21`) | **`84.8 tok/s`** | `80.8 tok/s` | **`+5.0%` faster**, `-31 MB` disk, `-108 MB` RSS |
@@ -50,6 +50,18 @@ Measured on **AMD Ryzen 7 7840HS + Radeon 780M (Vulkan 1.3)** running **`Qwen3-0
 | **CPU 8T `Q4_K_M`, `kv=f16` (`pp512 / tg128`)** | `691.6 / 75.4 tok/s` | `1662 / 93.7–100.2 tok/s` | Tracked for fused `vcvtph2ps` & wide GEMM |
 | **`KVBits r=64` (`ctx=2304`)** | **`4.4 MB` KV**, `1004.8 / 62.0 tok/s` (`pp2048/tg128`) | — | **`57.3×` KV compression** |
 
+### Native CUDA (Google Colab NVIDIA Tesla T4, `Qwen3-0.6B-Q4_K_M`)
+
+| Workload | ACME Engine (CUDA) | `llama.cpp` (CUDA) | Delta / Result |
+|----------|-------------------:|-------------------:|----------------|
+| **`kv=q8` (`pp512 / tg128`)** | `8,942.7 / 259.1 tok/s` *(peak `pp512`: `11,737.5`)* | `10,274.7 / 285.4 tok/s` | `6/6` `cuda_parity` PASS |
+| **`kv=f16` (`pp512 / tg128`)** | `9,220.7 / 260.7 tok/s` *(peak `pp512`: `12,138.5`)* | `10,942.8 / 287.9 tok/s` | `+10.6%` decode gain on latest CUDA run |
+| **`kv=q8` (`pp2048 / tg128`)** | `6,658.8 / 227.8 tok/s` | `9,085.1 / 284.7 tok/s` | 1-pass `pp2048` + Reg-WMMA FA2 |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`463.7 tok/s`** | `285.4 tok/s` (no draft) | **`+62.5%` faster** (`94.1%` accept) |
+| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, `1,691.6 / 129.3 tok/s` | — | **`56.9×` KV compression** |
+
+> Note: `llama-bench` measures `tg128` at an empty KV cache (`-d 0`), whereas `acme-engine bench` decodes at full prompt KV depth (`pos=512..639` / `2048..2175`). See [`docs/changelog.md`](docs/changelog.md) for the full release-by-release progression.
+
 ---
 
 ## Key Features
@@ -57,8 +69,8 @@ Measured on **AMD Ryzen 7 7840HS + Radeon 780M (Vulkan 1.3)** running **`Qwen3-0
 - **Zero-bloat pure Rust architecture**: Rust 2021 (`rust-version = 1.89`), strictly **0 proc-macro crates** across both default (`memmap2`, `half`) and `--features gpu-vulkan` (`ash` loaded dynamically at runtime). Built-in `std`-only HTTP/1.1 + SSE server, JSON parser, CLI parser, GGUF reader/writer, and BPE tokenizer.
 - **Native Vulkan 1.3 backend (`56` SPIR-V shaders)**:
   - `coopmat` prefill GEMMs and `dp4a` quantized matvec decode (`Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `Q5_0`, `IQ4_NL`, `F16`).
-  - **`v0.9.3` Small-Batch `dp4a` Verify (`B_TILE=9`)**: `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a.spv` with `0` shared memory and `0` register spill—cuts 5-token prefill latency from `47.9 → 18.2 ms` (`2.6×`).
-  - **`v0.9.2` GPU EAGLE-3 Draft (`VkEagleDraft`)**: 1-layer `MMEG` v1 sidecar runs completely on Vulkan (`Q8_0` default, `Q4_0` via `MM_EAGLE3_GPU_QUANT=q4`), reducing draft latency from `10.3 → 1.63 ms/tok` (`6.3×`), plus GPU verify batch argmax (`B × 8 B`) and auto-bypass (`K=0`).
+  - **Small-Batch `dp4a` Verify (`B_TILE=9`)**: `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a.spv` with `0` shared memory and `0` register spill—cuts 5-token prefill latency from `47.9 → 18.2 ms` (`2.6×`).
+  - **GPU EAGLE-3 Draft (`VkEagleDraft`)**: 1-layer `MMEG` v1 sidecar runs completely on Vulkan (`Q8_0` default, `Q4_0` via `MM_EAGLE3_GPU_QUANT=q4`), reducing draft latency from `10.3 → 1.63 ms/tok` (`6.3×`), plus GPU verify batch argmax (`B × 8 B`) and auto-bypass (`K=0`).
   - Cross-platform `wgpu` fallback (`35` WGSL shaders) for DX12 / Metal.
 - **Fast CPU backend**: Repacked `W4`/`W8` `Q4_0`/`Q4_K`/`Q6_K`/`Q8_0` kernels with AVX-512 VNNI & L1D-tiled micro-kernels, fused QKV / Gate+Up dispatch, and persistent thread pool.
 - **Quantization & KV Compression**:
@@ -80,7 +92,7 @@ cargo build --release
 ./target/release/acme-engine selftest
 ```
 
-### Native NVIDIA CUDA `sm_75+` (`v0.10.0`, 0 extra crates)
+### Native NVIDIA CUDA (`sm_75+`, 0 extra crates)
 
 Requires `nvcc`, CUDA Driver (`libcuda`), and `cuBLASLt` (`libcublasLt`). Targets Turing (`sm_75`, e.g., T4) through Blackwell (`sm_120`, RTX 50xx) with forward-compatible PTX.
 
@@ -147,17 +159,17 @@ acme-engine quantize --in Qwen3-0.6B-F16.gguf --out Qwen3-0.6B-ILP.gguf --plan p
 
 ---
 
-## Native CUDA Backend (`v0.10.0`, `sm_75+`)
+## Native CUDA Backend (`sm_75+`)
 
 Following the zero-dependency CUDA pattern proven in [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs):
 
 - Optional **`gpu-cuda = []`** Cargo feature (**0 extra crates, 0 proc-macros**).
 - [`build.rs`](build.rs) + [`src/cuda_build_spec.rs`](src/cuda_build_spec.rs): multi-arch `.fatbin` + forward-compatible PTX (`ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1` for GPU-less CI).
 - Direct `libcuda` + `libcublasLt` FFI isolated in [`src/gpu_cuda/`](src/gpu_cuda/) targeting **`sm_75+`** (Turing/T4 through Blackwell/RTX 50xx).
-- Six focused `.cu` modules ([`cuda/`](cuda/)): `mmq_dp4a.cu` (`__dp4a()` decode & small-batch verify `B=2..9`), `prefill_gemm.cu` (fused `nvcuda::wmma` `16×16×16` Tensor Core MMQ prefill with 0 intermediate VRAM writes, plus `ACME_CUDA_PREFILL_MODE=cublas` fallback), `flash_attn.cu` (**Split-K Flash-Decoding** with `ACME_CUDA_SPLITK=0|1` & `pos_dev` for CUDA Graphs), `kvbits_cuda.cu` (**`KVBits` `MMKV` v1** Split-K `dp4a` Absorbed Latent Attention + `f16x2` `E/D`), `ops.cu` (RMSNorm, RoPE/QK-norm, SwiGLU, XGrammar masked Top-K, BatchArgmax), and `eagle_cuda.cu` (`54` kernels).
+- Six focused `.cu` modules ([`cuda/`](cuda/)): `mmq_dp4a.cu` (`__dp4a()` decode, mixed `QKV` multi-GEMV & small-batch verify `B=2..9`), `prefill_gemm.cu` (fused `nvcuda::wmma` `16×16×16` Tensor Core MMQ prefill with 0 intermediate VRAM writes, plus `ACME_CUDA_PREFILL_MODE=auto|mmq|cublas`), `flash_attn.cu` (**Register-Resident WMMA FlashAttention-2 prefill** & **Split-K-16 Flash-Decoding** with `ACME_CUDA_SPLITK=0|1` & `pos_dev` for CUDA Graphs), `kvbits_cuda.cu` (**`KVBits` `MMKV` v1** Split-K `dp4a` Absorbed Latent Attention + `f16x2` `E/D`), `ops.cu` (RMSNorm, IEEE RoPE/QK-norm, SwiGLU, XGrammar masked Top-K, BatchArgmax), and `eagle_cuda.cu` (`55` kernels).
 - **`CUDA Graphs` (`cuGraphLaunch`)** enabled by default for `B=1` token decode (`ACME_CUDA_GRAPHS=0` to disable), auto-priority `--gpu-backend auto|cuda|vulkan|wgpu`.
 - **1-Click Google Colab (T4 / L4 / A100):** open [`notebooks/acme_engine_cuda_colab.ipynb`](notebooks/acme_engine_cuda_colab.ipynb) to auto-build, verify `MM_REQUIRE_CUDA=1` parity (MMQ vs cuBLASLt, Split-K, KVBits), and benchmark `Qwen3-0.6B` against `llama.cpp` CUDA.
-- *Verification note:* `gpu-cuda` passes `ACME_CUDA_CHECK_ONLY=1` 7-target `clippy`, zero-proc-macro checks, and static 54/54 kernel symbol audits locally on an AMD host; run the Colab notebook or `./scripts/build_cuda.sh` on an NVIDIA GPU host for full hardware `nvcc` compilation and `parity` checks (`MM_REQUIRE_CUDA=1`).
+- *Verification status:* **`6/6` `cuda_parity` hardware tests PASS** on Google Colab NVIDIA Tesla T4 (`1-cos = 3.38e-10`), plus `ACME_CUDA_CHECK_ONLY=1` 7-target `clippy`, zero-proc-macro checks, and static `55/55` kernel symbol audits on the local AMD host.
 
 ---
 

@@ -4,7 +4,7 @@
 
 # Version & Technology History — ACME Engine (`acme-engine`)
 
-This document tracks every release of **ACME Engine (`acme-engine`, originally developed as Engine B / `minimind-engine`)** from `v0.0.0` through **`v0.10.4`**. Each milestone documents:
+This document tracks every release of **ACME Engine (`acme-engine`)**. Each milestone documents:
 1. **Technologies & techniques applied** (with upstream paper/documentation links and internal specs/code).
 2. **Bottlenecks or problems solved**.
 3. **Measured results** (on reference hardware `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics` for CPU/`wgpu`/Vulkan and `Google Colab NVIDIA Tesla T4` for Native CUDA `v0.10.x`, models `Qwen3-0.6B` and `MiniMind-3`).
@@ -13,7 +13,7 @@ This document tracks every release of **ACME Engine (`acme-engine`, originally d
 
 ---
 
-## Evolution Overview (`v0` → `v0.10.4`)
+## Evolution Overview
 
 | Version | Commit / Status | `Qwen3-0.6B` `pp512 / tg128` | Key Milestone |
 |---|---|---:|---|
@@ -43,7 +43,7 @@ This document tracks every release of **ACME Engine (`acme-engine`, originally d
 | **`v0.10.3`** *(WMMA FA2 + SWAR)* | `2e1b207` | **`kv=f16`**: **`12,138.5 / 235.7`** · **`kv=q8`**: **`11,737.5 / 235.5`** · **`ngram K=8`**: **`438.9`** | **Beats `llama.cpp` on 4/6 metrics** (`pp512 q8/f16`, `tg128 q8`, `ngram 1.94×`); `pp2048`: `6,376.0 / 203.7` (`+89%`), `KVBits`: `1,655.2 / 123.2` |
 | **`v0.10.4`** *(Reg-WMMA + Unroll-4)* | `76d72a0` | **`kv=f16`**: **`9,220.7 / 260.7`** · **`kv=q8`**: **`8,944.2 / 259.1`** · **`ngram K=8`**: **`463.7`** | `6/6` `cuda_parity` PASS; decode `+10.6–11.8%` (`pp2048`: `6,658.8 / 227.8`, `KVBits`: `1,691.6 / 129.3`); identified `double log/exp` RoPE bottleneck |
 
-### Native CUDA Benchmark Progression (`v0.10.0` → `v0.10.4` vs `llama.cpp`)
+### Native CUDA Benchmark Progression vs. `llama.cpp`
 
 Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok/s`, `pp / tg`).
 
@@ -82,8 +82,13 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   - Hand-rolled fixed `ThreadPool` (`spin-then-park` avoiding OS mutex overhead) + `mmap` prefetch (`PrefetchVirtualMemory` / `posix_fadvise`).
 - **Problem solved:** Overcome `v0`'s slow `1.4 tok/s` single-threaded scalar speed and high RAM footprint.
 - **Result:**
-  - `Qwen3-0.6B` (8T `avx2`): `F16` `31.3 / 25.1` (**~20×** `v0`), `Q8_0` `40.8 / 30.8`, **`Q4_0` `45.6 / 33.3 tok/s`** (`730 MB` RSS).
-  - `MiniMind-3` (64M, 8T `avx2`): `Q4_0` **`370.2 / 268.8 tok/s`** (`63 MB` RSS).
+
+| Model / Config (8T `avx2`) | Prefill (`tok/s`) | Decode (`tok/s`) | RSS / Notes |
+|---|---:|---:|---|
+| `Qwen3-0.6B F16` | `31.3` | `25.1` | `~20×` vs `v0` |
+| `Qwen3-0.6B Q8_0` | `40.8` | `30.8` | — |
+| **`Qwen3-0.6B Q4_0`** | **`45.6`** | **`33.3`** | `730 MB` RSS |
+| **`MiniMind-3 Q4_0`** (`64M`) | **`370.2`** | **`268.8`** | `63 MB` RSS |
 
 ---
 
@@ -96,9 +101,12 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   - [StreamingLLM Attention Sinks (`arXiv:2309.17453`)](https://arxiv.org/abs/2309.17453) for `--kv-mode shift` + `KV f16`/`q8` with in-place RoPE re-rotation.
 - **Problem solved:** Higher compression with better quality than `Q4_0`, batched GEMM prefill, long conversations beyond `ctx` without `ContextOverflow` crashes, and smaller KV RAM.
 - **Result:**
-  - `Qwen3-0.6B Q4_K_M + KV q8` (8T `avx512`): **`167.4 / 26.4 tok/s`** (**`3.67×`** `v1` prefill), RSS down to **`474 MB`**.
-  - `MiniMind-3 Q4_K_M + KV q8` (8T `avx512`): **`1253.2 / 301.7 tok/s`** (`54 MB` RSS).
-  - Quantization quality: `Q8_0` ΔPPL `0.44%–1.13%`; `Q4_K_M` Top-1 agreement `76.64%–80.74%`.
+
+| Model / Config (8T `avx512`) | Prefill (`tok/s`) | Decode (`tok/s`) | RSS / Notes |
+|---|---:|---:|---|
+| **`Qwen3-0.6B Q4_K_M + KV q8`** | **`167.4`** | **`26.4`** | `3.67×` `v1` prefill, **`474 MB`** RSS |
+| **`MiniMind-3 Q4_K_M + KV q8`** | **`1253.2`** | **`301.7`** | `54 MB` RSS |
+| Quantization quality | — | — | `Q8_0` ΔPPL `0.44%–1.13%`; `Q4_K_M` Top-1 `76.64%–80.74%` |
 
 ---
 
@@ -110,8 +118,12 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   - GPU-side `argmax` to avoid transferring full logits back to CPU.
 - **Problem solved:** Harness parallel iGPU/GPU compute (especially for long prompt prefill) without requiring a CUDA SDK.
 - **Result:**
-  - `Qwen3-0.6B Q4_K_M + KV q8` (Radeon 780M): Hybrid **`460.4 / 24.5 tok/s`** (**`2.75×`** CPU `v2`); Full-GPU **`474.0 / 51.5 tok/s`** (**`2.83×`** prefill, **`1.95×`** decode vs CPU `v2`).
-  - `MiniMind-3` Full-GPU: **`2811.0 / 250.5 tok/s`**.
+
+| Model / Mode (`wgpu`, Radeon 780M) | Prefill (`tok/s`) | Decode (`tok/s`) | vs CPU `v2` |
+|---|---:|---:|---|
+| `Qwen3-0.6B Q4_K_M + KV q8` (Hybrid) | **`460.4`** | `24.5` | `2.75×` prefill |
+| **`Qwen3-0.6B Q4_K_M + KV q8` (Full-GPU)** | **`474.0`** | **`51.5`** | **`2.83×` prefill, `1.95×` decode** |
+| **`MiniMind-3` (Full-GPU)** | **`2811.0`** | **`250.5`** | — |
 
 ---
 
@@ -124,10 +136,13 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   - [Orca Continuous Batching (OSDI'22)](https://www.usenix.org/conference/osdi22/presentation/yu) and Prefix Caching for shared KV prefixes.
 - **Problem solved:** Move from CLI experiments to an OpenAI-compatible serving engine supporting strict JSON schemas, draft-model acceleration, and multi-user concurrency.
 - **Result:**
-  - `VocabTrie compute_mask`: `0.012 ms/tok` (`Part A 78M`), `6.134 ms/tok` (`Qwen3-0.6B`, `vocab=151,643`).
-  - 4-slot Continuous Batching: **`250.1 tok/s`** (**`1.49×`** vs 1 slot `167.5 tok/s`).
-  - Prefix Caching: **`-76.2%` TTFT** (`291.1 ms → 69.2 ms`).
-  - Speculative (`Qwen3 F16` + `Q4_K_M`): `accept_rate = 97.4%`, decode `1.06×` (gains increase with smaller drafts).
+
+| Metric | Measurement | Comparison / Notes |
+|---|---:|---|
+| `VocabTrie compute_mask` (`Part A 78M` / `Qwen3-0.6B`) | `0.012` / `6.134 ms/tok` | `vocab=151,643` |
+| 4-slot Continuous Batching | **`250.1 tok/s`** | **`1.49×`** vs 1 slot (`167.5 tok/s`) |
+| Prefix Caching | `291.1 → 69.2 ms` TTFT | **`-76.2%`** |
+| Speculative (`Qwen3 F16` + `Q4_K_M`) | `accept = 97.4%` | `1.06×` decode (higher with smaller drafts) |
 
 ---
 
@@ -139,10 +154,13 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   - GPU `wgpu`: single **`CommandEncoder` + single `ComputePass` + single `queue.submit`**, `argmax_topk.wgsl` readback capped at `1,024 B`, `vec4<f32>` tiled GEMM (`16 KB` LDS).
 - **Problem solved:** Eliminate per-layer `queue.submit` overhead on GPU, eliminate strided weight reads & repeated dequantization on CPU, and dramatically boost `KV q8` accuracy.
 - **Result:**
-  - **CPU `Qwen3-0.6B Q4_K_M + KV q8`:** `558.6 /` **`63.5 tok/s`** (**`+71.7%` faster than `llama.cpp` `36.98 tok/s`**!); `KV f16`: **`721.1 / 73.0 tok/s`** (**`6.93× / 5.70×`** `v0.4.0`).
-  - **Full-GPU `wgpu` `Qwen3-0.6B Q4_K_M`:** `783.4 / 66.6` (`kv=f16`), `759.9 / 66.5` (`kv=q8`) — reaching **81–87% of `llama.cpp` Vulkan decode** despite `WGSL` limits.
-  - Top-1 agreement `Qwen3 Q4_K_M + KV q8`: `66.09%` (`v2`) → **`77.78%`**.
-  - `MiniMind-3`: CPU 8T **`4685.7 / 544.8`**, GPU **`3797.2 / 409.8 tok/s`**.
+
+| Model / Backend | Prefill (`tok/s`) | Decode (`tok/s`) | Comparison / Notes |
+|---|---:|---:|---|
+| **`Qwen3-0.6B Q4_K_M` CPU 8T `kv=q8`** | `558.6` | **`63.5`** | **`+71.7%` vs `llama.cpp` (`36.98`)**; Top-1 `66.09% →` **`77.78%`** |
+| **`Qwen3-0.6B Q4_K_M` CPU 8T `kv=f16`** | **`721.1`** | **`73.0`** | **`6.93× / 5.70×`** vs `v0.4.0` |
+| `Qwen3-0.6B Q4_K_M` `wgpu` `kv=f16` / `q8` | `783.4` / `759.9` | `66.6` / `66.5` | `81–87%` of `llama.cpp` Vulkan decode |
+| **`MiniMind-3`** CPU 8T / `wgpu` | **`4685.7`** / `3797.2` | **`544.8`** / `409.8` | — |
 
 ---
 
@@ -164,9 +182,13 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   - L1D-blocked `gemm_mtile4_*` (`MT=8`), `DEFAULT_PREFILL_BATCH=512`, parallelized `RepackedWeights` via `std::thread::scope`.
 - **Problem solved:** Eliminated 8-thread `Condvar` stragglers, CRT math overhead, and slow model load times.
 - **Result:**
-  - CPU 8T `Qwen3-0.6B Q4_K_M`: `KV f16` rebounded to **`522.5 / 70.4 tok/s`** (**`+135%` decode vs `v0.6.0`**), `KV q8` **`408.1 / 61.7 tok/s`** (**`+83.4%` faster than `llama.cpp` `33.65`**).
-  - Full-GPU `wgpu` `Q4_K_M + KV q8`: **`792.9 / 71.6 tok/s`** (**92.5%** of `llama.cpp` decode).
-  - Model load time (`load_ms`): `Qwen3-0.6B` **`~555 ms → 194 ms`**, `MiniMind-3` **`39.4 ms → 13.3 ms`**.
+
+| Model / Config | Prefill (`tok/s`) | Decode (`tok/s`) | Comparison / Notes |
+|---|---:|---:|---|
+| `Qwen3-0.6B Q4_K_M` CPU 8T `kv=f16` | **`522.5`** | **`70.4`** | `+135%` decode vs `v0.6.0`; load `555 → 194 ms` |
+| **`Qwen3-0.6B Q4_K_M` CPU 8T `kv=q8`** | `408.1` | **`61.7`** | **`+83.4%` vs `llama.cpp` (`33.65`)** |
+| **`Qwen3-0.6B Q4_K_M` `wgpu` `kv=q8`** | **`792.9`** | **`71.6`** | `92.5%` of `llama.cpp` decode |
+| `MiniMind-3` `load_ms` | — | — | **`39.4 → 13.3 ms`** |
 
 ---
 
@@ -179,9 +201,13 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   - [`VK_KHR_synchronization2`](https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_synchronization2.html) (`vkQueueSubmit2`, `vkCmdPipelineBarrier2`), `64 B` Push Constants, `VkArenaAllocator` + `HOST_CACHED` staging.
 - **Problem solved:** Break past `wgpu`/`WGSL` limits (`naga 24.0.0` lacks `f16`, `dot4I8Packed`, and `coopmat`), doubling GPU prefill throughput and cutting `wgpu` memory overhead.
 - **Result:**
-  - `Qwen3-0.6B Q4_K_M`: `kv=q8` **`1567.4 / 78.7 tok/s`** (**`2.04×`** `wgpu`, **97.1%** of `llama.cpp` decode), `kv=f16` **`1577.9 / 75.7 tok/s`** (**`2.01×`** `wgpu`).
-  - `Qwen3-0.6B Q8_0 kv=f16`: **`1340.0 / 42.1 tok/s`**, **`-391 MB`** peak RSS vs `wgpu`.
-  - `MiniMind-3 Q4_K_M q8`: **`6691.0 / 530.4 tok/s`** (`5.8 ms` load).
+
+| Model / Config (Native Vulkan 1.3) | Prefill (`tok/s`) | Decode (`tok/s`) | Comparison / Notes |
+|---|---:|---:|---|
+| **`Qwen3-0.6B Q4_K_M kv=q8`** | **`1567.4`** | **`78.7`** | **`2.04×` `wgpu`**, `97.1%` of `llama.cpp` decode |
+| **`Qwen3-0.6B Q4_K_M kv=f16`** | **`1577.9`** | **`75.7`** | **`2.01×` `wgpu`** |
+| `Qwen3-0.6B Q8_0 kv=f16` | `1340.0` | `42.1` | `-391 MB` peak RSS vs `wgpu` |
+| **`MiniMind-3 Q4_K_M kv=q8`** | **`6691.0`** | **`530.4`** | `5.8 ms` load |
 
 ---
 
@@ -193,9 +219,13 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   - GPU Token Embedding (`embed_tokens.comp`), Wave32 `16`-row/WG `dp4a` + `MUL_MAT_ADD`, fused `qk_norm_rope + kv_append`, GQA register Split-K Flash-Decoding emitting `Q8_1` directly.
 - **Problem solved:** Close the remaining prefill gap vs `llama.cpp` caused by smaller `BM=64` tiles and separate `f32`/embed/barrier passes.
 - **Result:**
-  - **`Qwen3-0.6B Q4_K_M + KV q8`:** **`2428.2 / 76.3 tok/s`** (**`+2.0%` faster prefill than `llama.cpp`**, **`1.55×`** `v7.0`, **`3.01×`** `wgpu`).
-  - `Qwen3-0.6B Q4_K_M + KV f16`: **`2214.1 / 66.6`** (**`1.40×`** `v7.0`); `Q8_0 f16`: **`2036.0 / 42.1`** (**`1.52×`** `v7.0`, `-454.7 MB` RSS).
-  - `MiniMind-3 Q4_K_M q8`: **`9907.9 / 565.8 tok/s`** (**`1.48×`** `v7.0`, `52 ms` first token).
+
+| Model / Config (Native Vulkan 1.3) | Prefill (`tok/s`) | Decode (`tok/s`) | Comparison / Notes |
+|---|---:|---:|---|
+| **`Qwen3-0.6B Q4_K_M kv=q8`** | **`2428.2`** | **`76.3`** | **`+2.0%` prefill vs `llama.cpp`**, `1.55×` `v7.0`, `3.01×` `wgpu` |
+| `Qwen3-0.6B Q4_K_M kv=f16` | `2214.1` | `66.6` | `1.40×` `v7.0` |
+| `Qwen3-0.6B Q8_0 kv=f16` | `2036.0` | `42.1` | `1.52×` `v7.0`, `-454.7 MB` RSS |
+| **`MiniMind-3 Q4_K_M kv=q8`** | **`9907.9`** | **`565.8`** | `1.48×` `v7.0`, `52 ms` first token |
 
 ---
 
@@ -219,10 +249,14 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   - **Proposal 3 — [`KVBits` *"The 2KB Token"* (`arXiv:2612.40502`)](https://arxiv.org/abs/2612.40502):** binary sidecar `MMKV` v1 (SVD + KL self-distillation), runtime `kvbits.rs` (`0 unsafe`, `0` decode alloc) executing **Absorbed Latent Attention** directly on group-32 `int4` codes (CPU + Native Vulkan, 3 new shaders → `51` SPIR-V total).
 - **Problem solved:** Fill the `4.5–6.5 bpe` Pareto gap, recover deep-quant quality at zero runtime cost, push `Q4_K_M` / `ilp-fast` past `llama.cpp`, and shrink long-context KV VRAM dramatically.
 - **Result:**
-  - **`Qwen3-0.6B ilp-fast + AquaPIC`** (`damp=0.10`, `369.6 MB`, `931 MB` RSS): PPL `102.87 →` **`96.21`** (**better than `Q4_K_M` `97.38`**, near `F16` `94.60`), Vulkan `kv=q8` **`2358.0 / 82.6 tok/s`** (**`+3.5%` decode vs `llama.cpp` `79.79`**).
-  - **`MiniMind-3 ilp-p2 + AquaPIC`:** PPL dropped `719.24` (`Q4_K_M`) → `714.06` (RTN) → **`670.16`**.
-  - **Same `Q4_K_M` (Stage 2):** Vulkan `kv=q8` `2381.4 / 72.4 →` **`2410.0 / 75.7 tok/s`** (**`+0.7%` prefill vs `llama.cpp`**); CPU 8T `kv=f16` `522.5 / 70.4 →` **`691.6 / 75.4 tok/s`** (**`+32.4%` prefill, `+7.1%` decode**).
-  - **`KVBits` (`Qwen3-0.6B`, `ctx=2304`):** KV VRAM dropped from `252.0 MB` (`f16`) / `141.8 MB` (`q8`) → **`4.4 MB` (`r=64`, `57.3×`, `2,016 B/tok`)** / **`8.9 MB` (`r=128`, `28.3×`)**; 100-step CPU KL healing lowered PPL `599,342 → 4,338` (`138×`↓); initial speed was slow (`1573.7 / 30.3` at `pp512`, `918.1 / 20.7` at `pp2048`).
+
+| Model / Config | Prefill / Decode (`tok/s`) | PPL / KV VRAM | Comparison / Notes |
+|---|---:|---:|---|
+| **`Qwen3-0.6B ilp-fast + AquaPIC`** (`369.6 MB`, Vulkan `kv=q8`) | **`2358.0 / 82.6`** | PPL **`96.21`** | **`+3.5%` decode vs `llama.cpp`**, beats `Q4_K_M` (`97.38`) |
+| `MiniMind-3 ilp-p2 + AquaPIC` | — | `719.24 → 714.06 →` **`670.16`** | `0` runtime cost |
+| `Qwen3-0.6B Q4_K_M` Vulkan `kv=q8` (Stage 2) | **`2410.0 / 75.7`** | — | From `2381.4 / 72.4`; **`+0.7%` prefill vs `llama.cpp`** |
+| `Qwen3-0.6B Q4_K_M` CPU 8T `kv=f16` (Stage 2) | **`691.6 / 75.4`** | — | `+32.4%` prefill / `+7.1%` decode vs `522.5 / 70.4` |
+| `KVBits r=64 / r=128` (`Qwen3-0.6B`, `ctx=2304`) | `1573.7 / 30.3` (`pp512`) · `918.1 / 20.7` (`pp2048`) | **`4.4 MB` (`57.3×`)** / **`8.9 MB` (`28.3×`)** | 100-step CPU KL healing: `599,342 → 4,338` (`138×`↓) |
 
 ---
 
@@ -234,11 +268,15 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   - **1D — `matmul_{q4_k,q6_k}_coopmat_128` 128-bit `uvec4` `XBuf` loads:** cuts A-matrix load instructions by `4×` (kept `smem_c[4 * 256]` after RDNA3 driver miscompiled looped `coopMatStore`).
 - **Problem solved:** Remove `6.25%` wasted `Q6_K` bandwidth, hide DRAM latency in `matvec`, eliminate unnecessary `f16→f32→f16` conversions for `kv=f16`, and cut prefill A-matrix loads `4×`.
 - **Result (same-session `v0.8.2` vs `llama.cpp b13141` `2374.29 / 80.76` `kv=q8_0`, `2678.50 / 81.87` `kv=f16`):**
-  - Micro-profiles: `lm_head q6_k` `3328.9 →` **`3225.1 µs` (`-103.8 µs`)**, `ffn_gate_up_fused q6_k` `144.9 →` **`136.8 µs`**, `ffn_down q6_k` `70.9 →` **`68.2 µs`**, `lm_head q4_k` `2302.7 →` **`2255.4 µs`**.
-  - **`Q4_K_M kv=q8`:** `2410.0 / 75.7 →` **`2432.9 / 80.7 tok/s`** (**prefill `+2.5%` vs `llama.cpp`, decode `99.9%` even at `pos=512..639` vs `0..127`!**).
-  - **`Q4_K_M kv=f16`:** `2410.0 / 72.7 →` **`2464.0 / 76.1 tok/s`** (`+54.0` prefill, `+3.4` decode).
-  - **`ilp-fast + AquaPIC kv=q8` (`370 MB`, `931 MB` RSS, PPL `96.21`):** **`2346.7 / 84.8 tok/s`** (**decode `+5.0%` faster than `llama.cpp`!**).
-  - **`MiniMind-3 Q4_K_M kv=q8`:** prefill exceeded **`10,364 tok/s`** (`6.1 ms` load).
+
+| Config / Micro-profile | Before | After (`v0.8.1`) | Comparison / Notes |
+|---|---:|---:|---|
+| `lm_head q6_k` / `q4_k` | `3328.9` / `2302.7 µs` | **`3225.1`** / **`2255.4 µs`** | `-103.8 µs` for `Q6_K` |
+| `ffn_gate_up_fused` / `ffn_down` `q6_k` | `144.9` / `70.9 µs` | **`136.8`** / **`68.2 µs`** | Zero-pad `105×uvec4` |
+| **`Q4_K_M kv=q8`** | `2410.0 / 75.7` | **`2432.9 / 80.7 tok/s`** | Prefill **`+2.5%` vs `llama.cpp`**, decode **`99.9%`** |
+| `Q4_K_M kv=f16` | `2410.0 / 72.7` | **`2464.0 / 76.1 tok/s`** | `+54.0` prefill, `+3.4` decode |
+| **`ilp-fast + AquaPIC kv=q8`** (`370 MB`, PPL `96.21`) | `2358.0 / 82.6` | **`2346.7 / 84.8 tok/s`** | Decode **`+5.0%` vs `llama.cpp`** |
+| **`MiniMind-3 Q4_K_M kv=q8`** | — | **`> 10,364 tok/s`** prefill | `6.1 ms` load |
 
 ---
 
@@ -249,9 +287,14 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   - **2D — Tiled GQA `uvec4` + `dp4a` Prefill ([`flash_attn_kvbits_prefill.comp`](../src/gpu_vk/shaders/flash_attn_kvbits_prefill.comp)):** 4 query tokens/WG (`12.25 KB` LDS), optional `f16x2` output for `coopmat_128` `Wo`.
 - **Problem solved:** Fix slow initial `KVBits` decode (`20–30 tok/s`) caused by low WG parallelism, strided `FP32` `E/D` reads, and scalar `int4` decoding.
 - **Result (`Qwen3-0.6B Q4_K_M`, Vulkan Full-GPU, keeping `57.3×` compression at `ctx=2304`):**
-  - **`r=64` (`KV = 3.9–4.4 MB` vs `252 MB` `f16`):** `pp512 / tg128` `1573.7 / 30.3 →` **`1753.6 / 69.5 tok/s`** (**`2.29×` decode**); `pp2048 / tg128` `918.1 / 20.7 →` **`1004.8 / 62.0 tok/s`** (**`3.00×` decode, `94.4%` of `q8` speed `65.7 tok/s` at `1/32` KV VRAM**).
-  - **`r=128` (`KV = 7.9–8.9 MB`):** `pp512 / tg128` `1129.3 / 19.1 →` **`1408.6 / 62.7 tok/s`** (**`3.28×` decode**); `pp2048 / tg128` `562.3 / 12.5 →` **`786.9 / 55.7 tok/s`** (**`4.46×` decode**).
-  - **Quality (`acme-engine ppl`, `vulkan`):** `Qwen3-0.6B r=128` `4338.33 →` **`4328.27`** (`-0.23%`); `MiniMind-3 r=64` `3358.17 →` **`3440.08`** (`+2.4%`).
+
+| `KVBits` Config | KV VRAM | `v0.8.0` (`pp / tg`) | `v0.8.2` (`pp / tg`) | Comparison / Quality |
+|---|---:|---:|---:|---|
+| **`r=64` (`pp512 / tg128`)** | **`3.9 MB`** | `1573.7 / 30.3` | **`1753.6 / 69.5`** | **`2.29×`** decode |
+| **`r=64` (`pp2048 / tg128`)** | **`4.4 MB`** | `918.1 / 20.7` | **`1004.8 / 62.0`** | **`3.00×`** decode (`94.4%` `q8` at `1/32` VRAM) |
+| **`r=128` (`pp512 / tg128`)** | **`7.9 MB`** | `1129.3 / 19.1` | **`1408.6 / 62.7`** | **`3.28×`** decode |
+| **`r=128` (`pp2048 / tg128`)** | **`8.9 MB`** | `562.3 / 12.5` | **`786.9 / 55.7`** | **`4.46×`** decode, PPL `4338.33 → 4328.27` (`-0.23%`) |
+| `MiniMind-3 r=64` PPL | — | `3358.17` | `3440.08` | `+2.4%` (`f16x2` `E/D` + `int8` `q_lat`) |
   - **Gates:** `fmt`, **5/5 `clippy`**, `ilp_quant 5/5`, `kvbits 3/3`, `vk_parity 9/9`, **`0` `proc-macros`** (`default` & `gpu-vulkan`).
 
 ---
@@ -264,9 +307,13 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   - **Vulkan GPU-side Masked Top-K / Argmax (1-submit, `0` GPU alloc):** [`argmax_topk_pass1.comp`](../src/gpu_vk/shaders/argmax_topk_pass1.comp) adds binding 3 `MaskBuf` + push constant `use_mask` for both Wave32 fast path (`top_k == 1`) and general `top_k <= 128`, statically pre-allocating `grammar_mask_buf` (`~19 KB` for `Qwen3`) so `Session::step_sample` runs **1 `vkQueueSubmit2`** without downloading `606 KB` logits.
 - **Problem solved:** Prior `VocabTrie::compute_mask` spent `6.083 ms/tok` (peak `14.974 ms`) on `Qwen3-0.6B` (`vocab=151,669`) plus `606 KB` logits readback, throttling JSON Schema GPU decode.
 - **Result (`AMD Radeon 780M`, `Qwen3-0.6B Q4_K_M`):**
-  - `Part A 78M` (`vocab=24,000`): `compile = 0.43 ms`, `compute_mask` `0.012 →` **`0.000 ms/tok`**.
-  - `Qwen3-0.6B` (`vocab=151,669`): `compile = 7.10 ms`, `compute_mask` `6.083 ms/tok (max 14.974 ms) →` **`0.014 ms/tok (max 0.033 ms)`** (**`435×` faster mean, `454×` peak**).
-  - End-to-end Full-GPU (`kv=q8`, `temp=0`): free decode **`82.29 tok/s`** vs `--json-schema` **`82.68 tok/s`** (**~100% free decode speed**).
+
+| Workload | Before (`v0.8.2`) | After (`v0.8.3`) | Notes |
+|---|---:|---:|---|
+| `compute_mask` `Part A 78M` (`vocab=24,000`) | `0.012 ms/tok` | **`0.000 ms/tok`** | `compile = 0.43 ms` |
+| **`compute_mask` `Qwen3-0.6B` (`vocab=151,669`)** | `6.083 ms/tok` *(max `14.974`)* | **`0.014 ms/tok`** *(max `0.033`)* | **`435×` mean / `454×` peak** |
+| Vulkan free decode (`128 tok`, `kv=q8`) | — | **`82.29 tok/s`** | Baseline |
+| **Vulkan `--json-schema` decode (`kv=q8`)** | — | **`82.68 tok/s`** | **`~100%`** free decode speed |
   - **Gates:** `fmt`, **5/5 `clippy`**, `grammar 5/5`, `vk_parity 10/10` (incl. `test_vk_masked_topk_parity`), `continuous_batching 3/3`, `server_api 1/1`, `speculative 5/5`, `0` proc-macros.
 
 ---
@@ -278,8 +325,12 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   - **CLI `acme-engine parity`:** supports `--ref <scalar|cpu>`, `--cand <cpu|vulkan|wgpu>`, `--kv-type`, `--ref-kv-type`, `--n-prompt`, `--tokens`, `--cos-tol`, `--abs-tol`, `--json-out` (no BOM).
 - **Problem solved:** Replace final-logits-only checks with pinpoint per-layer root-cause diagnosis.
 - **Result (`AMD Radeon 780M`):**
-  - Same-KV `CPU` vs `Vulkan` (`MiniMind-3` & `Qwen3-0.6B` `Q4_K_M`, `f16`/`q8`): **all PASS** (`1-cos = 3.41e-3..9.28e-3`, `top1 = OK`).
-  - Root-cause finding on `Qwen3-0.6B` (`--ref-kv-type f32`): `CPU f32` vs `CPU Q8_G` at `L0.post_attn` shows `1-cos = 9.79e-3` (prefill) / `1.53e-2` (decode) — **`4,800×`** higher than `f16` (`2.04e-6`), while `CPU Q8_G` vs `Vulkan Q8_G` differs only `1.38e-3..2.05e-3`.
+
+| Comparison Pair | Worst Stage | `1-cos` | Status / Notes |
+|---|---|---:|---|
+| Same-KV `CPU` vs `Vulkan` (`MiniMind-3` & `Qwen3-0.6B`, `f16`/`q8`) | `logits` / `L7.post_ffn` | `3.41e-3..9.28e-3` | **All PASS** (`top1 = OK`) |
+| `Qwen3-0.6B` `CPU f32` vs `CPU f16` KV | `L0.post_attn` | `2.04e-6` | Reference |
+| **`Qwen3-0.6B` `CPU f32` vs `CPU Q8_G` KV** | `L0.post_attn` | **`9.79e-3` / `1.53e-2`** | `4,800×` vs `f16` (`CPU↔Vulkan` only `1.38e-3..2.05e-3`) |
   - **Gates:** `fmt`, **5/5 `clippy`**, `parity_bridge 3/3`, `vk_parity 10/10`, `grammar 5/5` (`Qwen3` `0.007 ms/tok` mean), `kvbits 3/3`, `0` proc-macros.
 
 ---
@@ -313,8 +364,13 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   - Binary **`MMEG` v1** sidecar (`56 B` header, `0 unsafe`) in [`src/eagle3.rs`](../src/eagle3.rs), lazy `VkEagleTapBuffers` (`0` shader edits, `SPV_DIFF=0`), lossless `d2t` residual sampling & grammar fallback, CLI flag `--eagle3 <path.eagle3>`.
   - Python tools: [`tools/eagle3/convert_hf_eagle3.py`](../tools/eagle3/convert_hf_eagle3.py) (pure Python + NumPy converter for checkpoints like [`GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge`](https://huggingface.co/GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge), `106.64 MB`, MIT) and [`tools/eagle3/train_eagle3.py`](../tools/eagle3/train_eagle3.py) (`--device cuda`, `--bf16`, `--hf-dataset`).
 - **Result (`AMD Radeon 780M`, Vulkan Full-GPU `kv=q8`, `128 tok`, `temp=0`):**
-  - `Qwen3-0.6B F16`: Plain completion `27.52 →` **`35.75 tok/s`** (**`+29.9%`**, `44.7%` accept); Python code `27.39 →` **`33.31`** (`+21.6%`); ChatML Coding `26.57 →` **`32.01`** (`+20.5%`).
-  - `Qwen3-0.6B Q4_K_M`: `61.3%` accept (`K=8`) confirmed, but CPU-side `lm_head 32K × 1024` cost `~10.3 ms`/draft token (nearly matching the entire 28-layer GPU target `11.6 ms`), motivating `v0.9.2`.
+
+| Model / Workload | Baseline (`tok/s`) | `--eagle3` (`tok/s`) | Accept / Notes |
+|---|---:|---:|---|
+| **`Qwen3-0.6B F16`** — Plain completion | `27.52` | **`35.75`** | **`+29.9%`** (`44.7%` accept) |
+| **`Qwen3-0.6B F16`** — Python code | `27.39` | **`33.31`** | `+21.6%` |
+| **`Qwen3-0.6B F16`** — ChatML Coding | `26.57` | **`32.01`** | `+20.5%` |
+| `Qwen3-0.6B Q4_K_M` | — | — | `61.3%` accept (`K=8`); CPU `lm_head` `~10.3 ms`/tok motivated `v0.9.2` |
 - **Gates:** `fmt`, **5/5 `clippy`**, `eagle3 4/4`, `vk_parity 12/12`, `speculative 9/9`, `parity_bridge 3/3`, `grammar 5/5`, `server_api 1/1`, `0` proc-macros, `SPV_DIFF=0`.
 
 ---
@@ -387,12 +443,18 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   - Auto backend priority: **`cuda` → `vulkan` → `wgpu` → `cpu`** (`--gpu-backend auto|cuda|vulkan|wgpu`).
   - Added **1-click Google Colab notebook** [`notebooks/acme_engine_cuda_colab.ipynb`](../notebooks/acme_engine_cuda_colab.ipynb), [`scripts/build_cuda.sh`](../scripts/build_cuda.sh), and [`tests/cuda_parity.rs`](../tests/cuda_parity.rs) (`MM_REQUIRE_CUDA=1`, including `KVBits` parity).
 - **Measured on real NVIDIA Colab GPU (`Qwen3-0.6B Q4_K_M`, `ac96d85`, `5/5` `cuda_parity` PASS in `1.56s`, `1-cos = 2.65e-8`):**
-  - `MMQ + Split-K + Graphs (kv=q8, pp512/tg128)`: `721.0 / 50.8 tok/s` (`cuBLASLt`: `422.5 / 50.3`, `No-SplitK`: `824.0 / 15.6`, `No-Graphs`: `820.0 / 50.2`)
-  - `MMQ + Split-K + Graphs (kv=f16, pp512/tg128)`: `1,271.6 / 63.3 tok/s`
-  - `MMQ + Split-K + Graphs (kv=q8, pp2048/tg128)`: `340.4 / 27.0 tok/s`
-  - `--draft-ngram 3 (K=4, 100% accept, kv=q8)`: `800.2 / 44.9 tok/s`
-  - `KVBits r=64 (ctx=2304, 4.4 MB KV, 56.9× compression)`: `893.0 / 58.3 tok/s`
-  - Reference `llama.cpp` CUDA (same session): `kv=q8_0 pp512/tg128` `8,990.3 / 247.8`, `kv=f16` `10,456.7 / 272.1`, `kv=q8_0 pp2048` `8,000.1 / 261.6`.
+
+| Configuration (`Qwen3-0.6B Q4_K_M`) | Prefill (`tok/s`) | Decode (`tok/s`) | Comparison / Notes |
+|---|---:|---:|---|
+| `MMQ + Split-K + Graphs` (`kv=q8`, `pp512/tg128`) | `721.0` | `50.8` | `3.26×` decode vs `No-SplitK` |
+| `cuBLASLt + Split-K + Graphs` (`kv=q8`, `pp512/tg128`) | `422.5` | `50.3` | — |
+| `MMQ + No-SplitK` (`kv=q8`, `pp512/tg128`) | `824.0` | `15.6` | Split-K disabled |
+| `MMQ + No-Graphs` (`kv=q8`, `pp512/tg128`) | `820.0` | `50.2` | — |
+| `MMQ + Split-K + Graphs` (`kv=f16`, `pp512/tg128`) | `1,271.6` | `63.3` | — |
+| `MMQ + Split-K + Graphs` (`kv=q8`, `pp2048/tg128`) | `340.4` | `27.0` | — |
+| `--draft-ngram 3` (`K=4`, `100%` accept, `kv=q8`) | `800.2` | `44.9` | — |
+| **`KVBits r=64`** (`ctx=2304`, `4.4 MB` KV, `56.9×`) | **`893.0`** | **`58.3`** | `2.6×` / `2.16×` vs `kv=q8` `pp2048` |
+| *`llama.cpp` CUDA (`kv=q8_0` / `f16` `pp512`, `q8_0` `pp2048`)* | `8,990.3` / `10,456.7` / `8,000.1` | `247.8` / `272.1` / `261.6` | Same-session reference |
 - **Verification note:** Because the local development host is AMD without `nvcc`/`nvidia-smi`, local verification runs `ACME_CUDA_CHECK_ONLY=1` 7-target `clippy`, `PROC_MACRO_CUDA=0`, static **54/54** kernel symbol audit, notebook JSON/flag check, unit tests, and full Vulkan regression tests. Run the Colab notebook (T4/L4/A100) or `./scripts/build_cuda.sh` on an NVIDIA GPU host for full `.fatbin` compilation and hardware parity benchmarks.
 - **Known `v0.10.0` scope limit:** `KVBits` on CUDA currently requires `--kv-mode strict` (no `shift`); `profile-kernels` reports a clear message if `--gpu-backend cuda` is explicitly requested.
 
@@ -406,12 +468,15 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   3. **Last-token `lm_head` & cached `cuBLASLt`:** Prefill now computes `lm_head` (`151,936 × 1,024`) only for the final token (`LmHeadMode::LastToken`) instead of all `512` tokens, cutting `99.8%` of wasted prefill `lm_head` work; `CudaCublasLt` caches `desc`, `pref`, and per-shape heuristic algorithms.
   4. **`prefill_gemm.cu`:** Upgraded fused WMMA MMQ to **`BK=64` (`22.5 KB` LDS)** with `float4` `sA` loads, single-read paired `Q4_K`/`Q6_K` `sB` dequant, zero-roundtrip `F16`, and faster aligned `acme_dequant_f16_{q4_k,q6_k}` for `cuBLASLt` comparison.
 - **Measured on real NVIDIA Colab GPU (`Qwen3-0.6B Q4_K_M`, `d2d1ce1`, `5/5` `cuda_parity` PASS in `1.65s`, `1-cos = 3.38e-10`):**
-  - `MMQ + Split-K + Graphs (kv=f16, pp512/tg128)`: **`3,166.5 / 227.7 tok/s`** (`+3.60×` decode vs `v0.10.0` `63.3`)
-  - `MMQ + No-Graphs (kv=q8, pp512/tg128, warm)`: **`3,149.7 / 225.1 tok/s`**
-  - `MMQ + No-SplitK (kv=q8, pp512/tg128, warm)`: **`3,171.2 / 18.0 tok/s`**
-  - `MMQ + Split-K + Graphs (kv=q8, pp2048/tg128)`: **`2,058.8 / 171.8 tok/s`** (`+6.05×` / `+6.36×` vs `v0.10.0` `340.4 / 27.0`)
-  - `--draft-ngram 3 (K=4, 96% accept, kv=q8)`: **`3,130.7 / 244.4 tok/s`** (`+5.44×` vs `v0.10.0` `44.9`)
-  - Reference `llama.cpp` CUDA (same GGUF): `kv=q8_0 pp512/tg128` **`9,762.3 / 281.4`**, `kv=f16 pp512/tg128` **`10,793.5 / 286.6`**, `kv=q8_0 pp2048/tg128` **`8,946.6 / 281.4`**.
+
+| Configuration (`Qwen3-0.6B Q4_K_M`) | Prefill (`tok/s`) | Decode (`tok/s`) | Comparison / Notes |
+|---|---:|---:|---|
+| **`MMQ + Split-K + Graphs` (`kv=f16`, `pp512/tg128`)** | **`3,166.5`** | **`227.7`** | **`+3.60×`** decode vs `v0.10.0` (`63.3`) |
+| `MMQ + No-Graphs` (`kv=q8`, `pp512/tg128`, warm) | `3,149.7` | `225.1` | — |
+| `MMQ + No-SplitK` (`kv=q8`, `pp512/tg128`, warm) | `3,171.2` | `18.0` | Split-K disabled |
+| `MMQ + Split-K + Graphs` (`kv=q8`, `pp2048/tg128`) | `2,058.8` | `171.8` | **`+6.05×` / `+6.36×`** vs `v0.10.0` |
+| `--draft-ngram 3` (`K=4`, `96%` accept, `kv=q8`) | `3,130.7` | **`244.4`** | **`+5.44×`** vs `v0.10.0` |
+| *`llama.cpp` CUDA (`kv=q8_0` / `f16` `pp512`, `q8_0` `pp2048`)* | `9,762.3` / `10,793.5` / `8,946.6` | `281.4` / `286.6` / `281.4` | Same-session reference |
 
 ---
 
@@ -423,13 +488,16 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   4. **Fast small-batch verify (`2 <= batch <= 9`) & greedy GPU `batch_argmax`:** Replaced the under-utilized 8-block `acme_flash_attn_prefill` launch for `batch <= 9` with Split-K-16 decode per token; added `Session::supports_gpu_batch_argmax()` and wired GPU `batch_argmax` (`20 B` DtoH instead of `3.04 MB` logits) into greedy `PromptLookupRunner` and `SpeculativeRunner`.
   5. **Fair GPU warm-up:** Added a brief 16-token prefill + 2-step decode warm-up before timing in `bench.rs` and `--draft-ngram` bench in `main.rs` (matching `llama-bench`), and updated [`notebooks/acme_engine_cuda_colab.ipynb`](../notebooks/acme_engine_cuda_colab.ipynb) Cell 7 to benchmark `Auto`, `MMQ`, `cuBLASLt`, `No-Graphs`, `kv=f16`, `pp2048`, and `--draft-ngram 3`.
 - **Measured on real NVIDIA Colab GPU (`Qwen3-0.6B Q4_K_M`, `7cb0712`, `5/5` `cuda_parity` PASS in `1.51s`, `1-cos = 3.38e-10`):**
-  - `Auto + Split-K-16 + Graphs (kv=f16, pp512/tg128)`: **`8,841.6 / 222.5 tok/s`** (`+2.79×` prefill vs `v0.10.1`)
-  - `Auto + No-Graphs (kv=q8, pp512/tg128, warm)`: **`8,805.9 / 219.7 tok/s`** (`+2.78×` prefill vs `v0.10.1`)
-  - `cuBLASLt + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`8,648.6 / 220.6 tok/s`**
-  - `Auto + Split-K-16 + Graphs (kv=q8, pp2048/tg128)`: **`3,370.9 / 186.1 tok/s`** (`+64%` / `+8.3%` vs `v0.10.1`)
-  - `--draft-ngram 3 (K=4, 100% accept, kv=q8)`: **`8,623.4 / 396.7 tok/s`** (**`+40.5%` faster than `llama.cpp` `282.4 tok/s`**!)
-  - `KVBits r=64 (ctx=2304, 4.4 MB KV, 56.9×)`: **`1,607.3 / 121.1 tok/s`** (`+80%` prefill / `2.08×` decode vs `v0.10.0`)
-  - Reference `llama.cpp` CUDA (same GGUF): `kv=q8_0 pp512/tg128` **`10,164.9 / 282.4`**, `kv=f16 pp512/tg128` **`11,312.5 / 289.3`**, `kv=q8_0 pp2048/tg128` **`8,959.1 / 279.4`**.
+
+| Configuration (`Qwen3-0.6B Q4_K_M`) | Prefill (`tok/s`) | Decode (`tok/s`) | Comparison / Notes |
+|---|---:|---:|---|
+| **`Auto + Split-K-16 + Graphs` (`kv=f16`, `pp512/tg128`)** | **`8,841.6`** | `222.5` | **`+2.79×`** prefill vs `v0.10.1` |
+| `Auto + No-Graphs` (`kv=q8`, `pp512/tg128`, warm) | `8,805.9` | `219.7` | **`+2.78×`** prefill vs `v0.10.1` |
+| `cuBLASLt + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`) | `8,648.6` | `220.6` | — |
+| `Auto + Split-K-16 + Graphs` (`kv=q8`, `pp2048/tg128`) | `3,370.9` | `186.1` | `+64%` / `+8.3%` vs `v0.10.1` |
+| **`--draft-ngram 3` (`K=4`, `100%` accept, `kv=q8`)** | `8,623.4` | **`396.7`** | **`+40.5%` faster than `llama.cpp` (`282.4`)** |
+| **`KVBits r=64`** (`ctx=2304`, `4.4 MB` KV, `56.9×`) | `1,607.3` | `121.1` | `+80%` prefill / `2.08×` decode vs `v0.10.0` |
+| *`llama.cpp` CUDA (`kv=q8_0` / `f16` `pp512`, `q8_0` `pp2048`)* | `10,164.9` / `11,312.5` / `8,959.1` | `282.4` / `289.3` / `279.4` | Same-session reference |
 
 ---
 
@@ -441,16 +509,21 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   4. **Vectorized `ops.cu` & `reuse_x_f16` (`cuda/ops.cu`, `src/gpu_cuda/session.rs`):** Switched RoPE to `expf`/`sincosf`, vectorized `head_dim=128` KV writes (`uint2` `F16`, `int32` + 8-lane sub-warp `Q8_G`), vectorized `acme_f32_to_f16` (`float4 → uint2`), and skipped redundant `f32→f16` conversions on `attn_k`, `attn_v`, and `ffn_up`.
   5. **Full P0 clock warm-up, `hd=128 Q4_K_M` parity test & Colab Cell 7:** Extended warm-up (`w_len <= 256` + `16` decode steps), added `test_cuda_hd128_q4km_wmma_fa2_and_swar_parity` covering both `Auto` `cuBLASLt` (`pp=68`) and `WMMA MMQ` (`pp=20`) + SWAR `Q6_K`/`Q4_K` decode, and added `--draft-tokens 8 --draft-adaptive` to Cell 7.
 - **Measured on real NVIDIA Colab GPU (`Qwen3-0.6B Q4_K_M`, `2e1b207`, beating `llama.cpp` on 4/6 metrics):**
-  - `Auto + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`10,199.0 / 235.5 tok/s`** (**beats `llama.cpp` `9,268.7 / 226.1` on both prefill `+10.0%` and decode `+4.2%`**)
-  - `cuBLASLt + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`11,737.5 / 234.4 tok/s`** (**`+26.6%` prefill vs `llama.cpp`**)
-  - `Auto + Split-K-16 + Graphs (kv=f16, pp512/tg128)`: **`12,138.5 / 235.7 tok/s`** (**`+24.7%` prefill vs `llama.cpp` `9,735.9`**)
-  - `Auto + No-Graphs (kv=q8, pp512/tg128)`: **`11,434.9 / 235.2 tok/s`**
-  - `MMQ + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: `3,344.9 / 234.8 tok/s`
-  - `Auto + Split-K-16 + Graphs (kv=q8, pp2048/tg128)`: **`6,376.0 / 203.7 tok/s`** (`+89.1%` prefill vs `v0.10.2` `3,370.9`; vs `llama.cpp` `8,880.7 / 280.7`)
-  - `--draft-ngram 3 (K=4, 98% accept, kv=q8)`: **`11,356.1 / 391.8 tok/s`**
-  - `--draft-ngram 3 -k 8 --draft-adaptive (K=8, 90% accept, kv=q8)`: **`11,380.4 / 438.9 tok/s`** (**`1.94×` `llama.cpp` `226.1`**)
-  - `KVBits r=64 (ctx=2304, 4.4 MB KV, 56.9×)`: **`1,655.2 / 123.2 tok/s`**
-  - *Cell 4 `[D]` note:* `5/6` passed; the new `test_cuda_hd128_q4km_wmma_fa2_and_swar_parity` failed on `decode_step_1` (`L0.post_ffn max_abs=0.785 > 0.5`, while `logits` still passed with `max_abs=0.215`, `top1=124`) due to rank-2 1D synthetic weights, mismatched `kv_type` (`F32` vs `F16`), and RoPE angle drift under `--use_fast_math` — fixed in `v0.10.4`.
+
+| Configuration (`Qwen3-0.6B Q4_K_M`) | Prefill (`tok/s`) | Decode (`tok/s`) | Comparison / Notes |
+|---|---:|---:|---|
+| **`Auto + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`)** | **`10,199.0`** | **`235.5`** | Beats `llama.cpp` (`+10.0%` pp / `+4.2%` tg) |
+| **`cuBLASLt + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`)** | **`11,737.5`** | `234.4` | **`+26.6%` prefill vs `llama.cpp`** |
+| **`Auto + Split-K-16 + Graphs` (`kv=f16`, `pp512/tg128`)** | **`12,138.5`** | **`235.7`** | **`+24.7%` prefill vs `llama.cpp` (`9,735.9`)** |
+| `Auto + No-Graphs` (`kv=q8`, `pp512/tg128`) | `11,434.9` | `235.2` | — |
+| `MMQ + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`) | `3,344.9` | `234.8` | — |
+| `Auto + Split-K-16 + Graphs` (`kv=q8`, `pp2048/tg128`) | `6,376.0` | `203.7` | `+89.1%` prefill vs `v0.10.2` (`3,370.9`) |
+| `--draft-ngram 3` (`K=4`, `98%` accept, `kv=q8`) | `11,356.1` | `391.8` | — |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** (`K=8`, `90%`) | `11,380.4` | **`438.9`** | **`1.94×` `llama.cpp` (`226.1`)** |
+| `KVBits r=64` (`ctx=2304`, `4.4 MB` KV, `56.9×`) | `1,655.2` | `123.2` | — |
+| *`llama.cpp` CUDA (`kv=q8_0` / `f16` `pp512`, `q8_0` `pp2048`)* | `9,268.7` / `9,735.9` / `8,880.7` | `226.1` / — / `280.7` | Same-session reference |
+
+- *Cell 4 `[D]` note:* `5/6` passed; the new `test_cuda_hd128_q4km_wmma_fa2_and_swar_parity` failed on `decode_step_1` (`L0.post_ffn max_abs=0.785 > 0.5`, while `logits` still passed with `max_abs=0.215`, `top1=124`) due to rank-2 1D synthetic weights, mismatched `kv_type` (`F32` vs `F16`), and RoPE angle drift under `--use_fast_math` — fixed in `v0.10.4`.
 
 ---
 
@@ -462,14 +535,18 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   4. **1-pass `pp2048` prefill & VRAM cap (`src/gpu_cuda/session.rs`, `src/gpu_backend.rs`, `src/model/forward.rs`):** Auto-scaled CUDA `eff_prefill_batch` up to `2048` via `BackendSession::effective_prefill_chunk` (preserving `512` cap for `Vulkan`/`wgpu` TDR), capped `logits_rows = MAX_VERIFY_BATCH (16)` (~300 MB VRAM saved), pre-warmed `cuBLASLt` at both `512` and `batch_cap`, and used `LastToken` for `run_forward_*` when `batch > 16`.
   5. **Fixed `test_cuda_hd128_q4km_wmma_fa2_and_swar_parity` (`tests/cuda_parity.rs`):** Replaced rank-2 1D weights with 2D prime-mixed full-rank `mat_fn(cols, seed)`, matched `kv_type` on CPU ref, fixed `cos_tol: 1e-2` (`1 - cos <= 0.01`), `abs_tol: 0.5`, and added `top5_overlap >= 4` / `kl_div < 1e-2` checks.
 - **Measured on real NVIDIA Colab GPU (`Qwen3-0.6B Q4_K_M`, `76d72a0`, `6/6` `cuda_parity` PASS in `2.45s`, `1-cos = 3.38e-10`):**
-  - `Auto + Split-K-16 + Graphs (kv=f16, pp512/tg128)`: **`9,220.7 / 260.7 tok/s`** (`+10.6%` decode vs `v0.10.3` `235.7`)
-  - `Auto + No-Graphs (kv=q8, pp512/tg128)`: **`8,944.2 / 258.5 tok/s`**
-  - `cuBLASLt + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`8,942.7 / 259.1 tok/s`** (`+10.5%` decode vs `v0.10.3` `234.4`)
-  - `Auto + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`7,734.3 / 254.6 tok/s`**
-  - `MMQ + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: `2,948.6 / 237.9 tok/s`
-  - `Auto 1-Pass pp2048 + Reg-WMMA FA2 (kv=q8, pp2048/tg128)`: **`6,658.8 / 227.8 tok/s`** (`+4.4%` prefill / `+11.8%` decode vs `v0.10.3` `6,376.0 / 203.7`)
-  - `--draft-ngram 3 (K=4, 100% accept, kv=q8)`: **`8,803.4 / 409.3 tok/s`**
-  - `--draft-ngram 3 -k 8 --draft-adaptive (K=8, 94.1% accept, kv=q8)`: **`8,803.0 / 463.7 tok/s`** (**`+62.5%` faster than `llama.cpp` `285.4`**)
-  - `KVBits r=64 (ctx=2304, 4.4 MB KV, 56.9× compression)`: **`1,691.6 / 129.3 tok/s`**
-  - Reference `llama.cpp` CUDA (same GGUF): `kv=q8_0 pp512/tg128` **`10,274.7 / 285.4`**, `kv=f16 pp512/tg128` **`10,942.8 / 287.9`**, `kv=q8_0 pp2048/tg128` **`9,085.1 / 284.7`** (note: `llama-bench` decodes `tg128` at empty KV `-d 0`, while ACME decodes at KV depth `512`/`2048`).
-  - *Diagnosis for `v0.10.5`:* `double log()/exp()` in `acme_rope_sincos` slowed prefill on Tesla T4 (`1:32` FP64 rate, ~`13 ms` at `pp512`, ~`53 ms` at `pp2048`); precomputing a `512 B` `rope_inv_freq` table plus fused `rmsnorm_f16`/`swiglu_f16` and 4-row/warp `Q6_K` is expected to push both prefill and decode past `v0.10.3`/`llama.cpp`.
+
+| Configuration (`Qwen3-0.6B Q4_K_M`) | Prefill (`tok/s`) | Decode (`tok/s`) | Comparison / Notes |
+|---|---:|---:|---|
+| **`Auto + Split-K-16 + Graphs` (`kv=f16`, `pp512/tg128`)** | **`9,220.7`** | **`260.7`** | **`+10.6%` decode vs `v0.10.3` (`235.7`)** |
+| `Auto + No-Graphs` (`kv=q8`, `pp512/tg128`) | `8,944.2` | `258.5` | — |
+| `cuBLASLt + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`) | `8,942.7` | **`259.1`** | **`+10.5%` decode vs `v0.10.3` (`234.4`)** |
+| `Auto + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`) | `7,734.3` | `254.6` | — |
+| `MMQ + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`) | `2,948.6` | `237.9` | — |
+| **`Auto 1-Pass pp2048 + Reg-WMMA FA2` (`kv=q8`, `pp2048`)** | **`6,658.8`** | **`227.8`** | **`+4.4%` pp / `+11.8%` tg vs `v0.10.3`** |
+| `--draft-ngram 3` (`K=4`, `100%` accept, `kv=q8`) | `8,803.4` | `409.3` | — |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** (`K=8`, `94.1%`) | `8,803.0` | **`463.7`** | **`+62.5%` faster than `llama.cpp` (`285.4`)** |
+| **`KVBits r=64`** (`ctx=2304`, `4.4 MB` KV, `56.9×`) | **`1,691.6`** | **`129.3`** | — |
+| *`llama.cpp` CUDA (`kv=q8_0` / `f16` `pp512`, `q8_0` `pp2048`)* | `10,274.7` / `10,942.8` / `9,085.1` | `285.4` / `287.9` / `284.7` | `llama-bench` decodes `tg` at `-d 0` |
+
+- *Diagnosis for `v0.10.5`:* `double log()/exp()` in `acme_rope_sincos` slowed prefill on Tesla T4 (`1:32` FP64 rate, ~`13 ms` at `pp512`, ~`53 ms` at `pp2048`); precomputing a `512 B` `rope_inv_freq` table plus fused `rmsnorm_f16`/`swiglu_f16` and 4-row/warp `Q6_K` is expected to push both prefill and decode past `v0.10.3`/`llama.cpp`.

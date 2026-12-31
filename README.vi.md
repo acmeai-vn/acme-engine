@@ -27,16 +27,16 @@
   <a href="llms.txt">llms.txt</a>
 </p>
 
-**`ACME Engine`** (`acme-engine` `v0.10.0`) là engine suy luận mô hình ngôn ngữ lớn định dạng **GGUF** độc lập, gọn nhẹ, viết bằng Rust thuần với **NVIDIA CUDA `sm_75+`** (`libcuda` + **CUDA Graphs** + **Split-K Flash-Decoding** + **fused WMMA Tensor Core MMQ prefill** + **`KVBits`** + tuỳ chọn `libcublasLt`, `6` file `.cu` / `54` kernel — có sẵn [Colab 1-click](notebooks/acme_engine_cuda_colab.ipynb)), **56 shader Vulkan 1.3 SPIR-V** (`coopmat` / `dp4a` + Small-Batch verify), fallback **`wgpu`** (`35` WGSL shader) và nhân **CPU AVX-512 VNNI / L1D-tiled**. Toàn bộ được đóng gói trong **một file thực thi duy nhất với 0 crate proc-macro**: tích hợp sẵn OpenAI HTTP/SSE server, **EAGLE-3 chạy trên GPU**, đoán trước **N-gram**, **XGrammar JSON Schema**, nén KV **KVBits** và lượng tử hóa **True-Fisher ILP**.
+**`ACME Engine`** (`acme-engine`) là engine suy luận mô hình ngôn ngữ lớn định dạng **GGUF** độc lập, gọn nhẹ, viết bằng Rust thuần với **NVIDIA CUDA `sm_75+`** (`libcuda` + **CUDA Graphs** + **Split-K Flash-Decoding** + **WMMA FlashAttention-2 & MMQ prefill** + **`KVBits`** + `Auto`/`cuBLASLt`, `6` file `.cu` / `55` kernel — có sẵn [Colab 1-click](notebooks/acme_engine_cuda_colab.ipynb)), **56 shader Vulkan 1.3 SPIR-V** (`coopmat` / `dp4a` + Small-Batch verify), fallback **`wgpu`** (`35` WGSL shader) và nhân **CPU AVX-512 VNNI / L1D-tiled**. Toàn bộ được đóng gói trong **một file thực thi duy nhất với 0 crate proc-macro**: tích hợp sẵn OpenAI HTTP/SSE server, **EAGLE-3 chạy trên GPU**, đoán trước **N-gram**, **XGrammar JSON Schema**, nén KV **KVBits** và lượng tử hóa **True-Fisher ILP**.
 
 ---
 
-## Kết quả Benchmark: ACME Engine `v0.9.3` vs. `llama.cpp b13141`
+## Kết quả Benchmark: ACME Engine vs. `llama.cpp`
 
-Đo thực tế trên **AMD Ryzen 7 7840HS + Radeon 780M (Vulkan 1.3)** với model **`Qwen3-0.6B`**:
+### Vulkan 1.3 & CPU (AMD Ryzen 7 7840HS + Radeon 780M, `Qwen3-0.6B`)
 
-| Kịch bản đo | ACME Engine `v0.9.3` | `llama.cpp b13141` | Chênh lệch |
-|-------------|----------------------|--------------------|------------|
+| Kịch bản đo | ACME Engine | `llama.cpp b13141` | Chênh lệch |
+|-------------|-------------|--------------------|------------|
 | **Vulkan `Q4_K_M`, `kv=q8` (`pp512`)** | **`2448.9 tok/s`** | `2374–2394 tok/s` | **Nhanh hơn `+2.3%..+3.1%`** |
 | **Vulkan `Q4_K_M`, `kv=q8` (`tg128`)** | `79.1–80.7 tok/s` | `79.8–80.8 tok/s` | Ngang ngửa (`~100%`) |
 | **Vulkan `ilp-fast + AquaPIC`, `kv=q8`** (`370 MB`, PPL `96.21`) | **`84.8 tok/s`** | `80.8 tok/s` | **Nhanh hơn `+5.0%`**, nhẹ hơn `31 MB` đĩa / `108 MB` RAM |
@@ -50,6 +50,18 @@
 | **CPU 8T `Q4_K_M`, `kv=f16` (`pp512 / tg128`)** | `691.6 / 75.4 tok/s` | `1662 / 93.7–100.2 tok/s` | Chưa gộp `vcvtph2ps` & micro-kernel GEMM rộng |
 | **`KVBits r=64` (`ctx=2304`)** | **`4.4 MB` KV**, `1004.8 / 62.0 tok/s` (`pp2048/tg128`) | — | **Nén KV `57.3×`** |
 
+### Native CUDA (Google Colab NVIDIA Tesla T4, `Qwen3-0.6B-Q4_K_M`)
+
+| Kịch bản đo | ACME Engine (CUDA) | `llama.cpp` (CUDA) | Chênh lệch / Ghi chú |
+|-------------|-------------------:|-------------------:|----------------------|
+| **`kv=q8` (`pp512 / tg128`)** | `8,942.7 / 259.1 tok/s` *(đỉnh `pp512`: `11,737.5`)* | `10,274.7 / 285.4 tok/s` | `6/6` `cuda_parity` PASS |
+| **`kv=f16` (`pp512 / tg128`)** | `9,220.7 / 260.7 tok/s` *(đỉnh `pp512`: `12,138.5`)* | `10,942.8 / 287.9 tok/s` | Decode tăng `+10.6%` trên phiên đo mới nhất |
+| **`kv=q8` (`pp2048 / tg128`)** | `6,658.8 / 227.8 tok/s` | `9,085.1 / 284.7 tok/s` | 1-pass `pp2048` + Reg-WMMA FA2 |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`463.7 tok/s`** | `285.4 tok/s` (không draft) | **Nhanh hơn `+62.5%`** (`94.1%` accept) |
+| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, `1,691.6 / 129.3 tok/s` | — | **Nén KV `56.9×`** |
+
+> Lưu ý: `llama-bench` đo `tg128` tại KV cache rỗng (`-d 0`), trong khi `acme-engine bench` giải mã tại đúng độ sâu KV sau prompt (`pos=512..639` / `2048..2175`). Xem tiến trình từng phiên bản tại [`docs/changelog.vi.md`](docs/changelog.vi.md).
+
 ---
 
 ## Tính năng nổi bật
@@ -57,8 +69,8 @@
 - **Siêu nhẹ, 0 proc-macro**: Rust 2021 (`1.89+`), mặc định chỉ dùng `memmap2` + `half`; bật `--features gpu-vulkan` chỉ thêm `ash` (tải động driver Vulkan khi chạy). Không dùng `serde`, `tokio`, `clap`, `anyhow`.
 - **Backend Vulkan 1.3 gốc (`56` SPIR-V shader)**:
   - Prefill bằng `coopmat`, decode bằng `dp4a` cho `Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `Q5_0`, `IQ4_NL`, `F16`.
-  - **`v0.9.3` Small-Batch `dp4a` Verify (`B_TILE=9`)**: `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a.spv` (0 shared mem, 0 register spill), rút ngắn verify 5 token từ `47.9 → 18.2 ms` (`2.6×`).
-  - **`v0.9.2` GPU EAGLE-3 Draft (`VkEagleDraft`)**: Sidecar 1 tầng `MMEG` v1 chạy hoàn toàn trên GPU (`Q8_0` mặc định, `Q4_0` qua `MM_EAGLE3_GPU_QUANT=q4`), giảm độ trễ nháp từ `10.3 → 1.63 ms/tok` (`6.3×`), kèm GPU batch argmax và tự động bypass `K=0`.
+  - **Small-Batch `dp4a` Verify (`B_TILE=9`)**: `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a.spv` (0 shared mem, 0 register spill), rút ngắn verify 5 token từ `47.9 → 18.2 ms` (`2.6×`).
+  - **GPU EAGLE-3 Draft (`VkEagleDraft`)**: Sidecar 1 tầng `MMEG` v1 chạy hoàn toàn trên GPU (`Q8_0` mặc định, `Q4_0` qua `MM_EAGLE3_GPU_QUANT=q4`), giảm độ trễ nháp từ `10.3 → 1.63 ms/tok` (`6.3×`), kèm GPU batch argmax và tự động bypass `K=0`.
   - Fallback `wgpu` (`35` WGSL shader) cho DX12 / Metal.
 - **CPU nhanh**: Repack tile `W4`/`W8`, AVX-512 VNNI & L1D-tiled micro-kernel, gộp QKV và Gate+Up.
 - **Lượng tử hóa ILP & nén KV**: Pipeline Python [`tools/ilp_quant/`](tools/ilp_quant/) giải bài toán **True-Fisher ILP hai ràng buộc** + `acme-engine profile-kernels` + `acme-engine quantize --plan plan.json`. Hỗ trợ `Q8_0` KV và `KVBits` (`57.3×` ở `r=64`).
@@ -88,11 +100,11 @@ acme-engine serve --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend vulkan --kv-type 
 
 ---
 
-## Backend NVIDIA CUDA gốc (`v0.10.0`, `sm_75+`)
+## Backend NVIDIA CUDA gốc (`sm_75+`)
 
-Triển khai đúng kiến trúc 0-dependency học từ [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs): feature **`gpu-cuda = []`** (0 crate mới, 0 proc-macro), biên dịch `.fatbin` + PTX đa kiến trúc qua [`build.rs`](build.rs) & [`src/cuda_build_spec.rs`](src/cuda_build_spec.rs) (`ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`), FFI trực tiếp `libcuda` + `libcublasLt` cô lập trong [`src/gpu_cuda/`](src/gpu_cuda/) với 5 module `.cu` ([`cuda/`](cuda/): `mmq_dp4a.cu`, `prefill_gemm.cu`, `flash_attn.cu`, `ops.cu`, `eagle_cuda.cu`), **`CUDA Graphs` (`cuGraphLaunch`)** mặc định cho decode `B=1` (`ACME_CUDA_GRAPHS=0` để tắt) và `--gpu-backend auto|cuda|vulkan|wgpu`.
+Triển khai đúng kiến trúc 0-dependency học từ [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs): feature **`gpu-cuda = []`** (0 crate mới, 0 proc-macro), biên dịch `.fatbin` + PTX đa kiến trúc qua [`build.rs`](build.rs) & [`src/cuda_build_spec.rs`](src/cuda_build_spec.rs) (`ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`), FFI trực tiếp `libcuda` + `libcublasLt` cô lập trong [`src/gpu_cuda/`](src/gpu_cuda/) với **6 module `.cu`** ([`cuda/`](cuda/): `mmq_dp4a.cu`, `prefill_gemm.cu`, `flash_attn.cu`, `kvbits_cuda.cu`, `ops.cu`, `eagle_cuda.cu` — **`55` kernel**), **`CUDA Graphs` (`cuGraphLaunch`)** mặc định cho decode `B=1` (`ACME_CUDA_GRAPHS=0` để tắt), `ACME_CUDA_PREFILL_MODE=auto|mmq|cublas`, và `--gpu-backend auto|cuda|vulkan|wgpu`.
 
-Chạy `./scripts/build_cuda.sh` trên máy có GPU NVIDIA (T4 `sm_75` tới RTX 50xx `sm_120`) để biên dịch `.fatbin` và kiểm chứng `acme-engine parity --ref cpu --cand cuda`. *(Trên máy AMD không có `nvcc`, bản kiểm tra cục bộ xác minh qua `ACME_CUDA_CHECK_ONLY=1` trên 7 target `clippy`, `0` proc-macro và kiểm đếm 40/40 ký hiệu kernel.)*
+Chạy `./scripts/build_cuda.sh` hoặc mở [Colab 1-click](notebooks/acme_engine_cuda_colab.ipynb) trên máy có GPU NVIDIA (T4 `sm_75` tới RTX 50xx `sm_120`) để biên dịch `.fatbin` và kiểm chứng `acme-engine parity --ref cpu --cand cuda`. *(Đã xác minh **`6/6` `cuda_parity` PASS** trên Google Colab NVIDIA Tesla T4 với `1-cos = 3.38e-10`, cùng `ACME_CUDA_CHECK_ONLY=1` trên 7 target `clippy`, `0` proc-macro và kiểm đếm `55/55` ký hiệu kernel.)*
 
 ---
 

@@ -2,43 +2,43 @@
   <a href="manual.md">English</a> | <a href="manual.vi.md">Tiếng Việt</a>
 </p>
 
-# Sổ tay Kỹ thuật & Vận hành — Engine B (`minimind-engine v0.9.3`)
+# Sổ tay Kỹ thuật & Vận hành — ACME Engine
 
 | Trường | Giá trị |
 |---|---|
-| Crate / Phiên bản | `acme-engine` **`0.10.0`** ([`Cargo.toml`](../Cargo.toml), **`AGPL-3.0-only`**) |
-| Toolchain tối thiểu | Rust **`1.89`** (`rust-version = "1.89"`, ghim trong [`engine/rust-toolchain.toml`](../rust-toolchain.toml)) |
-| Đặc tả thành phần | [`B-v0-spec`](specs/B-v0-spec.md) · [`B-v1-spec`](specs/B-v1-spec.md) · [`B-v2-spec`](specs/B-v2-spec.md) · [`B-v3-spec`](specs/B-v3-spec.md) · [`B-v4-spec`](specs/B-v4-spec.md) · [`B-v5-spec`](specs/B-v5-spec.md) · [`B-v6-spec`](specs/B-v6-spec.md) · [`B-v7-spec`](specs/B-v7-spec.md) · [`B-ilp-quant-spec`](specs/B-ilp-quant-spec.md) |
-| Kiến trúc tổng quan & tiêu chuẩn | [`docs/B-engine-suy-luan-rust.md`](architecture.vi.md) · [`docs/B-engine-changelog.md`](changelog.vi.md) · [`CODING_STANDARDS.md`](../CODING_STANDARDS.md) |
+| Tên sản phẩm / Binary | **ACME Engine** (`acme-engine`, [`Cargo.toml`](../Cargo.toml), **`AGPL-3.0-only`**) |
+| Toolchain tối thiểu | Rust **`1.89`** (`rust-version = "1.89"`, ghim trong [`rust-toolchain.toml`](../rust-toolchain.toml)) |
+| Đặc tả thành phần (lưu trữ) | [`B-v0-spec`](specs/B-v0-spec.md) · [`B-v1-spec`](specs/B-v1-spec.md) · [`B-v2-spec`](specs/B-v2-spec.md) · [`B-v3-spec`](specs/B-v3-spec.md) · [`B-v4-spec`](specs/B-v4-spec.md) · [`B-v5-spec`](specs/B-v5-spec.md) · [`B-v6-spec`](specs/B-v6-spec.md) · [`B-v7-spec`](specs/B-v7-spec.md) · [`B-ilp-quant-spec`](specs/B-ilp-quant-spec.md) |
+| Kiến trúc tổng quan & tiêu chuẩn | [`docs/architecture.vi.md`](architecture.vi.md) · [`docs/changelog.vi.md`](changelog.vi.md) · [`CODING_STANDARDS.md`](../CODING_STANDARDS.md) |
 
-Tài liệu này tổng hợp **phạm vi hỗ trợ chính thức và những hạng mục còn ngoài scope sau v0–v7**, **quy chuẩn thông số Context & KV Cache**, **toàn bộ hằng số giới hạn trong mã nguồn**, **hợp đồng CLI/API**, **hướng dẫn tối ưu cấu hình** và **benchmark đối đầu `llama.cpp`**.
+Tài liệu này tổng hợp **phạm vi hỗ trợ chính thức và những hạng mục còn ngoài scope**, **quy chuẩn thông số Context & KV Cache**, **toàn bộ hằng số giới hạn trong mã nguồn**, **hợp đồng CLI/API**, **hướng dẫn tối ưu cấu hình** và **benchmark đối đầu `llama.cpp`**.
 
 ---
 
 ## Mục lục
 
-1. [Phạm vi hỗ trợ & Non-goals chính thức (sau v0–v4)](#1-ph%E1%BA%A1m-vi-h%E1%BB%97-tr%E1%BB%A3--non-goals-ch%C3%ADnh-th%E1%BB%A9c-sau-v0v4)
+1. [Phạm vi hỗ trợ & Non-goals chính thức](#1-ph%E1%BA%A1m-vi-h%E1%BB%97-tr%E1%BB%A3--non-goals-ch%C3%ADnh-th%E1%BB%A9c)
 2. [Thông số Context, KV Cache & Ước lượng bộ nhớ](#2-th%C3%B4ng-s%E1%BB%91-context-kv-cache--%C6%B0%E1%BB%9Bc-l%C6%B0%E1%BB%A3ng-b%E1%BB%99-nh%E1%BB%9B)
 3. [Bảng tham chiếu đầy đủ thông số, hằng số & mã thoát](#3-b%E1%BA%A3ng-tham-chi%E1%BA%BFu-%C4%91%E1%BA%A7y-%C4%91%E1%BB%A7-th%C3%B4ng-s%E1%BB%91-h%E1%BA%B1ng-s%E1%BB%91--m%C3%A3-tho%C3%A1t)
 4. [Quy trình sử dụng & Hợp đồng HTTP/OpenAI API](#4-quy-tr%C3%ACnh-s%E1%BB%AD-d%E1%BB%A5ng--h%E1%BB%A3p-%C4%91%E1%BB%93ng-httpopenai-api)
-5. [Hướng dẫn chọn cấu hình (Tuning Guide), Hiệu năng chuẩn & Lộ trình v5+](#5-h%C6%B0%E1%BB%9Bng-d%E1%BA%ABn-ch%E1%BB%8Dn-c%E1%BA%A5u-h%C3%ACnh-tuning-guide-hi%E1%BB%87u-n%C4%83ng-chu%E1%BA%A9n--l%E1%BB%99-tr%C3%ACnh-v5)
-6. [So sánh chi tiết Engine B (`v0.4.0`) với `llama.cpp`](#6-so-s%C3%A1nh-chi-ti%E1%BA%BFt-engine-b-v040-v%E1%BB%9Bi-llamacpp)
+5. [Hướng dẫn chọn cấu hình (Tuning Guide), Hiệu năng chuẩn & Lộ trình](#5-h%C6%B0%E1%BB%9Bng-d%E1%BA%ABn-ch%E1%BB%8Dn-c%E1%BA%A5u-h%C3%ACnh-tuning-guide-hi%E1%BB%87u-n%C4%83ng-chu%E1%BA%A9n--l%E1%BB%99-tr%C3%ACnh)
+6. [So sánh chi tiết & Benchmark với `llama.cpp`](#6-so-s%C3%A1nh-chi-ti%E1%BA%BFt--benchmark-v%E1%BB%9Bi-llamacpp)
 
 ---
 
-## 1. Phạm vi hỗ trợ & Non-goals chính thức (sau v0–v4)
+## 1. Phạm vi hỗ trợ & Non-goals chính thức
 
 Qua 5 vòng v0 → v4, đa số các hạng mục từng trì hoãn ở những phiên bản đầu (`Q4_0`/`Q8_0`/`Q4_K_M`/`Q6_K`, SIMD `AVX2`/`AVX-512 VNNI`/`NEON`, `ThreadPool`, Flash-Attention CPU, KV `f16`/`q8` + `shift`, GPU `wgpu` Hybrid/Full-GPU, OpenAI HTTP/SSE server, Grammar/JSON Schema/`VocabTrie`, Tool Calling, Speculative Decoding, Continuous Batching & Prefix Cache) **đều đã được triển khai**.
 
-Bảng dưới đây chốt rõ ranh giới giữa **phạm vi đã hỗ trợ** và **phần thực sự còn ngoài scope / giới hạn đã biết tại `v0.4.0`**:
+Bảng dưới đây chốt rõ ranh giới giữa **phạm vi đã hỗ trợ** và **phần thực sự còn ngoài scope / giới hạn đã biết**:
 
-| Nhóm | Đã hỗ trợ trong `v0.4.0` | Ngoài scope / Giới hạn đã biết tại `v0.4.0` | Nguồn spec & mã nguồn |
+| Nhóm | Đã hỗ trợ | Ngoài scope / Giới hạn đã biết | Nguồn spec & mã nguồn |
 |---|---|---|---|
 | **Kiến trúc model** | Decoder-only dense Transformer (Pre-RMSNorm, RoPE Half-Split & Interleaved, tuỳ chọn QK-norm, GQA/MQA/MHA, SwiGLU MLP, tied hoặc separate embeddings). Đã kiểm chứng trên `Qwen3`, `MiniMind-3`, `Part A 78M`, `LLaMA`-style | **Không hỗ trợ MoE** (Mixture of Experts), Encoder-Decoder, Vision/Multimodal, kiến trúc có `attention.value_length != attention.key_length` (báo `AppError::Unsupported`) | `v0 §2`, `v2 §2`; [`config.rs`](../src/model/config.rs#L50-L56) |
-| **Định dạng GGUF & Quantization** | Đọc GGUF `v2`/`v3` qua `mmap`; tensor **`F32`, `F16`, `Q8_0`, `Q4_0`, `Q5_0`, `IQ4_NL`, `Q4_K`, `Q4_K_M`, `Q6_K`** + **ILP 2 ràng buộc (`--plan`, `profile-kernels`, `recalibrate_latency.py`, `engine ppl`)**. Tự fallback khi `in_dim % 256 != 0`: `Q6_K → Q8_0`, `Q4_K → Q4_0` | **Không hỗ trợ `Q2_K`, `Q3_K`, `Q5_K`, `IQ1..IQ3`** (`AppError::UnsupportedTensorType`). Không cam kết tương thích 100% mọi file GGUF bên ngoài từ `llama.cpp`: cờ `--llamacpp-layout` chỉ đổi RoPE interleaved `(2i, 2i+1)`, **không** tự đảo hoán vị ma trận trọng số `Wq`/`Wk` | `v0 §2`, `v2 §2`, [`B-ilp-quant-spec`](specs/B-ilp-quant-spec.md); [`quantize.rs`](../src/quantize.rs), [`gguf/types.rs`](../src/gguf/types.rs) |
+| **Định dạng GGUF & Quantization** | Đọc GGUF `v2`/`v3` qua `mmap`; tensor **`F32`, `F16`, `Q8_0`, `Q4_0`, `Q5_0`, `IQ4_NL`, `Q4_K`, `Q4_K_M`, `Q6_K`** + **ILP 2 ràng buộc (`--plan`, `profile-kernels`, `recalibrate_latency.py`, `acme-engine ppl`)**. Tự fallback khi `in_dim % 256 != 0`: `Q6_K → Q8_0`, `Q4_K → Q4_0` | **Không hỗ trợ `Q2_K`, `Q3_K`, `Q5_K`, `IQ1..IQ3`** (`AppError::UnsupportedTensorType`). Không cam kết tương thích 100% mọi file GGUF bên ngoài từ `llama.cpp`: cờ `--llamacpp-layout` chỉ đổi RoPE interleaved `(2i, 2i+1)`, **không** tự đảo hoán vị ma trận trọng số `Wq`/`Wk` | `v0 §2`, `v2 §2`, [`B-ilp-quant-spec`](specs/B-ilp-quant-spec.md); [`quantize.rs`](../src/quantize.rs), [`gguf/types.rs`](../src/gguf/types.rs) |
 | **Tokenizer & Chat Template** | Byte-level BPE chuẩn GPT-2 (`tokenizer.ggml.model = "gpt2"`, 256 byte-token), cache mảnh `<= 10.000` mục; template cứng `chatml`, `chatml-think`, `none` và cặp thẻ `<tool_call>` / `<tool_response>` cho `Role::Tool` | **Không hỗ trợ SentencePiece / Unigram / BPE-dropout**. **Không hỗ trợ Full Jinja2 template engine** | `v0 §2`, `v1 §2`, `v4 §2`; [`bpe.rs`](../src/tokenizer/bpe.rs), [`template.rs`](../src/tokenizer/template.rs) |
 | **KV Cache & Context** | Lưu `f32`, `f16`, **`q8` sub-group `Q8_G`** (`G=32` với `head_dim=128/96`, `G=16` với `head_dim=80`), và **`--kvbits <path.kvbits>`** (`MMKV` v1, **Absorbed Latent Attention** `int4` group-32 trên CPU + Native Vulkan); chế độ `strict` hoặc `shift` (`--sink-tokens`); GPU **Split-K Flash-Decoding** (`n_kv >= 128`, `2..=8` split + `subgroupShuffleXor`); `KvCache::truncate` (CPU + GPU) phục vụ Speculative & Prefix Caching | **Không có PagedAttention** khối ảo 16-token kiểu vLLM; `wgpu` chưa hỗ trợ `KVBits`; `flash_attn_kvbits_decode.comp` chưa có Split-K. Trên server, khi slot bị `shift` (`shift_count > 0`), Prefix Cache trên slot đó tự bị xoá | `v3 §2`, `v4 §2`, `v5 §5`, `v6 §6.2`, [`B-ilp-quant-spec §8.3`](specs/B-ilp-quant-spec.md); [`kv_cache.rs`](../src/kv_cache.rs), [`kvbits.rs`](../src/kvbits.rs), [`scheduler.rs`](../src/server/scheduler.rs) |
-| **GPU & Mở rộng phần cứng** | **3 backend GPU tuỳ chọn** (`--gpu-backend <auto\|cuda\|vulkan\|wgpu>`): **`--features gpu-cuda`** (**`v0.10.0`**, `0` crate mới, `sm_75+`, `6` `.cu` / **`54` kernel**: Split-K Flash-Decoding `ACME_CUDA_SPLITK=0\|1`, fused WMMA Tensor Core MMQ prefill `ACME_CUDA_PREFILL_MODE=mmq\|cublas`, `KVBits` Split-K `dp4a`, CUDA Graphs `ACME_CUDA_GRAPHS=0\|1`, `CudaEagleDraft`, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)), **`--features gpu-vulkan`** (**v0.9.0**: Native Vulkan 1.3 Compute qua `ash =0.38.0` `loaded`, **0 proc-macro, 0 C-SDK**, **56 shader GLSL→SPIR-V**: `coopmat_128` `128×64` `uint`-LDS `f16x2` Prefill với `BK=64` `31.0 KB` + `XBuf uvec4` cho `q4_k`/`q6_k`, **4 shader `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, `0` shared mem, `0` spill)** cho kiểm chứng Speculative & prefill ngắn `2 <= batch <= 9`, Wave32 `16`-row/WG `dp4a` `uvec4` + `uvec2` `Q8_1` + `MUL_MAT_ADD` Decode, 8-block `uvec4` `Q8_0`/`Q4_0`/`IQ4_NL`/`Q5_0` & **`105×uvec4` zero-pad `Q6_K`**, GPU `embed_tokens` (`weight_type=0..7`), Wave32 fused `qk_norm_rope + kv_append`, GQA register Split-K Flash-Decoding + `Q8_1` out + `kv=f16` zero-conv, 4 shader `KVBits` Split-K `dp4a`, **GPU-side masked `argmax_topk_pass1`** `1`-submit cho XGrammar, **NumericBridge `engine parity` per-layer trace/auto-bisect**, **1-submit Vulkan Batched Verify (`VkVerifyBuffers`, `VK_MAX_VERIFY_BATCH=16`) + Prompt Lookup N-gram (`--draft-ngram`)**, kèm vá lỗi `flash_attn_prefill_coopmat` RDNA3 `last_wg_toks <= 16`, 1-submit `vkQueueSubmit2` + Push Constants) và **`--features gpu-wgpu`** (**35 shader `WGSL`** `Vulkan`/`DX12`/`Metal`), mặc định **Hybrid**, tuỳ chọn Full-GPU (`--gpu-offload all`) | **Không có ROCm / Multi-GPU / Tensor Parallelism**, **Distributed multi-node**, hay **SSD layer streaming**. `KVBits` trên CUDA yêu cầu `--kv-mode strict` | [`gpu/`](../src/gpu/), [`gpu_vk/`](../src/gpu_vk/), [`gpu_cuda/`](../src/gpu_cuda/) |
+| **GPU & Mở rộng phần cứng** | **3 backend GPU tuỳ chọn** (`--gpu-backend <auto\|cuda\|vulkan\|wgpu>`): **`--features gpu-cuda`** (`0` crate mới, `sm_75+`, `6` `.cu` / **`55` kernel**: Split-K-16 Flash-Decoding `ACME_CUDA_SPLITK=0\|1`, Reg-WMMA FA2 & fused WMMA MMQ prefill `ACME_CUDA_PREFILL_MODE=auto\|mmq\|cublas`, `KVBits` Split-K `dp4a`, CUDA Graphs `ACME_CUDA_GRAPHS=0\|1`, `CudaEagleDraft`, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)), **`--features gpu-vulkan`** (**v0.9.0**: Native Vulkan 1.3 Compute qua `ash =0.38.0` `loaded`, **0 proc-macro, 0 C-SDK**, **56 shader GLSL→SPIR-V**: `coopmat_128` `128×64` `uint`-LDS `f16x2` Prefill với `BK=64` `31.0 KB` + `XBuf uvec4` cho `q4_k`/`q6_k`, **4 shader `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, `0` shared mem, `0` spill)** cho kiểm chứng Speculative & prefill ngắn `2 <= batch <= 9`, Wave32 `16`-row/WG `dp4a` `uvec4` + `uvec2` `Q8_1` + `MUL_MAT_ADD` Decode, 8-block `uvec4` `Q8_0`/`Q4_0`/`IQ4_NL`/`Q5_0` & **`105×uvec4` zero-pad `Q6_K`**, GPU `embed_tokens` (`weight_type=0..7`), Wave32 fused `qk_norm_rope + kv_append`, GQA register Split-K Flash-Decoding + `Q8_1` out + `kv=f16` zero-conv, 4 shader `KVBits` Split-K `dp4a`, **GPU-side masked `argmax_topk_pass1`** `1`-submit cho XGrammar, **NumericBridge `acme-engine parity` per-layer trace/auto-bisect**, **1-submit Vulkan Batched Verify (`VkVerifyBuffers`, `VK_MAX_VERIFY_BATCH=16`) + Prompt Lookup N-gram (`--draft-ngram`)**, kèm vá lỗi `flash_attn_prefill_coopmat` RDNA3 `last_wg_toks <= 16`, 1-submit `vkQueueSubmit2` + Push Constants) và **`--features gpu-wgpu`** (**35 shader `WGSL`** `Vulkan`/`DX12`/`Metal`), mặc định **Hybrid**, tuỳ chọn Full-GPU (`--gpu-offload all`) | **Không có ROCm / Multi-GPU / Tensor Parallelism**, **Distributed multi-node**, hay **SSD layer streaming**. `KVBits` trên CUDA yêu cầu `--kv-mode strict` | [`gpu/`](../src/gpu/), [`gpu_vk/`](../src/gpu_vk/), [`gpu_cuda/`](../src/gpu_cuda/) |
 | **Adapter trọng số** | Trọng số gốc đóng gói trong GGUF | **Không hỗ trợ nạp / hoán đổi LoRA adapter động theo request** | `v4 §2` |
 | **HTTP Server & Mạng** | HTTP/1.1 thuần `std::net` (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, `GET /metrics`), chunked SSE, Bearer auth constant-time, CORS, đọc body theo `Content-Length` | **Không hỗ trợ HTTP/2, gRPC, TLS/HTTPS nội tại** (triển khai HTTPS bằng reverse proxy Nginx / Caddy ở phía trước). Kết nối dùng `Connection: close` (chưa keep-alive nhiều request) và chưa hỗ trợ request body `Transfer-Encoding: chunked` | `v4 §2`, `v4 §5`; [`http.rs`](../src/server/http.rs), [`routes.rs`](../src/server/routes.rs) |
 | **Grammar & Speculative (giới hạn tập con)** | JSON Schema (`type`, `properties`, `required`, `additionalProperties`, `enum`, `const`, `items`, `minItems`/`maxItems`, `anyOf`/`oneOf`, `$defs`/`$ref`, `minLength`/`maxLength`, `minimum`), GBNF, `VocabTrie`, triggered `<tool_call>`; **Speculative v2 + EAGLE-3 (`v0.9.1`)** lossless (`--draft-model`, `--draft-ngram <2..=6>` không cần model nháp, hoặc `--eagle3 <path.eagle3>` 1-layer sidecar `MMEG` v1 kèm 3-layer Vulkan feature tap, `1..=8`, adaptive `K`, + Grammar snapshot, **Vulkan 1-submit batched verify**) | JSON Schema chưa hỗ trợ `pattern` regex, `maximum` (và `minimum` mới chặn dấu `< 0` / `<= 0` chứ chưa chặn ngưỡng số dương như `>= 5`); `minLength`/`maxLength` kẹp ở `32`, `minItems`/`maxItems` kẹp ở `16`; GBNF `[^...]` chưa loại trừ ký tự Unicode `> 0x7F` ở nhánh đa byte; `--draft-model` đòi hỏi **cùng tokenizer** (`vocab_hash`), chỉ chọn 1 trong 3 (`--draft-model`/`--draft-ngram`/`--eagle3`), trong `serve` chạy tuần tự theo từng slot, và CLI chưa nối speculative vào `chat`. Tree-attention verify chờ bản sau | `v4 §6`, `v4 §7`, `v4 §10`; [`schema.rs`](../src/grammar/schema.rs), [`gbnf.rs`](../src/grammar/gbnf.rs), [`main.rs`](../src/main.rs) |
@@ -59,7 +59,7 @@ Engine đọc sức chứa thiết kế tối đa của model từ metadata GGUF
 | `bench` | `DEFAULT_CTX_CAP = 2048` | `min(model.n_ctx, 2048)` | `need <= ctx <= model.n_ctx` |
 | `serve` | `DEFAULT_SERVER_CTX = 8192` | Tổng pool mặc định **`8192`**, chia đều cho `--parallel` slot: `slot_ctx = total_ctx / parallel` | Bắt buộc `slot_ctx >= 32` và `slot_ctx <= model.n_ctx` |
 
-> **Lưu ý quan trọng khi chạy `engine serve`:**
+> **Lưu ý quan trọng khi chạy `acme-engine serve`:**
 > Nếu model có `n_ctx = 2048` (ví dụ `Part A 78M`) mà không truyền `--ctx-size`, mặc định `DEFAULT_SERVER_CTX = 8192` với `--parallel 4` cho `slot_ctx = 2048` (`<= model.n_ctx`, hợp lệ). Ngược lại, nếu model có `n_ctx = 2048` và bạn giảm `--parallel 2` với `--ctx-size 8192` thì `slot_ctx = 4096 > 2048` → server từ chối khởi động với `ContextOverflow`. Khi phục vụ request có **nhiều tool schema** (ví dụ 4 hàm Phần A ~567 token), cần đặt `slot_ctx >= 1024` (ví dụ `--ctx-size 2048 --parallel 2`, hoặc với `MiniMind-3` có `n_ctx = 32768` có thể dùng `--ctx-size 4096 --parallel 4` để mỗi slot có `1024` token).
 
 ### 2.2 Chế độ tràn ngữ cảnh (`--kv-mode`) & Tương tác
@@ -80,7 +80,7 @@ $$\text{KV}_{\text{f16}} = 2 \cdot L \cdot \text{ctx} \cdot H_{kv} \cdot D \cdot
 
 $$\text{KV}_{\text{q8}} = 2 \cdot L \cdot \text{ctx} \cdot H_{kv} \cdot (D + 4) \text{ byte} \quad (\text{1 byte } i8/\text{phần tử} + 4\text{ byte scale } f32/\text{head})$$
 
-| Model (thông số kiến trúc thực tế từ `engine inspect`) | `--ctx-size` (1 slot) | `kv=f32` | `kv=f16` | `kv=q8` |
+| Model (thông số kiến trúc thực tế từ `acme-engine inspect`) | `--ctx-size` (1 slot) | `kv=f32` | `kv=f16` | `kv=q8` |
 |---|---:|---:|---:|---:|
 | **`MiniMind-3` (64M)** — `arch=qwen3, L=8, d=768, H=8, Hkv=4, D=96, I=2432, V=6400, n_ctx=32768, qk_norm=true, tied=true` | `2048` | `48.0 MB` | `24.0 MB` | **`12.5 MB`** |
 | **`MiniMind-3` (64M)** (cho `serve --parallel 4 --ctx-size 4096` → `1024/slot`) | `1024` × 4 slot | `96.0 MB` tổng | `48.0 MB` tổng | **`25.0 MB` tổng** |
@@ -95,7 +95,7 @@ $$\text{KV}_{\text{q8}} = 2 \cdot L \cdot \text{ctx} \cdot H_{kv} \cdot (D + 4) 
 
 ## 3. Bảng tham chiếu đầy đủ thông số, hằng số & mã thoát
 
-### 3.1 Hằng số cấu hình & giới hạn hệ thống (`v0.4.0`)
+### 3.1 Hằng số cấu hình & giới hạn hệ thống
 
 | Phân hệ | Hằng số / Cờ CLI | Mặc định | Miền hợp lệ / Giới hạn cứng | File nguồn |
 |---|---|---|---|---|
@@ -125,7 +125,7 @@ $$\text{KV}_{\text{q8}} = 2 \cdot L \cdot \text{ctx} \cdot H_{kv} \cdot (D + 4) 
 
 ### 3.2 Mã thoát CLI (`AppError::exit_code()`)
 
-Định nghĩa tại [`engine/src/error.rs`](../src/error.rs#L48-L61):
+Định nghĩa tại [`src/error.rs`](../src/error.rs#L48-L61):
 
 | Mã | Nhóm `AppError` | Ý nghĩa |
 |---:|---|---|
@@ -153,25 +153,25 @@ python tools/convert_hf_to_gguf_v0.py \
     --out ./models/parta-78m-f16.gguf --dtype f16 --verify
 
 # 2. Lượng tử hoá sang Q4_K_M + Q6_K cho embedding/head (+ kiểm tra cosine)
-./engine/target/release/engine quantize \
+./target/release/acme-engine quantize \
     --in ./models/parta-78m-f16.gguf \
     --out ./models/parta-78m-q4_k_m.gguf \
     --type q4_k_m --embed-type q6_k --verify
 
 # 3. Kiểm tra cấu hình model, GPU adapter & ước lượng VRAM
-./engine/target/release/engine inspect --gpu --model ./models/parta-78m-q4_k_m.gguf
+./target/release/acme-engine inspect --gpu --model ./models/parta-78m-q4_k_m.gguf
 
 # 4a. Chat tương tác dài trên terminal (giữ KV cache + trượt cửa sổ)
-./engine/target/release/engine chat \
+./target/release/acme-engine chat \
     --model ./models/minimind-3-q4_k_m.gguf --kv-type q8 --kv-mode shift
 
 # 4b. Chạy HTTP server OpenAI-compatible + Continuous Batching + Metrics
-./engine/target/release/engine serve \
+./target/release/acme-engine serve \
     --model ./models/minimind-3-q4_k_m.gguf \
     --host 127.0.0.1 --port 8080 --parallel 4 --ctx-size 4096 --metrics
 ```
 
-### 4.2 Endpoints & Mã lỗi HTTP (`engine serve`)
+### 4.2 Endpoints & Mã lỗi HTTP (`acme-engine serve`)
 
 - **Endpoints:**
   - `GET /health` → `{"status":"ok","model":...,"device":...,"slots_total":...,"slots_busy":...,"queue_depth":...}`
@@ -227,7 +227,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 ---
 
-## 5. Hướng dẫn chọn cấu hình (Tuning Guide), Hiệu năng chuẩn & Lộ trình v5+
+## 5. Hướng dẫn chọn cấu hình (Tuning Guide), Hiệu năng chuẩn & Lộ trình
 
 ### 5.1 Ma trận chọn cấu hình theo tình huống
 
@@ -251,22 +251,22 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | `Qwen3-0.6B` (v5 `Q8_G`, `G=32`) | `Q4_K_M + KV q8` | 6.26% | `0.969212` | **`77.78%`** | Khôi phục khớp top-1 ngang `KV f32` (vượt ngưỡng `74%`) |
 | `Qwen3-0.6B` (lịch sử v2 per-head) | `Q4_K_M + KV q8` | 1.84% | `0.942437` | `66.09%` | Đã được thay thế bởi `Q8_G` ở v5 |
 
-### 5.3 Lộ trình nâng cấp tiềm năng nếu mở v7+
+### 5.3 Lộ trình nâng cấp
 
-1. **Vulkan native (`ash` + `VK_KHR_cooperative_matrix`) / CUDA (`cudarc`) / All-on-GPU Speculative ([`docs/B-v7-spec.md`](specs/B-v7-spec.md)):** dùng hardware matrix cores để đưa GPU Prefill từ mức `~789–801 tok/s` (`WGSL` thuần) lên ngang mức `2.400+ tok/s` của `llama.cpp`.
+1. **Native CUDA `sm_75+` (đang tối ưu):** feature `gpu-cuda = []` 0 phụ thuộc học từ [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs) (`build.rs` `.fatbin` + PTX đa kiến trúc, `ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`, FFI trực tiếp `libcuda` + `libcublasLt` trong [`src/gpu_cuda/`](../src/gpu_cuda/), `6` module `.cu` / `55` kernel, **`CUDA Graphs`**, `scripts/build_cuda.sh`, `6/6` `cuda_parity` PASS trên Colab T4). Tiếp theo: bảng `rope_inv_freq` precomputed, `rmsnorm_f16`/`swiglu_f16` và `Q6_K` 4-row/warp cho `lm_head`.
 2. **PagedAttention (block KV 16-token) & Prefix Cache phân cấp:** giải phóng giới hạn `slot_ctx = total_ctx / parallel` cố định và giữ Prefix Cache ngay cả khi một số request cũ trượt ngữ cảnh.
-3. **Nâng cấp `engine serve` + Speculative gộp batch:** thêm worker thread pool cho HTTP accept thay vì spawn thread per-connection, hỗ trợ `Transfer-Encoding: chunked`, và gộp draft-verify vào vòng Continuous Batching (cùng `--draft-model` trên `chat` CLI).
-4. **Mở rộng hệ sinh thái model (chỉ khi bài toán yêu cầu):** backend CUDA (`cudarc`) / Multi-GPU, kiến trúc MoE, tokenizer SentencePiece, Full Jinja2, mở rộng JSON Schema (`pattern`, `maximum`, regex đầy đủ) và hoán đổi LoRA động.
+3. **Nâng cấp `acme-engine serve` + Speculative gộp batch:** thêm worker thread pool cho HTTP accept thay vì spawn thread per-connection, hỗ trợ `Transfer-Encoding: chunked`, và gộp draft-verify vào vòng Continuous Batching (cùng `--draft-model` trên `chat` CLI).
+4. **Mở rộng hệ sinh thái model (chỉ khi bài toán yêu cầu):** Multi-GPU, kiến trúc MoE, tokenizer SentencePiece, Full Jinja2, mở rộng JSON Schema (`pattern`, `maximum`, regex đầy đủ) và hoán đổi LoRA động.
 
 ---
 
-## 6. So sánh chi tiết Engine B (`v0.4.0`) với `llama.cpp`
+## 6. So sánh chi tiết & Benchmark với `llama.cpp`
 
-Phần này đối chiếu trực tiếp **`minimind-engine v0.4.0`** với **`llama.cpp` (`b13141`, hệ `ggml` + `llama-bench` / `llama-server`)** trên cả phương diện thiết kế mã nguồn lẫn benchmark thực đo cùng file trọng số trên máy `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics`.
+Phần này đối chiếu trực tiếp **ACME Engine (`acme-engine`)** với **`llama.cpp` (`b13141`, hệ `ggml` + `llama-bench` / `llama-server`)** trên cả phương diện thiết kế mã nguồn lẫn benchmark thực đo cùng file trọng số trên máy `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics` và Google Colab NVIDIA Tesla T4.
 
 ### 6.1 Tổng quan định vị, quy mô & an toàn bộ nhớ
 
-| Tiêu chí | Engine B (`minimind-engine v0.4.0`) | `llama.cpp` (`b13141`) |
+| Tiêu chí | ACME Engine (mốc `v0.4.0` → hiện tại) | `llama.cpp` (`b13141`) |
 |---|---|---|
 | **Ngôn ngữ & quy mô mã nguồn** | Rust thuần: **62 file `.rs` (`23.526` dòng)** + **20 shader `.wgsl` (`1.908` dòng)** | C/C++ + kernel đa nền tảng: hàng trăm nghìn dòng (`ggml`, `llama`, `server`, `tools`) |
 | **Phụ thuộc build** | Bản CPU mặc định chỉ dùng **2 crate trực tiếp** (`memmap2`, `half`), **0 crate proc-macro**; GPU tuỳ chọn (`--features gpu-wgpu`) thêm `wgpu` + `pollster` | CMake + toolchain C++17; bật từng GPU backend cần SDK hãng tương ứng (Vulkan SDK, CUDA Toolkit, ROCm, Metal…) |
@@ -275,7 +275,7 @@ Phần này đối chiếu trực tiếp **`minimind-engine v0.4.0`** với **`l
 
 ### 6.2 Kiến trúc Model, GGUF & Lượng tử hoá
 
-| Tiêu chí | Engine B (`v0.4.0`) | `llama.cpp` |
+| Tiêu chí | ACME Engine (`v0.4.0`) | `llama.cpp` |
 |---|---|---|
 | **Kiến trúc hỗ trợ** | **Decoder-only dense** (`LLaMA`, `Qwen3`, `MiniMind`, `Part A 78M`; `key_length == value_length`) | **100+ kiến trúc**: Dense, **MoE** (DeepSeek, Mixtral, Qwen3-MoE), SSM/Hybrid (Mamba, RWKV, Jamba), **Vision/Multimodal**, Embedding, Reranker |
 | **Tương thích GGUF** | Đọc GGUF `v2`/`v3` (zero-copy `mmap`); phân biệt `model.vocab_size` (ví dụ `151936`) với `tokenizer.ggml.tokens.len()` (`151669`). Tối ưu cho file từ converter riêng ([`convert_hf_to_gguf_v0.py`](../tools/convert_hf_to_gguf_v0.py)); `--llamacpp-layout` chỉ đổi RoPE interleaved, chưa tự giải hoán vị `Wq`/`Wk` | Định nghĩa chuẩn GGUF và tương thích 100% kho GGUF HuggingFace. Lưu ý thực tế: `llama.cpp` suy `n_vocab` từ `tokenizer.ggml.tokens.len()` nên sẽ **từ chối load** GGUF nếu không pad `tokens` & `token_type` lên bằng số hàng `token_embd.weight` (`151936`) |
@@ -284,7 +284,7 @@ Phần này đối chiếu trực tiếp **`minimind-engine v0.4.0`** với **`l
 
 ### 6.3 Backend CPU/GPU, KV Cache & Điều phối đa request
 
-| Tiêu chí | Engine B (`v0.4.0`) | `llama.cpp` |
+| Tiêu chí | ACME Engine (`v0.4.0`) | `llama.cpp` |
 |---|---|---|
 | **CPU SIMD** | `AVX-512` (gồm VNNI), `AVX2`, `ARM NEON`, `Scalar` oracle; `ThreadPool` tự viết bit-exact đa luồng | `AVX-512` (VNNI/BF16), `AMX`, `AVX2`, `NEON` (i8mm/dotprod/KleidiAI), `RVV`, kèm micro-kernel **repack trọng số theo cache L1/L2** (`ggml-cpu-zen4`) |
 | **GPU Backend** | **1 backend chung `wgpu`** (`Vulkan`/`DX12`/`Metal`, 20 shader `WGSL`), mặc định **Hybrid** (prefill GPU + decode CPU), có Full-GPU (`--gpu-offload all`) | Backend bản địa riêng từng hãng: CUDA (`cuBLAS`/MMQ/FA), Metal, **Vulkan (`KHR_coopmat` hardware matrix cores)**, ROCm, SYCL, OpenCL, RPC/Multi-GPU |
@@ -293,7 +293,7 @@ Phần này đối chiếu trực tiếp **`minimind-engine v0.4.0`** với **`l
 
 ### 6.4 Tokenizer, Template, Grammar, Tool Calling, Speculative & HTTP Server
 
-| Tiêu chí | Engine B (`v0.4.0`) | `llama.cpp` |
+| Tiêu chí | ACME Engine (`v0.4.0`) | `llama.cpp` |
 |---|---|---|
 | **Tokenizer & Template** | Byte-level BPE (`gpt2`) + **ChatML cứng** (`chatml`, `chatml-think`, `none`) + `<tool_call>` / `<tool_response>` | BPE, SentencePiece, Unigram, WordPiece… + **Minja (Jinja2)** tự đọc `tokenizer.chat_template` từ GGUF |
 | **Grammar & Tool Calling** | **`v0.8.3` XGrammar (`arXiv:2411.15100`)**: `CompiledGrammar` adaptive mask cache + server `GrammarCache` (cap `64`) + **Vulkan GPU-side masked Top-K** (**0 heap alloc**, `0` GPU alloc): **`0.000 ms/tok`** (24k vocab), **`0.014 ms/tok`** (151k vocab, nhanh `435×` so với `v0.4.0` `6.134 ms/tok`), JSON Schema Full-GPU **`82.68` vs `82.29 tok/s`** tự do (~100%); Triggered `<tool_call>` + **có sẵn `Guardrail`** (`block`/`append_disclaimer`/`warn`) | Trình biên dịch JSON Schema → GBNF đầy đủ hơn (`pattern`, arithmetic `minimum`/`maximum`, `llguidance`); parser tool call riêng theo từng họ model; không kèm guardrail nội dung |
@@ -302,51 +302,51 @@ Phần này đối chiếu trực tiếp **`minimind-engine v0.4.0`** với **`l
 
 ### 6.5 Khi nào nên chọn bên nào?
 
-- **Chọn Engine B (`minimind-engine v0.4.0`) khi:** cần làm chủ toàn bộ stack suy luận bằng Rust thuần gọn nhẹ (`~25k` dòng, 0 proc-macro mặc định), nhúng thẳng làm thư viện vào ứng dụng/sản phẩm Phần A, cần cơ chế `Guardrail` / custom tool grammar / 0-alloc đảm bảo ở cấp compiler cho model dense `64M–3B` BPE + ChatML.
+- **Chọn ACME Engine (`acme-engine`) khi:** cần làm chủ toàn bộ stack suy luận bằng Rust thuần gọn nhẹ (`~25k` dòng, 0 proc-macro mặc định), nhúng thẳng làm thư viện vào ứng dụng/sản phẩm Phần A, cần cơ chế `Guardrail` / custom tool grammar / 0-alloc đảm bảo ở cấp compiler cho model dense `64M–3B` BPE + ChatML.
 - **Chọn `llama.cpp` khi:** ưu tiên tối đa tốc độ thực chiến (nhất là prefill dài hoặc model `1.5B–70B+`), hoặc cần chạy ngay mọi kiến trúc/GGUF công khai (`MoE`, `Vision`, `SentencePiece`, `Jinja2`, `IQ*`/`Q2_K..Q5_K`).
 
-### 6.6 Kết quả Benchmark đối đầu trực tiếp (`Qwen3-0.6B`, Ryzen 7 7840HS + Radeon 780M)
+### 6.6 Mốc nền `v0.4.0` vs. `llama.cpp b13141` (`Qwen3-0.6B`, Ryzen 7 7840HS + Radeon 780M)
 
 Để đối chiếu công bằng **trên cùng bộ trọng số GGUF y hệt từng byte tensor**, hai file `qwen3-0.6b-q4_k_m.gguf` (`381.9 MB`) và `qwen3-0.6b-q8_0.gguf` (`748.9 MB`) được pad thêm metadata placeholder `[PAD151669..151935]` (`token_type = 5`) sao cho `tokenizer.ggml.tokens.len() == 151936` mà **giữ nguyên 100% payload tensor**. Cả hai engine cùng chạy trực tiếp chuỗi `n_prompt = 512`, `n_gen = 128`, `threads = 8` (`llama-bench` bản `b13141` tải `ggml-cpu-zen4.dll` + `AMD Radeon 780M Graphics` với `KHR_coopmat`, trung bình 3 lượt `-r 3 -fa 1`).
 
-| Biến thể & Chế độ chạy | Engine / Backend | KV Type | Prefill `pp512` (tok/s) | Decode `tg128` (tok/s) | Tỷ lệ `llama / Engine B` |
+| Biến thể & Chế độ chạy | Engine / Backend | KV Type | Prefill `pp512` (tok/s) | Decode `tg128` (tok/s) | Tỷ lệ `llama / ACME Engine` |
 |---|---|---|---:|---:|---|
-| **`Q4_K_M` · CPU 8T** | **Engine B** (`avx512`) | `f16` | `104.0` | `12.8` | Baseline |
+| **`Q4_K_M` · CPU 8T** | **ACME Engine** (`avx512`) | `f16` | `104.0` | `12.8` | Baseline |
 | **`Q4_K_M` · CPU 8T** | **`llama.cpp`** (`ggml-cpu-zen4`, `-ngl 0`) | `f16` | **`1500.05 ± 111.43`** | **`94.94 ± 1.12`** | Prefill `14.4×` · Decode `7.4×` |
-| **`Q4_K_M` · CPU 8T** | **Engine B** (`avx512`) | `q8` | `161.4` | `25.0` | Baseline |
+| **`Q4_K_M` · CPU 8T** | **ACME Engine** (`avx512`) | `q8` | `161.4` | `25.0` | Baseline |
 | **`Q4_K_M` · CPU 8T** | **`llama.cpp`** (`ggml-cpu-zen4`, `-ngl 0`) | `q8_0` | **`1433.66 ± 51.03`** | **`35.80 ± 0.35`** | Prefill `8.9×` · Decode **`1.43×`** |
-| **`Q4_K_M` · Hybrid GPU** | **Engine B** (`hybrid-vulkan+avx512`) | `q8` | `461.7` | `26.0` | — |
-| **`Q4_K_M` · Full-GPU** | **Engine B** (`wgpu-vulkan`) | `f16` | `446.0` | `43.7` | Baseline |
+| **`Q4_K_M` · Hybrid GPU** | **ACME Engine** (`hybrid-vulkan+avx512`) | `q8` | `461.7` | `26.0` | — |
+| **`Q4_K_M` · Full-GPU** | **ACME Engine** (`wgpu-vulkan`) | `f16` | `446.0` | `43.7` | Baseline |
 | **`Q4_K_M` · Full-GPU** | **`llama.cpp`** (`Vulkan ngl=99`) | `f16` | **`2484.41 ± 215.60`** | **`82.51 ± 0.17`** | Prefill `5.6×` · Decode **`1.89×`** |
-| **`Q4_K_M` · Full-GPU** | **Engine B** (`wgpu-vulkan`) | `q8` | `468.4` | **`51.6`** | Baseline |
+| **`Q4_K_M` · Full-GPU** | **ACME Engine** (`wgpu-vulkan`) | `q8` | `468.4` | **`51.6`** | Baseline |
 | **`Q4_K_M` · Full-GPU** | **`llama.cpp`** (`Vulkan ngl=99`) | `q8_0` | **`2391.41 ± 12.46`** | **`80.49 ± 0.44`** | Prefill `5.1×` · Decode **`1.56×`** |
-| **`Q8_0` · CPU 8T** | **Engine B** (`avx512`) | `f16` | `100.9` | `12.7` | Baseline |
+| **`Q8_0` · CPU 8T** | **ACME Engine** (`avx512`) | `f16` | `100.9` | `12.7` | Baseline |
 | **`Q8_0` · CPU 8T** | **`llama.cpp`** (`ggml-cpu-zen4`, `-ngl 0`) | `f16` | **`1559.98 ± 13.98`** | **`56.05 ± 1.55`** | Prefill `15.5×` · Decode `4.4×` |
-| **`Q8_0` · Full-GPU** | **Engine B** (`wgpu-vulkan`) | `f16` | `534.3` | **`31.1`** | Baseline |
+| **`Q8_0` · Full-GPU** | **ACME Engine** (`wgpu-vulkan`) | `f16` | `534.3` | **`31.1`** | Baseline |
 | **`Q8_0` · Full-GPU** | **`llama.cpp`** (`Vulkan ngl=99`) | `f16` | **`2445.65 ± 188.58`** | **`45.90 ± 0.07`** | Prefill `4.6×` · Decode **`1.48×`** |
 
 **Nhận xét kỹ thuật từ số đo thực tế:**
-1. **Khoảng cách lớn nhất nằm ở Prefill (`pp512`):** `ggml-cpu-zen4` đóng gói lại (repack) ma trận lượng tử hoá vào cache L1/L2 cho micro-kernel GEMM `AVX-512` (`1.434–1.560 tok/s` ngay trên CPU), còn Vulkan của `llama.cpp` tận dụng tập lệnh phần cứng **`KHR_coopmat`** trên Radeon 780M RDNA3 (`2.391–2.484 tok/s`). Ngược lại, Engine B chạy prefill GEMM trực tiếp trên vùng `mmap` ở CPU và dùng `WGSL` thuần chuẩn của `wgpu` (chưa có matrix-core intrinsic), nên prefill chậm hơn `4.6–5.6×` trên GPU và `8.9–15.5×` trên CPU.
-2. **Decode (`tg128`) trên GPU & CPU `KV q8` thu hẹp khoảng cách rõ rệt:** Do decode bị nghẽn băng thông RAM, **Full-GPU `wgpu` của Engine B đã đạt `64–68%` tốc độ `llama.cpp` Vulkan** (`51.6` vs `80.49 tok/s` ở `Q4_K_M + KV q8`; `31.1` vs `45.90 tok/s` ở `Q8_0 + KV f16`). Trên CPU 8T với `KV q8`, Engine B cũng đạt **`70%`** tốc độ `llama.cpp` (`25.0` vs `35.80 tok/s`).
-3. **Điểm cần tối ưu ngay ở Engine B nếu làm tiếp v5:** Đường CPU `kv=f16` hiện giải nén `f16 → f32` từng phần tử trong attention nên decode bị giảm một nửa (`12.8 tok/s` so với `25.0 tok/s` của `kv=q8`) — bổ sung kernel SIMD `f16` cho Flash-Attention CPU và weight-repack cho `ops/matmul.rs` sẽ cải thiện ngay cả hai điểm yếu này.
+1. **Khoảng cách lớn nhất nằm ở Prefill (`pp512`):** `ggml-cpu-zen4` đóng gói lại (repack) ma trận lượng tử hoá vào cache L1/L2 cho micro-kernel GEMM `AVX-512` (`1.434–1.560 tok/s` ngay trên CPU), còn Vulkan của `llama.cpp` tận dụng tập lệnh phần cứng **`KHR_coopmat`** trên Radeon 780M RDNA3 (`2.391–2.484 tok/s`). Ngược lại, ACME Engine chạy prefill GEMM trực tiếp trên vùng `mmap` ở CPU và dùng `WGSL` thuần chuẩn của `wgpu` (chưa có matrix-core intrinsic), nên prefill chậm hơn `4.6–5.6×` trên GPU và `8.9–15.5×` trên CPU.
+2. **Decode (`tg128`) trên GPU & CPU `KV q8` thu hẹp khoảng cách rõ rệt:** Do decode bị nghẽn băng thông RAM, **Full-GPU `wgpu` của ACME Engine đã đạt `64–68%` tốc độ `llama.cpp` Vulkan** (`51.6` vs `80.49 tok/s` ở `Q4_K_M + KV q8`; `31.1` vs `45.90 tok/s` ở `Q8_0 + KV f16`). Trên CPU 8T với `KV q8`, ACME Engine cũng đạt **`70%`** tốc độ `llama.cpp` (`25.0` vs `35.80 tok/s`).
+3. **Điểm cần tối ưu ngay ở ACME Engine nếu làm tiếp v5:** Đường CPU `kv=f16` hiện giải nén `f16 → f32` từng phần tử trong attention nên decode bị giảm một nửa (`12.8 tok/s` so với `25.0 tok/s` của `kv=q8`) — bổ sung kernel SIMD `f16` cho Flash-Attention CPU và weight-repack cho `ops/matmul.rs` sẽ cải thiện ngay cả hai điểm yếu này.
 
 **Lệnh tái lập bài đo trên cùng máy:**
 
 ```powershell
-# Engine B (ví dụ Full-GPU Q4_K_M + KV q8 và CPU 8T KV q8)
-.\engine\target\release\engine.exe bench --model <path-gguf-pad> --device gpu --gpu-offload all --kv-type q8 --threads 8 --n-prompt 512 --tokens 128
-.\engine\target\release\engine.exe bench --model <path-gguf-pad> --device cpu --kv-type q8 --threads 8 --n-prompt 512 --tokens 128
+# ACME Engine (ví dụ Full-GPU Q4_K_M + KV q8 và CPU 8T KV q8)
+.\target\release\acme-engine.exe bench --model <path-gguf-pad> --device gpu --gpu-offload all --kv-type q8 --threads 8 --n-prompt 512 --tokens 128
+.\target\release\acme-engine.exe bench --model <path-gguf-pad> --device cpu --kv-type q8 --threads 8 --n-prompt 512 --tokens 128
 
 # llama.cpp b13141 (Vulkan ngl=99 và CPU ngl=0)
 .\llama-bench.exe -m <path-gguf-pad> -ngl 99 -t 8 -p 512 -n 128 -r 3 -fa 1 -ctk q8_0 -ctv q8_0
 .\llama-bench.exe -m <path-gguf-pad> -ngl 0  -t 8 -p 512 -n 128 -r 3 -fa 1 -ctk q8_0 -ctv q8_0
 ```
 
-### 6.7 Benchmark đối đầu trực tiếp Engine B `v0.5.0` vs `llama.cpp b13141` (`Qwen3-0.6B`, cùng phiên đo)
+### 6.7 Benchmark đối đầu trực tiếp ACME Engine `v0.5.0` vs `llama.cpp b13141` (`Qwen3-0.6B`, cùng phiên đo)
 
 Để loại bỏ khác biệt phương pháp tính `n_kv` khi đo decode (chạy `-p 512` rồi `-n 128` liền mạch trên cùng KV context), phiên đo v5 đối chiếu trực tiếp `engine.exe bench --n-prompt 512 --tokens 128 --threads 8 --llamacpp-layout` với `llama-bench.exe -ngl <99|0> -t 8 -fa 1 -p 512 -n 128 -pg 512,128` (báo cáo phần combined `-pg 512,128`) trên cùng file trọng số `Qwen3-0.6B` trên máy `AMD Ryzen 7 7840HS + Radeon 780M`:
 
-| Cấu hình (`Qwen3-0.6B`, 8T) | Engine B `v0.4.0` (`pp512 / tg128`) | Engine B `v0.5.0` (`pp512 / tg128`) | `llama.cpp b13141` (`-pg 512,128`) | Ghi chú so sánh `v0.5.0` vs `v0.4.0` & `llama.cpp` |
+| Cấu hình (`Qwen3-0.6B`, 8T) | ACME Engine `v0.4.0` (`pp512 / tg128`) | ACME Engine `v0.5.0` (`pp512 / tg128`) | `llama.cpp b13141` (`-pg 512,128`) | Ghi chú so sánh `v0.5.0` vs `v0.4.0` & `llama.cpp` |
 |---|---:|---:|---:|---|
 | **`Q4_K_M` · Full-GPU (`KV f16`)** | `446.0 / 43.7 tok/s` | **`783.4 / 66.6 tok/s`** | `2645.12 / 81.59 tok/s` | Prefill **1.76×**, Decode **1.52×** `v0.4.0`; đạt **82%** GPU decode `llama.cpp` (trên `WGSL` chuẩn không `KHR_coopmat`) |
 | **`Q4_K_M` · Full-GPU (`KV q8`)** | `468.4 / 51.6 tok/s` | **`759.9 / 66.5 tok/s`** | `2366.10 / 81.98 tok/s` | Prefill **1.62×**, Decode **1.29×** `v0.4.0`; đạt **81%** GPU decode `llama.cpp` và giữ Top-1 `77.78%` (`Q8_G`) |
@@ -363,7 +363,7 @@ Phần này đối chiếu trực tiếp **`minimind-engine v0.4.0`** với **`l
 > 1. **CPU `Q4_K_M + KV q8` decode vượt `llama.cpp` +71.7%** (`63.5` vs `36.98 tok/s`) và `KV f16` tăng **5.70×** (`12.8 → 73.0 tok/s`) nhờ compact offset-0 4-row `RepackedWeights`, fused `QKV`/`GateUp`, L2-blocked 16-token SIMD GEMM panels, `axpy_f16`/`f32` SIMD, multi-head Flash-Attention, và dynamic `AtomicUsize` work-stealing `ThreadPool`.
 > 2. **Full-GPU `wgpu` đạt 81–87% decode của `llama.cpp` Vulkan** dù bị ràng buộc bởi WebGPU `WGSL` di động (`naga 24.0.0` chưa có `enable f16;`, `dot4I8Packed`, hay `VK_KHR_cooperative_matrix`), và prefill GPU đạt **`783.4 tok/s`** (+75.6% so với `v0.4.0`) nhờ 1-submit + `argmax_topk.wgsl` + fused `QKV`/`GateUp` + `vec4<f32>` tiled GEMM `16 KB` LDS.
 
-### 6.8 Benchmark & Tối ưu hoá Engine B `v0.6.0` → `v0.6.1` (Gói A + B + C & Bản vá CPU)
+### 6.8 Benchmark & Tối ưu hoá ACME Engine `v0.6.0` → `v0.6.1` (Gói A + B + C & Bản vá CPU)
 
 Bản **`v0.6.0`** bổ sung đồng bộ 3 gói tối ưu trên nền thuần Rust + `WGSL` chuẩn (`0` crate mới, `0` proc-macro mặc định):
 - **CPU (`Gói A + B`):** static GEMV split (`parallel_for_mut_static` / `parallel_for_batch_static`), `gemv_4rows_q6k_vnni512` (`maddubs_epi16 + madd_epi16`), `gemv_4rows_q8_0_vnni512` 512-bit, `_mm_prefetch` có guard biên, fused `rmsnorm_quantize_*` / `swiglu_quantize_*`, `dot_i8_i8_vnni512` (64 pt/lượt), tuỳ chọn `--repack-width <4|8|auto>` (`Repacked8x8` `#[repr(C, align(32))]` + 4-panel register-resident `gemm_tile8_*`), và `prepare_repacked_panel` tuần tự trên L1D (`parallel_for_panels`). Mặc định `auto` chọn `W4` trên Zen 4 do decode `Q4_K_M` nhanh hơn `+7.4%` (`63.6` vs `59.2 tok/s` khi máy không throttled), trong khi `--repack-width 8` vẫn mở sẵn và tăng prefill trên model nhỏ (`MiniMind-3` đạt `3496–4593 tok/s`).
@@ -379,16 +379,16 @@ Bản vá **`v0.6.1`** khắc phục các nút thắt CPU lộ ra ở phép đo 
 | **`Qwen3 Q4_K_M` · Full-GPU (`KV f16`)** | `783.4 / 66.6` | `751.0 / 60.0` | **`771.3 / 65.8`** *(load `157.1 ms`)* | `2654.06 / 81.94` |
 | **`Qwen3 Q4_K_M` · Full-GPU (`KV q8`)** | `759.9 / 66.5` | `746.2 / 62.8` | **`792.9 / 71.6`** *(load `165.1 ms`)* | `2277.92 / 77.40` *(đạt **92.5%** decode)* |
 | **`Qwen3 Q8_0` · Full-GPU (`KV f16`)** | `653.3 / 39.8` | `641.6 / 38.5` | **`690.6 / 40.6`** *(load `173.6 ms`)* | `2454.69 / 45.29` *(đạt **89.6%** decode)* |
-| **`Qwen3 Q4_K_M` · CPU 8T (`KV f16`)** | `721.1 / 73.0` | `449.0 / 29.9` *(6T nhanh hơn 8T)* | **`522.5 / 70.4`** *(load `194.2 ms`)* | `1662.20 / 93.65` *(6T Engine B: `453.2 / 64.9`)* |
+| **`Qwen3 Q4_K_M` · CPU 8T (`KV f16`)** | `721.1 / 73.0` | `449.0 / 29.9` *(6T nhanh hơn 8T)* | **`522.5 / 70.4`** *(load `194.2 ms`)* | `1662.20 / 93.65` *(6T ACME Engine: `453.2 / 64.9`)* |
 | **`Qwen3 Q4_K_M` · CPU 8T (`KV q8`)** | `558.6 / 63.5` | `350.1 / 24.9` | **`408.1 / 61.7`** *(load `198.5 ms`)* | `1416.47 / 33.65` *(vượt **+83.4%** decode)* |
 | **`Qwen3 Q8_0` · CPU 8T (`KV f16`)** | `661.2 / 47.0` | `375.4 / 19.9` | **`458.2 / 46.9`** *(load `197.6 ms`)* | `1569.87 / 55.11` *(đạt **85.1%** decode)* |
 | **`MiniMind-3` (`64M`) · CPU 8T (`q8`)** | `4685.7 / 544.8` | `2901.8 / 241.8` *(load 39.4ms)* | **`3265.9 / 478.1`** *(load `13.3 ms`)* | — |
 
-### 6.9 Benchmark Engine B `v0.7.0` (Native Vulkan Compute: `coopmat` + `dp4a`) vs `wgpu` vs `llama.cpp b13141`
+### 6.9 Benchmark ACME Engine `v0.7.0` (Native Vulkan Compute: `coopmat` + `dp4a`) vs `wgpu` vs `llama.cpp b13141`
 
 Đo trực tiếp cùng thời điểm trên nhánh `main` (commit `b5d3940`, binary `--features "gpu-wgpu,gpu-vulkan"` vs `llama-bench b13141 -ngl 99 -p 512 -n 128 -r 3`), cùng máy chuẩn `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics` (`vk=1.3.277`, `coopmat=true`, `f16=true`, `dp4a=true`, `lds_bytes=32768`, `uma_rebar=true`).
 
-| Cấu hình đo (`pp512 / tg128`, 8T, Full-GPU) | `Engine B wgpu-vulkan` (`b5d3940`) | `Engine B vulkan` (`b5d3940`) | `llama.cpp b13141` (`Vulkan -ngl 99`) | So sánh (`Engine B vulkan`) |
+| Cấu hình đo (`pp512 / tg128`, 8T, Full-GPU) | `ACME Engine wgpu-vulkan` (`b5d3940`) | `ACME Engine vulkan` (`b5d3940`) | `llama.cpp b13141` (`Vulkan -ngl 99`) | So sánh (`ACME Engine vulkan`) |
 |---|---:|---:|---:|---|
 | **`Qwen3-0.6B Q4_K_M` · `KV f16`** | `785.32 / 68.68` *(first `0.652 s`)* | **`1577.90 / 75.72`** *(load `122.5 ms`, RSS `1038.5 MB`, first `0.325 s`)* | `2657.90 ± 23.26 / 81.54 ± 0.62` | Prefill **`2.01×` `wgpu`** (**59.4%** `llama.cpp`); Decode **92.9%** `llama.cpp` |
 | **`Qwen3-0.6B Q4_K_M` · `KV q8`** | `768.36 / 71.72` *(first `0.667 s`)* | **`1567.39 / 78.68`** *(load `117.2 ms`, RSS `1038.6 MB`, first `0.327 s`)* | `2394.35 ± 21.61 / 81.02 ± 0.99` | Prefill **`2.04×` `wgpu`** (**65.5%** `llama.cpp`); Decode **97.1%** `llama.cpp` |
@@ -400,18 +400,18 @@ Bản vá **`v0.6.1`** khắc phục các nút thắt CPU lộ ra ở phép đo 
 2. **Decode `dp4a` + `Q8_1` đạt 92.2–97.1% `llama.cpp` Vulkan**, đặc biệt trên cấu hình chuẩn `Q4_K_M + KV q8` (`78.68` vs `81.02 tok/s`) kết hợp độ chính xác cao của `KV Q8_G`.
 3. **Nạp gọn & ít RAM hơn `wgpu`:** không qua biên dịch WGSL runtime hay ring buffer phụ của `wgpu`, giảm Peak RSS của `Q8_0` từ `2336.5 MB` xuống `1945.4 MB` (`-391 MB`).
 
-### 6.10 Benchmark Engine B `v0.7.1` (RDNA3 `128×64` `coopmat_128` + Wave32 `16`-row `dp4a` + Fused RoPE/KV) vs `llama.cpp b13141`
+### 6.10 Benchmark ACME Engine `v0.7.1` (RDNA3 `128×64` `coopmat_128` + Wave32 `16`-row `dp4a` + Fused RoPE/KV) vs `llama.cpp b13141`
 
 Đo trực tiếp trên nhánh `main` tại Commit 1 (`620eb78`, binary `--features "gpu-wgpu,gpu-vulkan"`, `--device gpu --gpu-offload all --n-prompt 512 --tokens 128`) cùng thời điểm với `llama-bench b13141 -ngl 99 -p 512 -n 128 -r 3` trên máy chuẩn `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics`:
 
-| Cấu hình đo (`pp512 / tg128`, 8T, Full-GPU) | `Engine B v7.0` (`b5d3940`, `vulkan`) | `Engine B v7.1` (`620eb78`, `wgpu-vulkan`) | `Engine B v7.1` (`620eb78`, `vulkan`) | `llama.cpp b13141` (`Vulkan -ngl 99`) | So sánh (`Engine B v7.1 vulkan`) |
+| Cấu hình đo (`pp512 / tg128`, 8T, Full-GPU) | `ACME Engine v7.0` (`b5d3940`, `vulkan`) | `ACME Engine v7.1` (`620eb78`, `wgpu-vulkan`) | `ACME Engine v7.1` (`620eb78`, `vulkan`) | `llama.cpp b13141` (`Vulkan -ngl 99`) | So sánh (`ACME Engine v7.1 vulkan`) |
 |---|---:|---:|---:|---:|---|
 | **`Qwen3-0.6B Q4_K_M` · `KV q8`** | `1567.39 / 78.68` | `807.63 / 68.39` *(first `0.634 s`)* | **`2428.20 / 76.25`** *(load `142.7 ms`, RSS `1039.0 MB`, first `0.211 s`)* | `2379.73 ± 7.48 / 79.38 ± 0.91` | Prefill **`+2.0%` vượt `llama.cpp`** (**`1.55×` `v7.0`**, **`3.01×` `wgpu`**); Decode **96.1%** `llama.cpp` |
 | **`Qwen3-0.6B Q4_K_M` · `KV f16`** | `1577.90 / 75.72` | `783.48 / 63.61` *(first `0.654 s`)* | **`2214.15 / 66.64`** *(load `178.0 ms`, RSS `1039.1 MB`, first `0.231 s`)* | `2564.61 ± 55.27 / 77.72 ± 0.76` | Prefill **`1.40×` `v7.0`** (**`2.83×` `wgpu`**, **86.3%** `llama.cpp`); Decode **85.7%** `llama.cpp` |
 | **`Qwen3-0.6B Q8_0` · `KV f16`** | `1339.97 / 42.12` | `714.29 / 39.92` *(RSS `2336.3 MB`)* | **`2036.02 / 42.14`** *(load `167.4 ms`, RSS `1881.6 MB`, first `0.252 s`)* | `2430.81 ± 39.23 / 44.32 ± 0.94` | Prefill **`1.52×` `v7.0`** (**`2.85×` `wgpu`**, **83.8%** `llama.cpp`), giảm RSS **`454.7 MB`**; Decode **95.1%** `llama.cpp` |
 | **`MiniMind-3` (`64M`) `Q4_K_M` · `KV q8`** | `6690.96 / 530.38` | `3782.82 / 457.76` *(first `0.135 s`)* | **`9907.93 / 565.76`** *(load `5.9 ms`, RSS `221.9 MB`, first `0.052 s`)* | — | Prefill **`1.48×` `v7.0`** (**`2.62×` `wgpu`**), Decode **`+6.7%` vs `v7.0`** (**`+23.6%` vs `wgpu`**) |
 
-> **Lưu ý phương pháp đo:** Engine B đo `decode 128 token` ngay sau `prefill 512 token` (`pos = 512..639`), trong khi `llama-bench -p 512 -n 128` đo `pp512` và `tg128` tách riêng (`tg128` bắt đầu ở `pos = 0..127`). `v7.1` đẩy Prefill trên RDNA3 tăng **+40.3% đến +54.9%** so với `v7.0` (đạt **`2.62×–3.01×` `wgpu`**) và **vượt `llama.cpp b13141` ở Prefill `Q4_K_M + KV q8` (`2428.20` vs `2379.73 tok/s`)**.
+> **Lưu ý phương pháp đo:** ACME Engine đo `decode 128 token` ngay sau `prefill 512 token` (`pos = 512..639`), trong khi `llama-bench -p 512 -n 128` đo `pp512` và `tg128` tách riêng (`tg128` bắt đầu ở `pos = 0..127`). `v7.1` đẩy Prefill trên RDNA3 tăng **+40.3% đến +54.9%** so với `v7.0` (đạt **`2.62×–3.01×` `wgpu`**) và **vượt `llama.cpp b13141` ở Prefill `Q4_K_M + KV q8` (`2428.20` vs `2379.73 tok/s`)**.
 
 ### 6.11 Kết quả sau ILP Pha 2 — `AquaPIC`, Stage 2 Kernel Opts & `KVBits` (cùng phiên đo `llama.cpp b13141`)
 
@@ -421,22 +421,25 @@ Chi tiết kỹ thuật và kiểm thử parity xem [`docs/B-ilp-quant-spec.md �
 |---|---:|---:|---:|---:|---|
 | `llama.cpp b13141` (`q4_k_m-pad`, `kv=q8_0`) | `376.26 MiB` / — | — | `2393.88 ± 30.53` | `79.79 ± 0.51` | baseline đối thủ |
 | `llama.cpp b13141` (`q4_k_m-pad`, `kv=f16`) | `376.26 MiB` / — | — | `2594.68 ± 48.97` | `79.94 ± 1.19` | baseline đối thủ |
-| Engine B `Q4_K_M` · Vulkan `kv=q8` (Stage 2) | `400.48 MB` / `1039 MB` | `97.3840` | **`2410.0`** *(+28.6)* | `75.7` *(+3.3)* | Prefill **`+0.7%` vượt `llama.cpp`**, Decode `94.9%` |
-| Engine B `Q4_K_M` · Vulkan `kv=f16` (Stage 2) | `400.48 MB` / `1039 MB` | — | **`2410.0`** *(+24.8)* | `72.7` | Prefill `92.9%`, Decode `90.9%` |
-| Engine B `ilp-fast` RTN · Vulkan `kv=q8` (Stage 2) | `369.61 MB` / `932 MB` | `102.8711` | `2368.7` *(+65.1)* | **`82.0`** *(+0.3)* | Decode **`+2.8%` vượt `llama.cpp`** |
-| **Engine B `ilp-fast + AquaPIC`** (`damp=0.10`, Vulkan `kv=q8`) | **`369.61 MB` / `931 MB`** | **`96.2087`** *(-6.66 vs RTN, -1.18 vs `q4_k_m`)* | `2358.0` | **`82.6`** | Decode **`+3.5%` vượt `llama.cpp`**, nhỏ hơn `30.9 MB` & `-108 MB` RSS vs `q4_k_m` |
-| Engine B `ilp-balanced` RTN · Vulkan `kv=q8` (Stage 2) | `403.58 MB` / `1001 MB` | `96.6431` | `2290.7` *(+45.0)* | `74.5` *(+0.8)* | Decode `93.4%`, `-38 MB` RSS |
-| Engine B `ilp-balanced + AquaPIC` (`damp=0.10`, `kv=q8`) | `403.58 MB` / `1000 MB` | `98.5946` | `2302.8` | `74.7` | — |
-| Engine B `Q4_K_M` · CPU 8T `kv=f16 W4` (Stage 2) | `400.48 MB` / — | — | **`691.6`** *(+169.1, +32.4%)* | **`75.4`** *(+5.0, +7.1%)* | `W8`=`629.3 / 60.3` → giữ `Auto=W4` |
+| ACME Engine `Q4_K_M` · Vulkan `kv=q8` (Stage 2) | `400.48 MB` / `1039 MB` | `97.3840` | **`2410.0`** *(+28.6)* | `75.7` *(+3.3)* | Prefill **`+0.7%` vượt `llama.cpp`**, Decode `94.9%` |
+| ACME Engine `Q4_K_M` · Vulkan `kv=f16` (Stage 2) | `400.48 MB` / `1039 MB` | — | **`2410.0`** *(+24.8)* | `72.7` | Prefill `92.9%`, Decode `90.9%` |
+| ACME Engine `ilp-fast` RTN · Vulkan `kv=q8` (Stage 2) | `369.61 MB` / `932 MB` | `102.8711` | `2368.7` *(+65.1)* | **`82.0`** *(+0.3)* | Decode **`+2.8%` vượt `llama.cpp`** |
+| **ACME Engine `ilp-fast + AquaPIC`** (`damp=0.10`, Vulkan `kv=q8`) | **`369.61 MB` / `931 MB`** | **`96.2087`** *(-6.66 vs RTN, -1.18 vs `q4_k_m`)* | `2358.0` | **`82.6`** | Decode **`+3.5%` vượt `llama.cpp`**, nhỏ hơn `30.9 MB` & `-108 MB` RSS vs `q4_k_m` |
+| ACME Engine `ilp-balanced` RTN · Vulkan `kv=q8` (Stage 2) | `403.58 MB` / `1001 MB` | `96.6431` | `2290.7` *(+45.0)* | `74.5` *(+0.8)* | Decode `93.4%`, `-38 MB` RSS |
+| ACME Engine `ilp-balanced + AquaPIC` (`damp=0.10`, `kv=q8`) | `403.58 MB` / `1000 MB` | `98.5946` | `2302.8` | `74.7` | — |
+| ACME Engine `Q4_K_M` · CPU 8T `kv=f16 W4` (Stage 2) | `400.48 MB` / — | — | **`691.6`** *(+169.1, +32.4%)* | **`75.4`** *(+5.0, +7.1%)* | `W8`=`629.3 / 60.3` → giữ `Auto=W4` |
 
-- **`MiniMind-3` (`ilp-p2 + AquaPIC`, `damp=0.01`, `scale_search=True`):** held-out PPL trên `backend=vulkan` giảm từ `719.2355` (`q4_k_m`) → `714.0645` (RTN) → **`670.1564`** (**`-49.08` vs `q4_k_m`**, `0` chi phí runtime).
-- **`KVBits` (`--kvbits`, `Qwen3-0.6B`, `ctx=2304`):** nén KV VRAM từ `252.0 MB` (`f16`) → `141.8 MB` (`q8`) → **`4.4 MB` (`r=64`, `57.3×`, `2,016 B/tok`)** / **`8.9 MB` (`r=128`, `28.3×`, `4,032 B/tok`)**; tốc độ `v0.8.0`: `pp512/tg128 = 1573.7 / 30.3`, `pp2048/tg128 = 918.1 / 20.7 tok/s`; PPL KL self-distillation `100` bước (`r=128`, `104s` CPU) kéo từ `599,341.89` (SVD-only) → **`4,338.33`** (`vulkan`, `138.2×` ↓; cần huấn luyện dài hơn trên GPU để tiệm cận `f16`/`q8`).
+| Cấu hình bổ sung | Đĩa / KV VRAM | Chất lượng (PPL) | Tốc độ `v0.8.0` | Ghi chú |
+|---|---:|---:|---:|---|
+| `MiniMind-3` (`ilp-p2 + AquaPIC`, `damp=0.01`) | — | `719.24 → 714.06 →` **`670.16`** | `0` chi phí runtime | Held-out PPL (`vulkan`, `-49.08` vs `q4_k_m`) |
+| `KVBits r=64` (`Qwen3-0.6B`, `ctx=2304`) | **`4.4 MB`** (`57.3×`) | — | `1573.7 / 30.3` (`pp512`) · `918.1 / 20.7` (`pp2048`) | `2,016 B/tok` (vs `252.0 MB` `f16`, `141.8 MB` `q8`) |
+| `KVBits r=128` (`Qwen3-0.6B`, `ctx=2304`) | **`8.9 MB`** (`28.3×`) | `599,341.89 →` **`4,338.33`** | — | `4,032 B/tok`; KL healing `100` bước CPU (`138.2×`↓) |
 
 ### 6.12 Benchmark `v0.8.1` (Gói 1) & `v0.8.2` (Gói 2 — `KVBits` Split-K `dp4a`) vs `llama.cpp b13141`
 
-Xem chi tiết kỹ thuật và link tài liệu tại [`docs/B-engine-changelog.md`](changelog.vi.md). Đo cùng phiên trên `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics`:
+Xem chi tiết kỹ thuật và link tài liệu tại [`docs/changelog.vi.md`](changelog.vi.md). Đo cùng phiên trên `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics`:
 
-| Cấu hình (`Qwen3-0.6B`, Vulkan Full-GPU) | `KV` | Engine B `v0.8.0` | **Engine B `v0.8.2`** | `llama.cpp b13141` | Ghi chú |
+| Cấu hình (`Qwen3-0.6B`, Vulkan Full-GPU) | `KV` | ACME Engine `v0.8.0` | **ACME Engine `v0.8.2`** | `llama.cpp b13141` | Ghi chú |
 |---|---:|---:|---:|---:|---|
 | `Q4_K_M` `kv=q8` (`pp512 / tg128`) | `126.0 MB` | `2410.0 / 75.7` | **`2432.9 / 80.7`** | `2374.29 / 80.76` | Prefill **`+2.5%` vượt `llama.cpp`**, Decode **`99.9%`** (up `+5.0`) |
 | `Q4_K_M` `kv=f16` (`pp512 / tg128`) | `224.0 MB` | `2410.0 / 72.7` | **`2464.0 / 76.1`** | `2678.50 / 81.87` | Prefill `+54.0`, Decode `+3.4` (`92.9%`) |
@@ -448,7 +451,7 @@ Xem chi tiết kỹ thuật và link tài liệu tại [`docs/B-engine-changelog
 
 ### 6.13 Benchmark `v0.9.0` — Speculative Decoding v2 (Vulkan 1-Submit Batched Verify & `--draft-ngram`)
 
-Xem chi tiết kỹ thuật tại [`docs/B-engine-changelog.md`](changelog.vi.md). Đo trực tiếp trên `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics` (`Qwen3-0.6B`, Vulkan Full-GPU `kv=q8`, so với `llama.cpp b13141` `79.79–80.76 tok/s`):
+Xem chi tiết kỹ thuật tại [`docs/changelog.vi.md`](changelog.vi.md). Đo trực tiếp trên `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics` (`Qwen3-0.6B`, Vulkan Full-GPU `kv=q8`, so với `llama.cpp b13141` `79.79–80.76 tok/s`):
 
 | Kịch bản đo | Standalone (`tok/s`) | `v0.9.0` Speculative (`tok/s`) | Accept / K | Tăng tốc |
 |---|---:|---:|---:|---:|
@@ -463,34 +466,65 @@ Xem chi tiết kỹ thuật tại [`docs/B-engine-changelog.md`](changelog.vi.md
 
 ```powershell
 # Prompt Lookup N-gram Speculative (0 model nháp, 0 VRAM phụ)
-.\engine\target\release\engine.exe generate --model models\qwen3-0.6b-q4_k_m.gguf `
+.\target\release\acme-engine.exe generate --model models\qwen3-0.6b-q4_k_m.gguf `
   --device gpu --gpu-backend vulkan --gpu-offload all --kv-type q8 `
   --draft-ngram 3 --draft-tokens 8 --draft-adaptive --temperature 0 --max-new-tokens 128 --prompt "..."
 ```
 
 ### 6.14 `v0.9.1`–`v0.9.2` — EAGLE-3 1-Layer Sidecar & Vulkan GPU Draft (`--eagle3`, chuẩn `LlamaForCausalLMEagle3` / `MMEG` v1)
 
-- **Kiến trúc:** Tương thích trực tiếp `LlamaForCausalLMEagle3` (SGLang / SpecForge). Trích 3 tầng `post_ffn` (`[1, L//2-1, L-4]`) trực tiếp trên CPU và Native Vulkan (`VkEagleTapBuffers`, `0` sửa shader, `0` alloc decode thường); trên Vulkan GPU (`v0.9.2`), **`VkEagleDraft`** chạy toàn bộ 1 tầng nháp + `lm_head` + `argmax_topk` ngay trên GPU (`0` sửa `.spv`, mặc định `Q8_0`, đặt `MM_EAGLE3_GPU_QUANT=q4` nếu muốn tiết kiệm VRAM), kết hợp **GPU Verify Batch Argmax** (`B × 8 B` thay vì `~5.5 MB`) và **Auto-Bypass (`K=0`)** khi tỷ lệ chấp nhận thấp kéo dài.
-- **Convert checkpoint HuggingFace có sẵn (khuyên dùng):** `engine/tools/eagle3/convert_hf_eagle3.py --src GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge --out qwen3-0.6b-specforge.eagle3` (`106.64 MB`, `tap=[1, 13, 24]`, `V_d=32000/151936`, pure Python + NumPy).
-- **Huấn luyện offline (Colab GPU / CPU):** `engine/tools/eagle3/train_eagle3.py --hf-model Qwen/Qwen3-0.6B --out qwen3.eagle3 --device cuda --bf16 --hf-dataset Aeala/ShareGPT_Vicuna_unfiltered --max-samples 20000 --batch-size 4 --save-every 500`.
-- **Đo thực tế `v0.9.2` (`AMD Radeon 780M`, `GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge`, `kv=q8`, `128 tok`, `temp=0`):**
-  - Chi phí mỗi từ nháp tụt từ **`~10.3 ms` (CPU `v0.9.1`) → `~1.63 ms` (Vulkan GPU `v0.9.2`, nhanh hơn `6.3×`)**.
-  - `Qwen3-0.6B Q4_K_M`: `"The capital of France is"` `81.72 →` **`103.42 tok/s`** (`adaptive K=8`, `accept 67.6%`, **`+28.1%` vs `llama.cpp 80.76`**); ChatML `<think>` tăng từ `50.22` (`v0.9.1`) → **`69.05 tok/s`** nhờ Auto-Bypass.
-  - `Qwen3-0.6B F16`: `"The capital of France is"` `26.32 →` **`77.40 tok/s`** (`2.94×`, `accept 55.3%`, `K=8`); `"AI 1950s"` `26.28 →` **`50.19 tok/s`** (`1.91×`); `"def fibonacci(n):"` `26.39 →` **`34.82 tok/s`** (`1.32×`).
+Tương thích trực tiếp `LlamaForCausalLMEagle3` (SGLang / SpecForge). Trích 3 tầng `post_ffn` (`[1, L//2-1, L-4]`) trực tiếp trên CPU và Native Vulkan (`VkEagleTapBuffers`, `0` sửa shader, `0` alloc decode thường); **`VkEagleDraft`** chạy toàn bộ 1 tầng nháp + `lm_head` + `argmax_topk` ngay trên GPU (`Q8_0` mặc định, đặt `MM_EAGLE3_GPU_QUANT=q4` nếu muốn tiết kiệm VRAM), kết hợp **GPU Verify Batch Argmax** (`B × 8 B`) và **Auto-Bypass (`K=0`)**, kéo chi phí mỗi từ nháp từ **`~10.3 ms` (CPU) → `~1.63 ms` (GPU, nhanh hơn `6.3×`)**:
+
+| Model / Kịch bản (`kv=q8`, `128 tok`, `temp=0`) | Baseline (`tok/s`) | EAGLE-3 GPU (`tok/s`) | Accept / Cấu hình | Tăng tốc / Ghi chú |
+|---|---:|---:|---|---|
+| `Qwen3-0.6B Q4_K_M` — `"The capital of France is"` | `81.72` | **`103.42`** | `67.6%` / adaptive `K=8` | **`1.27×`** (`+28.1%` vs `llama.cpp 80.76`) |
+| `Qwen3-0.6B Q4_K_M` — ChatML `<think>` BST | `81.17` | **`69.05`** | `15.6%` (bypass) | Tăng từ `50.22` (`v0.9.1`) |
+| `Qwen3-0.6B F16` — `"The capital of France is"` | `26.32` | **`77.40`** | `55.3%` / `K=8` | **`2.94×`** |
+| `Qwen3-0.6B F16` — `"AI 1950s"` | `26.28` | **`50.19`** | `52.1%` / `K=4` | **`1.91×`** |
+| `Qwen3-0.6B F16` — `"def fibonacci(n):"` | `26.39` | **`34.82`** | `26.3%` / `K=4` | **`1.32×`** |
+
+- **Convert checkpoint HuggingFace:** `python tools/eagle3/convert_hf_eagle3.py --src GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge --out qwen3-0.6b-specforge.eagle3` (`106.64 MB`, `tap=[1, 13, 24]`, `V_d=32000/151936`, pure Python + NumPy).
+- **Huấn luyện offline (Colab GPU / CPU):** `python tools/eagle3/train_eagle3.py --hf-model Qwen/Qwen3-0.6B --out qwen3.eagle3 --device cuda --bf16 --hf-dataset Aeala/ShareGPT_Vicuna_unfiltered --max-samples 20000 --batch-size 4 --save-every 500`.
 
 ```powershell
 # Convert & chạy EAGLE-3 sidecar SpecForge MMEG v1 trên Vulkan GPU (mặc định Q8_0; đặt MM_EAGLE3_GPU_QUANT=q4 nếu cần Q4_0)
-python engine\tools\eagle3\convert_hf_eagle3.py --src GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge --out qwen3-0.6b-specforge.eagle3
-.\engine\target\release\engine.exe generate --model models\qwen3-0.6b-q4_k_m.gguf `
+python tools\eagle3\convert_hf_eagle3.py --src GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge --out qwen3-0.6b-specforge.eagle3
+.\target\release\acme-engine.exe generate --model models\qwen3-0.6b-q4_k_m.gguf `
   --eagle3 qwen3-0.6b-specforge.eagle3 --draft-tokens 4 --draft-adaptive `
   --device gpu --gpu-backend vulkan --gpu-offload all --kv-type q8 --temperature 0 --repeat-penalty 1.0 --max-new-tokens 128 --prompt "..."
 ```
 
 ### 6.15 `v0.9.3` — Small-Batch `dp4a` Verify (`mmq_small_*_dp4a`, `B = 2..=9`)
 
-- **Kiến trúc:** Bổ sung 4 shader `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, Wave32 `2`-row/subgroup, `8` rows/WG, `0` shared memory, `18` thanh ghi vô hướng phẳng `0` spill, hỗ trợ `MUL_MAT_ADD`) nâng tổng số shader Native Vulkan lên **56 SPIR-V** (0 sửa 52 `.spv` cũ). Áp dụng tự động cho `2 <= batch <= 9` (`QKV`, `attn_out`, `gate_up`, `ffn_down`, `lm_head`).
-- **Đo thực tế (`AMD Radeon 780M`, `Qwen3-0.6B Q4_K_M`, `kv=q8`, `128 tok`, `temp=0`):**
-  - `bench` `512/128` baseline: `2448.9 / 79.1 tok/s` (không hồi quy; prefill ngắn `5 tok` giảm **`47.9 → 18.2 ms`**, `2.63×`).
-  - `bench` `--draft-ngram 3 -k 8 --draft-adaptive`: `220.7 →` **`320.7 tok/s`** (`+45.3%`, **`4.05×` baseline**, **`4.02×` `llama.cpp`**).
-  - W1 Verbatim Repeat (`ngram=3`, `100%` accept): `247.03 →` **`266.05 tok/s`** (`3.12×`).
-  - EAGLE-3 GPU (`Q8_0`, `K=4`): `"The capital of France is"` `98.76 →` **`131.10 tok/s`** (`1.53×`, **`+62.3%` vs `llama.cpp`**); `"AI 1950s"` `70.59 →` **`120.37 tok/s`** (`1.40×`); `"def fibonacci(n):"` `57.43 →` **`87.92 tok/s`** (`1.04×`); ChatML `<think>` (`adaptive`) `69.05 →` **`78.03 tok/s`**.
+Bổ sung 4 shader `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, Wave32 `2`-row/subgroup, `8` rows/WG, `0` shared memory, `18` thanh ghi vô hướng phẳng `0` spill, hỗ trợ `MUL_MAT_ADD`) nâng tổng số shader Native Vulkan lên **`56` SPIR-V** (`0` sửa 52 `.spv` cũ). Áp dụng tự động cho `2 <= batch <= 9` (`QKV`, `attn_out`, `gate_up`, `ffn_down`, `lm_head`; prefill ngắn `5 tok` giảm **`47.9 → 18.2 ms`**, `2.63×`):
+
+| Kịch bản đo (`Qwen3-0.6B Q4_K_M`, `kv=q8`, `128 tok`, `temp=0`) | Trước (`v0.9.0`/`v0.9.2`) | `v0.9.3` (`tok/s`) | Tăng tốc / Ghi chú |
+|---|---:|---:|---|
+| `bench` `512/128` baseline | `2448.9 / 79.4` | **`2448.9 / 79.1`** | Không hồi quy |
+| `bench` `--draft-ngram 3 -k 8 --draft-adaptive` | `220.7` | **`320.7`** | `+45.3%`, **`4.05×` baseline**, **`4.02×` `llama.cpp`** |
+| W1 Verbatim Repeat (`ngram=3`, `100%` accept) | `247.03` | **`266.05`** | **`3.12×` baseline** |
+| EAGLE-3 GPU (`Q8_0`, `K=4`) — `"The capital of France is"` | `98.76` | **`131.10`** | **`1.53×` baseline**, **`+62.3%` vs `llama.cpp`** |
+| EAGLE-3 GPU (`Q8_0`, `K=4`) — `"AI 1950s"` | `70.59` | **`120.37`** | **`1.40×` baseline** |
+| EAGLE-3 GPU (`Q8_0`, `K=4`) — `"def fibonacci(n):"` | `57.43` | **`87.92`** | **`1.04×` baseline** |
+| EAGLE-3 GPU (`Q8_0`, adaptive) — ChatML `<think>` | `69.05` | **`78.03`** | `+55.4%` vs `v0.9.1` |
+
+### 6.16 Native CUDA (`v0.10.0`–`v0.10.4` vs. `llama.cpp`, Google Colab NVIDIA Tesla T4)
+
+Model: `Qwen3-0.6B-Q4_K_M.gguf` (đơn vị: `tok/s`, `pp / tg`). Số đo chi tiết từng bản xem tại [`changelog.vi.md`](changelog.vi.md).
+
+| Phiên bản | `kv=q8 pp512/tg128` | `kv=f16 pp512/tg128` | `kv=q8 pp2048/tg128` | `ngram K=4 / K=8` | `KVBits r=64 pp2048` | `cuda_parity` |
+|---|---:|---:|---:|---:|---:|---:|
+| `v0.10.0` (`ac96d85`) | `721.0 / 50.8` | `1,271.6 / 63.3` | `340.4 / 27.0` | `44.9` / — | `893.0 / 58.3` | `5/5` (`1.56s`) |
+| `v0.10.1` (`d2d1ce1`) | `3,149.7 / 225.1` *(No-Graphs)* | `3,166.5 / 227.7` | `2,058.8 / 171.8` | `244.4` / — | — | `5/5` (`1.65s`) |
+| `v0.10.2` (`7cb0712`) | `8,805.9 / 219.7` *(No-Graphs)* | `8,841.6 / 222.5` | `3,370.9 / 186.1` | `396.7` / — | `1,607.3 / 121.1` | `5/5` (`1.51s`) |
+| `v0.10.3` (`2e1b207`) | **`11,737.5 / 234.4`** *(`cuBLASLt`)* | **`12,138.5 / 235.7`** | `6,376.0 / 203.7` | `391.8` / `438.9` | `1,655.2 / 123.2` | `5/6` |
+| **`v0.10.4`** (`76d72a0`) | `8,944.2 / 258.5` *(No-Graphs)* · `8,942.7 /` **`259.1`** *(`cuBLASLt`)* | `9,220.7 /` **`260.7`** | **`6,658.8 / 227.8`** | **`409.3`** / **`463.7`** | **`1,691.6 / 129.3`** | **`6/6` (`2.45s`)** |
+| **`llama.cpp` CUDA** *(phiên `v0.10.4`)* | `10,274.7 / 285.4` | `10,942.8 / 287.9` | `9,085.1 / 284.7` | — | — | — |
+
+> Lưu ý: `llama-bench` đo `tg128` tại KV cache rỗng (`-d 0`), còn `acme-engine bench` giải mã tại độ sâu KV `512`/`2048`.
+
+```bash
+# Build & chạy thử trên máy NVIDIA sm_75+ (hoặc mở notebooks/acme_engine_cuda_colab.ipynb trên Colab)
+./scripts/build_cuda.sh
+./target/release/acme-engine bench --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend cuda --kv-type q8 --n-prompt 512 --tokens 128
+```

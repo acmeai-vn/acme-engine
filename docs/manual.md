@@ -2,22 +2,22 @@
   <a href="manual.md">English</a> | <a href="manual.vi.md">Tiếng Việt</a>
 </p>
 
-# Technical & Operations Manual — ACME Engine (`acme-engine v0.9.3`)
+# Technical & Operations Manual — ACME Engine
 
 | Field | Value |
 |---|---|
-| Crate / Version | `acme-engine` **`0.10.0`** ([`Cargo.toml`](../Cargo.toml)), **`AGPL-3.0-only`** |
+| Product / Binary | **ACME Engine** (`acme-engine`, [`Cargo.toml`](../Cargo.toml)), **`AGPL-3.0-only`** |
 | Minimum Toolchain | Rust **`1.89`** (`rust-version = "1.89"`, pinned in [`rust-toolchain.toml`](../rust-toolchain.toml)) |
-| Component Specs (VI) | [`B-v0`](specs/B-v0-spec.md) · [`B-v1`](specs/B-v1-spec.md) · [`B-v2`](specs/B-v2-spec.md) · [`B-v3`](specs/B-v3-spec.md) · [`B-v4`](specs/B-v4-spec.md) · [`B-v5`](specs/B-v5-spec.md) · [`B-v6`](specs/B-v6-spec.md) · [`B-v7`](specs/B-v7-spec.md) · [`B-ilp-quant`](specs/B-ilp-quant-spec.md) |
+| Component Specs (archive, VI) | [`B-v0`](specs/B-v0-spec.md) · [`B-v1`](specs/B-v1-spec.md) · [`B-v2`](specs/B-v2-spec.md) · [`B-v3`](specs/B-v3-spec.md) · [`B-v4`](specs/B-v4-spec.md) · [`B-v5`](specs/B-v5-spec.md) · [`B-v6`](specs/B-v6-spec.md) · [`B-v7`](specs/B-v7-spec.md) · [`B-ilp-quant`](specs/B-ilp-quant-spec.md) |
 | Architecture & History | [`architecture.md`](architecture.md) · [`changelog.md`](changelog.md) · [`CODING_STANDARDS.md`](../CODING_STANDARDS.md) |
 
-This manual summarizes **official support scope and out-of-scope limits as of `v0.9.3`**, **context & KV cache sizing rules**, **all source-level constants & exit codes**, **CLI/HTTP OpenAI API contracts**, **tuning guidance**, and **head-to-head benchmarks against `llama.cpp b13141`**.
+This manual summarizes **official support scope and out-of-scope limits**, **context & KV cache sizing rules**, **all source-level constants & exit codes**, **CLI/HTTP OpenAI API contracts**, **tuning guidance**, and **head-to-head benchmarks against `llama.cpp`**.
 
 ---
 
 ## Table of Contents
 
-1. [Official Support Scope & Non-Goals (`v0.9.3`)](#1-official-support-scope--non-goals-v093)
+1. [Official Support Scope & Non-Goals](#1-official-support-scope--non-goals)
 2. [Context Length, KV Cache & Memory Estimation](#2-context-length-kv-cache--memory-estimation)
 3. [Reference Table of Constants, CLI Flags & Exit Codes](#3-reference-table-of-constants-cli-flags--exit-codes)
 4. [End-to-End Pipeline & HTTP/OpenAI API Contract](#4-end-to-end-pipeline--httpopenai-api-contract)
@@ -26,15 +26,15 @@ This manual summarizes **official support scope and out-of-scope limits as of `v
 
 ---
 
-## 1. Official Support Scope & Non-Goals (`v0.9.3`)
+## 1. Official Support Scope & Non-Goals
 
-| Area | Supported in `v0.9.3` | Out of Scope / Known Limits (`v0.9.3`) | Source / Spec |
+| Area | Supported | Out of Scope / Known Limits | Source / Spec |
 |---|---|---|---|
 | **Model Architectures** | Decoder-only dense Transformer (Pre-RMSNorm, Half-Split & Interleaved RoPE, optional QK-norm, GQA/MQA/MHA, SwiGLU MLP, tied or separate embeddings). Verified on `Qwen3`, `MiniMind-3`, `Part A 78M`, `LLaMA`-style | **No MoE**, Encoder-Decoder, Vision/Multimodal, or `attention.value_length != attention.key_length` (returns `AppError::Unsupported`) | `v0 §2`, `v2 §2`; [`config.rs`](../src/model/config.rs#L50-L56) |
 | **GGUF & Quantization** | Zero-copy `mmap` GGUF `v2`/`v3`; **`F32`, `F16`, `Q8_0`, `Q4_0`, `Q5_0`, `IQ4_NL`, `Q4_K`, `Q4_K_M`, `Q6_K`** + **two-constraint True-Fisher ILP (`--plan`, `profile-kernels`, `recalibrate_latency.py`, `acme-engine ppl`)** + offline `AquaPIC` compensation. Automatic fallback when `in_dim % 256 != 0`: `Q6_K → Q8_0`, `Q4_K → Q4_0` | **No `Q2_K`, `Q3_K`, `Q5_K`, `IQ1..IQ3`** (`AppError::UnsupportedTensorType`). `--llamacpp-layout` switches RoPE to interleaved `(2i, 2i+1)` only; it does **not** automatically un-permute `Wq`/`Wk` for every external `llama.cpp` GGUF | [`B-ilp-quant`](specs/B-ilp-quant-spec.md); [`quantize.rs`](../src/quantize.rs), [`gguf/types.rs`](../src/gguf/types.rs) |
 | **Tokenizer & Chat Templates** | GPT-2 byte-level BPE (`tokenizer.ggml.model = "gpt2"`, 256 byte tokens, `<= 10,000` cached pieces); built-in `chatml`, `chatml-think`, `none`, and `<tool_call>` / `<tool_response>` for `Role::Tool` | **No SentencePiece / Unigram / BPE-dropout**. **No full Jinja2 template engine** | [`bpe.rs`](../src/tokenizer/bpe.rs), [`template.rs`](../src/tokenizer/template.rs) |
 | **KV Cache & Context** | `f32`, `f16`, **`q8` sub-group `Q8_G`** (`G=32` for `head_dim=128/96`, `G=16` for `head_dim=80`), and **`--kvbits <path.kvbits>`** (`MMKV` v1 **Absorbed Latent Attention** on `int4` group-32, CPU + Native Vulkan Split-K `dp4a`); `strict` or `shift` (`--sink-tokens`); GPU Split-K Flash-Decoding; `KvCache::truncate` (CPU + GPU) | **No vLLM-style 16-token PagedAttention**; `wgpu` backend does not yet support `KVBits`. In `serve`, any slot that triggers `shift` (`shift_count > 0`) clears its own Prefix Cache | [`kv_cache.rs`](../src/kv_cache.rs), [`kvbits.rs`](../src/kvbits.rs), [`scheduler.rs`](../src/server/scheduler.rs) |
-| **GPU Backends** | Three optional GPU backends (`--gpu-backend <auto\|cuda\|vulkan\|wgpu>`): **`--features gpu-cuda`** (**v0.10.0**, `0` extra crates, `sm_75+`, `6` `.cu` modules / **`54` kernels**: Split-K Flash-Decoding `ACME_CUDA_SPLITK=0\|1`, fused WMMA Tensor Core MMQ prefill `ACME_CUDA_PREFILL_MODE=mmq\|cublas`, `KVBits` Split-K `dp4a`, CUDA Graphs `ACME_CUDA_GRAPHS=0\|1`, `CudaEagleDraft`, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)), **`--features gpu-vulkan`** (Native Vulkan 1.3 via dynamically loaded `ash =0.38.0`, **0 proc-macros, 0 C-SDK**, **56 GLSL→SPIR-V shaders**: `coopmat_128` `128×64` `BK=64`, 4 `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` `B_TILE=9`, Wave32 `16`-row/WG `dp4a`, `Q6_K` `105×uvec4` zero-pad, `embed_tokens`, fused `qk_norm_rope + kv_append`, Split-K Flash-Decoding, 4 `KVBits` Split-K `dp4a` shaders, GPU masked `argmax_topk_pass1`, `VkVerifyBuffers` 1-submit, `VkEagleDraft`, `NumericBridge` trace), and **`--features gpu-wgpu`** (**35 `WGSL` shaders** for DX12 / Metal / WebGPU). Default **Hybrid**, optional Full-GPU (`--gpu-offload all`) | **No ROCm / Multi-GPU / Tensor Parallelism / distributed multi-node / SSD layer streaming**. CUDA `KVBits` requires `--kv-mode strict` | [`gpu/`](../src/gpu/), [`gpu_vk/`](../src/gpu_vk/), [`gpu_cuda/`](../src/gpu_cuda/) |
+| **GPU Backends** | Three optional GPU backends (`--gpu-backend <auto\|cuda\|vulkan\|wgpu>`): **`--features gpu-cuda`** (`0` extra crates, `sm_75+`, `6` `.cu` modules / **`55` kernels**: Split-K-16 Flash-Decoding `ACME_CUDA_SPLITK=0\|1`, Reg-WMMA FA2 & fused WMMA MMQ prefill `ACME_CUDA_PREFILL_MODE=auto\|mmq\|cublas`, `KVBits` Split-K `dp4a`, CUDA Graphs `ACME_CUDA_GRAPHS=0\|1`, `CudaEagleDraft`, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)), **`--features gpu-vulkan`** (Native Vulkan 1.3 via dynamically loaded `ash =0.38.0`, **0 proc-macros, 0 C-SDK**, **56 GLSL→SPIR-V shaders**: `coopmat_128` `128×64` `BK=64`, 4 `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` `B_TILE=9`, Wave32 `16`-row/WG `dp4a`, `Q6_K` `105×uvec4` zero-pad, `embed_tokens`, fused `qk_norm_rope + kv_append`, Split-K Flash-Decoding, 4 `KVBits` Split-K `dp4a` shaders, GPU masked `argmax_topk_pass1`, `VkVerifyBuffers` 1-submit, `VkEagleDraft`, `NumericBridge` trace), and **`--features gpu-wgpu`** (**35 `WGSL` shaders** for DX12 / Metal / WebGPU). Default **Hybrid**, optional Full-GPU (`--gpu-offload all`) | **No ROCm / Multi-GPU / Tensor Parallelism / distributed multi-node / SSD layer streaming**. CUDA `KVBits` requires `--kv-mode strict` | [`gpu/`](../src/gpu/), [`gpu_vk/`](../src/gpu_vk/), [`gpu_cuda/`](../src/gpu_cuda/) |
 | **Weight Adapters** | Base weights inside GGUF | **No dynamic per-request LoRA adapter hot-swapping** | `v4 §2` |
 | **HTTP Server & Networking** | Pure `std::net` HTTP/1.1 (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, `GET /metrics`), chunked SSE, constant-time Bearer auth, CORS, `Content-Length` bodies | **No built-in HTTP/2, gRPC, or TLS/HTTPS** (terminate TLS with Nginx / Caddy). Uses `Connection: close` (no keep-alive) and does not accept chunked request bodies | [`http.rs`](../src/server/http.rs), [`routes.rs`](../src/server/routes.rs) |
 | **Grammar & Speculative** | **XGrammar** adaptive mask cache + JSON Schema (`type`, `properties`, `required`, `additionalProperties`, `enum`, `const`, `items`, `minItems`/`maxItems`, `anyOf`/`oneOf`, `$defs`/`$ref`, `minLength`/`maxLength`, `minimum`), GBNF, `VocabTrie`, triggered `<tool_call>`; **Speculative v2 + GPU EAGLE-3** lossless (`--draft-model`, `--draft-ngram <2..=6>`, or `--eagle3 <path.eagle3>`, `1..=8`, adaptive `K`, Auto-Bypass `K=0`, Vulkan 1-submit batched verify + `mmq_small_dp4a`) | JSON Schema lacks `pattern` regex and `maximum` (`minimum` checks `< 0` / `<= 0` only); `minLength`/`maxLength` clamped at `32`, `minItems`/`maxItems` at `16`; GBNF `[^...]` does not exclude multi-byte Unicode `> 0x7F`; `--draft-model` requires matching `vocab_hash`; only one of `--draft-model`/`--draft-ngram`/`--eagle3` may be active; `serve` runs speculative per slot; `chat` CLI does not yet wire speculative flags; no tree-attention verify yet | [`schema.rs`](../src/grammar/schema.rs), [`gbnf.rs`](../src/grammar/gbnf.rs), [`main.rs`](../src/main.rs) |
@@ -246,9 +246,9 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | `Qwen3-0.6B` (`v5 Q8_G`, `G=32`) | `Q4_K_M + KV q8` | 6.26% | `0.969212` | **`77.78%`** | Matches `KV f32` Top-1 (`> 74%`) |
 | `Qwen3-0.6B` (legacy `v2` per-head) | `Q4_K_M + KV q8` | 1.84% | `0.942437` | `66.09%` | Replaced by `Q8_G` in `v5` |
 
-### 5.3 Roadmap (`v0.10.0+`)
+### 5.3 Roadmap
 
-1. **Native CUDA `sm_75+` (`v0.10.0` — implemented):** zero-dependency `gpu-cuda = []` modeled on [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs) (`build.rs` multi-arch `.fatbin` + PTX, `ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`, direct `libcuda` + `libcublasLt` FFI inside [`src/gpu_cuda/`](../src/gpu_cuda/), 5 `.cu` modules under [`cuda/`](../cuda/), **`CUDA Graphs`**, `scripts/build_cuda.sh`). Local AMD host verified check-only; run `./scripts/build_cuda.sh` on NVIDIA hardware for `.fatbin` compilation & parity.
+1. **Native CUDA `sm_75+` (active):** zero-dependency `gpu-cuda = []` modeled on [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs) (`build.rs` multi-arch `.fatbin` + PTX, `ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`, direct `libcuda` + `libcublasLt` FFI inside [`src/gpu_cuda/`](../src/gpu_cuda/), 6 `.cu` modules / `55` kernels under [`cuda/`](../cuda/), **`CUDA Graphs`**, `scripts/build_cuda.sh`, `6/6` `cuda_parity` PASS on Colab T4). Next steps: precomputed `rope_inv_freq` table, fused `rmsnorm_f16`/`swiglu_f16`, and 4-row/warp `Q6_K` `lm_head`.
 2. **PagedAttention (16-token KV blocks) & shared Prefix Cache:** lift fixed `slot_ctx = total_ctx / parallel` partitioning.
 3. **Server & Speculative enhancements:** worker thread pool for HTTP accept, `Transfer-Encoding: chunked`, batched speculative verify inside Continuous Batching, `--draft-*`/`--eagle3` wired into `chat` CLI.
 4. **Ecosystem expansion (as needed):** Multi-GPU, MoE architectures, SentencePiece, full Jinja2, expanded JSON Schema (`pattern`, `maximum`), and dynamic LoRA.
@@ -414,10 +414,15 @@ Same-byte GGUF payloads (`qwen3-0.6b-q4_k_m.gguf` padded `tokens.len()` to `151,
 
 ### 6.14 `v0.9.1`–`v0.9.2` — EAGLE-3 1-Layer Sidecar & Vulkan GPU Draft (`--eagle3`)
 
-- Matches `LlamaForCausalLMEagle3` (`MMEG` v1) directly. Taps 3 `post_ffn` layers (`[1, L//2-1, L-4]`) via lazy `VkEagleTapBuffers` (`0` shader edits). **`VkEagleDraft`** executes the full draft layer + `lm_head` + `argmax_topk` on Vulkan GPU (`Q8_0` default, or `MM_EAGLE3_GPU_QUANT=q4`), combined with **GPU Verify Batch Argmax** (`B × 8 B`) and **Auto-Bypass (`K=0`)**.
-- Draft cost dropped **`~10.3 ms` (CPU `v0.9.1`) → `~1.63 ms` (Vulkan GPU `v0.9.2`, `6.3×` faster)**:
-  - `Qwen3-0.6B Q4_K_M`: `"The capital of France is"` `81.72 →` **`103.42 tok/s`** (`adaptive K=8`, `67.6%` accept, **`+28.1%` vs `llama.cpp 80.76`**); ChatML `<think>` `50.22 →` **`69.05 tok/s`**.
-  - `Qwen3-0.6B F16`: `"The capital of France is"` `26.32 →` **`77.40 tok/s`** (`2.94×`); `"AI 1950s"` `26.28 →` **`50.19 tok/s`** (`1.91×`); `"def fibonacci(n):"` `26.39 →` **`34.82 tok/s`** (`1.32×`).
+Matches `LlamaForCausalLMEagle3` (`MMEG` v1) directly. Taps 3 `post_ffn` layers (`[1, L//2-1, L-4]`) via lazy `VkEagleTapBuffers` (`0` shader edits). **`VkEagleDraft`** executes the full draft layer + `lm_head` + `argmax_topk` on Vulkan GPU (`Q8_0` default, or `MM_EAGLE3_GPU_QUANT=q4`), combined with **GPU Verify Batch Argmax** (`B × 8 B`) and **Auto-Bypass (`K=0`)**, cutting draft latency from **`~10.3 ms` (CPU) → `~1.63 ms` (GPU, `6.3×` faster)**:
+
+| Model / Prompt (`kv=q8`, `128 tok`, `temp=0`) | Baseline (`tok/s`) | EAGLE-3 GPU (`tok/s`) | Accept / Config | Speedup / Notes |
+|---|---:|---:|---|---|
+| `Qwen3-0.6B Q4_K_M` — `"The capital of France is"` | `81.72` | **`103.42`** | `67.6%` / adaptive `K=8` | **`1.27×`** (`+28.1%` vs `llama.cpp 80.76`) |
+| `Qwen3-0.6B Q4_K_M` — ChatML `<think>` BST | `81.17` | **`69.05`** | `15.6%` (bypass) | Up from `50.22` (`v0.9.1`) |
+| `Qwen3-0.6B F16` — `"The capital of France is"` | `26.32` | **`77.40`** | `55.3%` / `K=8` | **`2.94×`** |
+| `Qwen3-0.6B F16` — `"AI 1950s"` | `26.28` | **`50.19`** | `52.1%` / `K=4` | **`1.91×`** |
+| `Qwen3-0.6B F16` — `"def fibonacci(n):"` | `26.39` | **`34.82`** | `26.3%` / `K=4` | **`1.32×`** |
 
 ```powershell
 # Convert HuggingFace SpecForge checkpoint & run GPU EAGLE-3 on Vulkan
@@ -429,9 +434,35 @@ python tools\eagle3\convert_hf_eagle3.py --src GavinLucky/SGLang-EAGLE3-Qwen3-0.
 
 ### 6.15 `v0.9.3` — Small-Batch `dp4a` Verify (`mmq_small_*_dp4a`, `B = 2..=9`)
 
-- Adds 4 shaders (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, Wave32 `2`-row/subgroup, `8` rows/WG, `0` shared memory, `18` flat scalar registers, `0` spill, `MUL_MAT_ADD`), bringing Native Vulkan to **`56` SPIR-V shaders** (`0` edits to existing `.spv`). Automatically routes `2 <= batch <= 9` across `QKV`, `attn_out`, `gate_up`, `ffn_down`, and `lm_head`.
-- **Verified results (`AMD Radeon 780M`, `Qwen3-0.6B Q4_K_M`, `kv=q8`, `128 tok`, `temp=0`):**
-  - `bench` `512/128` baseline: **`2448.9 / 79.1 tok/s`** (no regression; 5-token prefill **`47.9 → 18.2 ms`**, `2.63×`).
-  - `bench` `--draft-ngram 3 -k 8 --draft-adaptive`: `220.7 →` **`320.7 tok/s`** (`+45.3%`, **`4.05×` baseline**, **`4.02×` `llama.cpp`**).
-  - W1 Verbatim Repeat (`ngram=3`, `100%` accept): `247.03 →` **`266.05 tok/s`** (`3.12×`).
-  - EAGLE-3 GPU (`Q8_0`, `K=4`): `"The capital of France is"` `98.76 →` **`131.10 tok/s`** (`1.53×`, **`+62.3%` vs `llama.cpp`**); `"AI 1950s"` `70.59 →` **`120.37 tok/s`** (`1.40×`); `"def fibonacci(n):"` `57.43 →` **`87.92 tok/s`** (`1.04×`); ChatML `<think>` (`adaptive`) `69.05 →` **`78.03 tok/s`**.
+Adds 4 shaders (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, Wave32 `2`-row/subgroup, `8` rows/WG, `0` shared memory, `18` flat scalar registers, `0` spill, `MUL_MAT_ADD`), bringing Native Vulkan to **`56` SPIR-V shaders** (`0` edits to existing `.spv`). Automatically routes `2 <= batch <= 9` across `QKV`, `attn_out`, `gate_up`, `ffn_down`, and `lm_head` (5-token prefill drops **`47.9 → 18.2 ms`**, `2.63×`):
+
+| Workload (`Qwen3-0.6B Q4_K_M`, `kv=q8`, `128 tok`, `temp=0`) | Prior (`v0.9.0`/`v0.9.2`) | `v0.9.3` (`tok/s`) | Speedup / Notes |
+|---|---:|---:|---|
+| `bench` `512/128` baseline | `2448.9 / 79.4` | **`2448.9 / 79.1`** | No regression |
+| `bench` `--draft-ngram 3 -k 8 --draft-adaptive` | `220.7` | **`320.7`** | `+45.3%`, **`4.05×` baseline**, **`4.02×` `llama.cpp`** |
+| W1 Verbatim Repeat (`ngram=3`, `100%` accept) | `247.03` | **`266.05`** | **`3.12×` baseline** |
+| EAGLE-3 GPU (`Q8_0`, `K=4`) — `"The capital of France is"` | `98.76` | **`131.10`** | **`1.53×` baseline**, **`+62.3%` vs `llama.cpp`** |
+| EAGLE-3 GPU (`Q8_0`, `K=4`) — `"AI 1950s"` | `70.59` | **`120.37`** | **`1.40×` baseline** |
+| EAGLE-3 GPU (`Q8_0`, `K=4`) — `"def fibonacci(n):"` | `57.43` | **`87.92`** | **`1.04×` baseline** |
+| EAGLE-3 GPU (`Q8_0`, adaptive) — ChatML `<think>` | `69.05` | **`78.03`** | `+55.4%` vs `v0.9.1` |
+
+### 6.16 Native CUDA (`v0.10.0`–`v0.10.4` vs. `llama.cpp`, Google Colab NVIDIA Tesla T4)
+
+Model: `Qwen3-0.6B-Q4_K_M.gguf` (units: `tok/s`, `pp / tg`). Full per-release breakdowns live in [`changelog.md`](changelog.md).
+
+| Version | `kv=q8 pp512/tg128` | `kv=f16 pp512/tg128` | `kv=q8 pp2048/tg128` | `ngram K=4 / K=8` | `KVBits r=64 pp2048` | `cuda_parity` |
+|---|---:|---:|---:|---:|---:|---:|
+| `v0.10.0` (`ac96d85`) | `721.0 / 50.8` | `1,271.6 / 63.3` | `340.4 / 27.0` | `44.9` / — | `893.0 / 58.3` | `5/5` (`1.56s`) |
+| `v0.10.1` (`d2d1ce1`) | `3,149.7 / 225.1` *(No-Graphs)* | `3,166.5 / 227.7` | `2,058.8 / 171.8` | `244.4` / — | — | `5/5` (`1.65s`) |
+| `v0.10.2` (`7cb0712`) | `8,805.9 / 219.7` *(No-Graphs)* | `8,841.6 / 222.5` | `3,370.9 / 186.1` | `396.7` / — | `1,607.3 / 121.1` | `5/5` (`1.51s`) |
+| `v0.10.3` (`2e1b207`) | **`11,737.5 / 234.4`** *(`cuBLASLt`)* | **`12,138.5 / 235.7`** | `6,376.0 / 203.7` | `391.8` / `438.9` | `1,655.2 / 123.2` | `5/6` |
+| **`v0.10.4`** (`76d72a0`) | `8,944.2 / 258.5` *(No-Graphs)* · `8,942.7 /` **`259.1`** *(`cuBLASLt`)* | `9,220.7 /` **`260.7`** | **`6,658.8 / 227.8`** | **`409.3`** / **`463.7`** | **`1,691.6 / 129.3`** | **`6/6` (`2.45s`)** |
+| **`llama.cpp` CUDA** *(`v0.10.4` session)* | `10,274.7 / 285.4` | `10,942.8 / 287.9` | `9,085.1 / 284.7` | — | — | — |
+
+> Note: `llama-bench` measures `tg128` at an empty KV cache (`-d 0`), while `acme-engine bench` decodes at full prompt KV depth (`pos=512..639` / `2048..2175`).
+
+```bash
+# Build & verify on any NVIDIA sm_75+ host (or run notebooks/acme_engine_cuda_colab.ipynb on Colab)
+./scripts/build_cuda.sh
+./target/release/acme-engine bench --model Qwen3-0.6B-Q4_K_M.gguf --gpu-backend cuda --kv-type q8 --n-prompt 512 --tokens 128
+```

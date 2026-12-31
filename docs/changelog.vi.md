@@ -2,9 +2,9 @@
   <a href="changelog.md">English</a> | <a href="changelog.vi.md">Tiếng Việt</a>
 </p>
 
-# Lịch sử phiên bản & Công nghệ — Engine B (`minimind-engine`)
+# Lịch sử phiên bản & Công nghệ — ACME Engine
 
-Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`minimind-engine`)** từ `v0.0.0` đến **`v0.10.4`**. Mỗi mốc ghi rõ:
+Tài liệu này theo dõi đầy đủ từng phiên bản của **ACME Engine (`acme-engine`)**. Mỗi mốc ghi rõ:
 1. **Công nghệ / kỹ thuật áp dụng** (kèm link tài liệu gốc & spec/code nội bộ).
 2. **Vấn đề / điểm nghẽn được khắc phục**.
 3. **Kết quả đo thực tế** (trên máy chuẩn `AMD Ryzen 7 7840HS + AMD Radeon 780M Graphics` cho CPU/`wgpu`/Vulkan và `Google Colab NVIDIA Tesla T4` cho Native CUDA `v0.10.x`, model `Qwen3-0.6B` & `MiniMind-3`).
@@ -13,7 +13,7 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`m
 
 ---
 
-## Bảng tổng quan tiến hóa (`v0` → `v0.10.4`)
+## Bảng tổng quan tiến hóa
 
 | Phiên bản | Commit / Trạng thái | `Qwen3-0.6B` `pp512 / tg128` | Cột mốc chính |
 |---|---|---:|---|
@@ -32,7 +32,7 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`m
 | **`v0.8.1`** *(Gói 1)* | đã đo & kiểm chứng | `2432.9 / 80.7` *(`Q4_K_M q8`)* · **`2346.7 / 84.8`** *(`ilp-fast+AquaPIC`)* | `Q6_K` 8-block `105×uvec4` zero-pad, `matvec` 4-row pair-interleaved, `kv=f16` zero-conv FA, `coopmat_128` `XBuf uvec4` |
 | **`v0.8.2`** *(Gói 2)* | `3a8050b` | **`KVBits r=64`**: `1753.6 / 69.5` *(`pp512`)* · `1004.8 / 62.0` *(`pp2048`)* | `KVBits` `f16x2` transposed `E/D`, Split-K + GQA + `uvec4` + `dp4a` + fused `Q8_1` (**decode nhanh `2.29×–4.46×`**) |
 | **`v0.8.3`** *(XGrammar)* | `b805a41` | **`Qwen3-0.6B` JSON Schema**: **`82.68` vs `82.29 tok/s`** *(~100% free decode)* | XGrammar adaptive mask cache (`6.083 →` **`0.014 ms/tok`**), server `GrammarCache`, Vulkan GPU masked Top-K |
-| **`v0.8.4`** *(NumericBridge)* | `6d9a1c4` | — *(khung chẩn đoán `0` overhead đường nóng)* | Trace từng tầng chéo backend + auto-bisect (`engine parity`, `tests/parity_bridge.rs`), khoanh vùng nhiễu `Q8_G` `L0` trên `Qwen3` |
+| **`v0.8.4`** *(NumericBridge)* | `6d9a1c4` | — *(khung chẩn đoán `0` overhead đường nóng)* | Trace từng tầng chéo backend + auto-bisect (`acme-engine parity`, `tests/parity_bridge.rs`), khoanh vùng nhiễu `Q8_G` `L0` trên `Qwen3` |
 | **`v0.9.0`** *(Speculative v2)* | `ec6d85a` | **`247.0 tok/s`** *(repeat `100%`)* · **`220.7 tok/s`** *(`bench`)* · **`40.8 tok/s`** *(`F16+Q4_K_M`)* | Vulkan 1-submit Batched Verify (`VkVerifyBuffers`), Prompt Lookup N-gram (`--draft-ngram`, 0 draft model), vá lỗi `flash_attn_prefill_coopmat` RDNA3 |
 | **`v0.9.1`** *(EAGLE-3 sidecar)* | `a02691b` | **`F16` + SpecForge**: **`35.8 tok/s`** *(`+30%` vs `27.5`)* · **`Q4_K_M`**: `61.3%` accept (`K=8`) | Sidecar chuẩn **`LlamaForCausalLMEagle3`** (`MMEG` v1), converter HF (`convert_hf_eagle3.py`), Colab GPU trainer (`train_eagle3.py`), 3-layer Vulkan feature tap (`0` sửa shader) |
 | **`v0.9.2`** *(EAGLE-3 GPU Draft)* | `7ab805e` | **`Q4_K_M`**: **`103.4 tok/s`** *(`+26.6%` vs `81.7`)* · **`F16`**: **`77.4 tok/s`** *(`2.94×` vs `26.3`)* | `VkEagleDraft` 1-layer GPU Vulkan (`0` sửa `.spv`, `Q8_0` mặc định, `Q4_0` qua `MM_EAGLE3_GPU_QUANT=q4`), GPU Verify Batch Argmax (`B × 8 B`), Auto-Bypass `K=0` (`draft` `10.3 → 1.63 ms/tok`, **`6.3×`**) |
@@ -43,7 +43,7 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **Engine B (`m
 | **`v0.10.3`** *(WMMA FA2 + SWAR)* | `2e1b207` | **`kv=f16`**: **`12138.5 / 235.7`** · **`kv=q8`**: **`11737.5 / 235.5`** · **`ngram K=8`**: **`438.9`** | **Thắng `llama.cpp` 4/6 hạng mục** (`pp512 q8/f16`, `tg128 q8`, `ngram 1.94×`); `pp2048`: `6376.0 / 203.7` (`+89%`), `KVBits`: `1655.2 / 123.2` |
 | **`v0.10.4`** *(Reg-WMMA + Unroll-4)* | `76d72a0` | **`kv=f16`**: **`9220.7 / 260.7`** · **`kv=q8`**: **`8944.2 / 259.1`** · **`ngram K=8`**: **`463.7`** | `6/6` `cuda_parity` PASS; decode `+10.6–11.8%` (`pp2048`: `6658.8 / 227.8`, `KVBits`: `1691.6 / 129.3`); phát hiện nút thắt `double log/exp` RoPE |
 
-### Tiến trình benchmark Native CUDA (`v0.10.0` → `v0.10.4` vs `llama.cpp`)
+### Tiến trình benchmark Native CUDA vs. `llama.cpp`
 
 Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn vị: `tok/s`, `pp / tg`).
 
@@ -82,8 +82,13 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   - `ThreadPool` cố định tự viết (`spin-then-park` tránh tốn overhead OS mutex) + `mmap` prefetch (`PrefetchVirtualMemory` / `posix_fadvise`).
 - **Khắc phục vấn đề gì:** Giải quyết tốc độ `1.4 tok/s` quá chậm và RAM lớn của bản `v0` (`F16` 1 luồng `scalar`).
 - **Kết quả đạt được:**
-  - `Qwen3-0.6B` (8T `avx2`): `F16` `31.3 / 25.1` (**~20×** `v0`), `Q8_0` `40.8 / 30.8`, **`Q4_0` `45.6 / 33.3 tok/s`** (RSS giảm còn `730 MB`).
-  - `MiniMind-3` (64M, 8T `avx2`): `Q4_0` đạt **`370.2 / 268.8 tok/s`** (RSS `63 MB`).
+
+| Model / Cấu hình (8T `avx2`) | Prefill (`tok/s`) | Decode (`tok/s`) | RSS / Ghi chú |
+|---|---:|---:|---|
+| `Qwen3-0.6B F16` | `31.3` | `25.1` | `~20×` so với `v0` |
+| `Qwen3-0.6B Q8_0` | `40.8` | `30.8` | — |
+| **`Qwen3-0.6B Q4_0`** | **`45.6`** | **`33.3`** | RSS giảm còn `730 MB` |
+| **`MiniMind-3 Q4_0`** (`64M`) | **`370.2`** | **`268.8`** | RSS `63 MB` |
 
 ---
 
@@ -96,22 +101,29 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   - [StreamingLLM Attention Sinks (`arXiv:2309.17453`)](https://arxiv.org/abs/2309.17453) cho `--kv-mode shift` + `KV f16`/`q8` xoay lại RoPE tại chỗ.
 - **Khắc phục vấn đề gì:** Nén nhỏ model hơn mà giữ chất lượng cao hơn `Q4_0`; chạy prefill nhanh theo lô (GEMM); trò chuyện dài vượt `ctx` không bị crash `ContextOverflow`; tối ưu RAM KV cache.
 - **Kết quả đạt được:**
-  - `Qwen3-0.6B Q4_K_M + KV q8` (8T `avx512`): **`167.4 / 26.4 tok/s`** (**3.67×** prefill `v1`), RSS giảm xuống **`474 MB`**.
-  - `MiniMind-3 Q4_K_M + KV q8` (8T `avx512`): **`1253.2 / 301.7 tok/s`** (RSS `54 MB`).
-  - Chất lượng lượng tử hoá `Q8_0` lệch chỉ `0.44%–1.13%` PPL; `Q4_K_M` giữ Top-1 `76.64%–80.74%`.
+
+| Model / Cấu hình (8T `avx512`) | Prefill (`tok/s`) | Decode (`tok/s`) | RSS / Ghi chú |
+|---|---:|---:|---|
+| **`Qwen3-0.6B Q4_K_M + KV q8`** | **`167.4`** | **`26.4`** | `3.67×` prefill `v1`, RSS **`474 MB`** |
+| **`MiniMind-3 Q4_K_M + KV q8`** | **`1253.2`** | **`301.7`** | RSS `54 MB` |
+| Chất lượng lượng tử hóa | — | — | `Q8_0` ΔPPL `0.44%–1.13%`; `Q4_K_M` Top-1 `76.64%–80.74%` |
 
 ---
 
 ### `v0.3.0` (`v3`) — GPU Compute đa nền tảng qua `wgpu` (`WGSL`)
 - **Spec:** [`B-v3-spec.md`](specs/B-v3-spec.md)
 - **Công nghệ / kỹ thuật áp dụng:**
-  - [WebGPU / WGSL](https://www.w3.org/TR/webgpu/) qua crate [`wgpu =24.0.5`](https://docs.rs/wgpu/24.0.5/wgpu/) (`Vulkan`/`DX12`/`Metal`, **0 `unsafe`** trong `engine/src/gpu/`).
+  - [WebGPU / WGSL](https://www.w3.org/TR/webgpu/) qua crate [`wgpu =24.0.5`](https://docs.rs/wgpu/24.0.5/wgpu/) (`Vulkan`/`DX12`/`Metal`, **0 `unsafe`** trong `src/gpu/`).
   - Kiến trúc Hybrid (`prefill` GPU + `decode` CPU) & Full-GPU (`--gpu-offload all`), chia chunk `--gpu-prefill-chunk` tránh Windows TDR (`WATCHDOG 141`).
   - `argmax` trên GPU giảm truyền `logits` lớn từ GPU về CPU.
 - **Khắc phục vấn đề gì:** Khai thác sức mạnh tính toán song song của iGPU/GPU (đặc biệt ở pha Prefill đọc prompt dài) mà vẫn giữ tương thích đa nền tảng không cần cài CUDA SDK.
 - **Kết quả đạt được:**
-  - `Qwen3-0.6B Q4_K_M + KV q8` (Radeon 780M): Hybrid **`460.4 / 24.5 tok/s`** (**2.75×** CPU `v2`); Full-GPU **`474.0 / 51.5 tok/s`** (**2.83×** prefill, **1.95×** decode CPU `v2`).
-  - `MiniMind-3` Full-GPU: **`2811.0 / 250.5 tok/s`**.
+
+| Model / Chế độ (`wgpu`, Radeon 780M) | Prefill (`tok/s`) | Decode (`tok/s`) | So với CPU `v2` |
+|---|---:|---:|---|
+| `Qwen3-0.6B Q4_K_M + KV q8` (Hybrid) | **`460.4`** | `24.5` | `2.75×` prefill |
+| **`Qwen3-0.6B Q4_K_M + KV q8` (Full-GPU)** | **`474.0`** | **`51.5`** | **`2.83×` prefill, `1.95×` decode** |
+| **`MiniMind-3` (Full-GPU)** | **`2811.0`** | **`250.5`** | — |
 
 ---
 
@@ -124,10 +136,13 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   - [Orca Continuous Batching (OSDI'22)](https://www.usenix.org/conference/osdi22/presentation/yu) & Prefix Caching tái dùng KV cache chung.
 - **Khắc phục vấn đề gì:** Đưa engine từ CLI thử nghiệm lên server phục vụ ứng dụng thật (tương thích API OpenAI), ép đầu ra JSON đúng schema, tăng tốc độ giải mã bằng draft model và phục vụ nhiều người dùng cùng lúc.
 - **Kết quả đạt được:**
-  - `VocabTrie compute_mask`: `0.012 ms/tok` (`Part A 78M`), `6.134 ms/tok` (`Qwen3-0.6B`, `vocab=151.643`).
-  - Continuous Batching 4 slot: **`250.1 tok/s`** (**1.49×** so với 1 slot `167.5 tok/s`).
-  - Prefix Caching: giảm **76.2% TTFT** (`291.1 ms → 69.2 ms`).
-  - Speculative (`Qwen3 F16` + `Q4_K_M`): `accept_rate = 97.4%`, decode `1.06×` (sẽ cao hơn khi draft nhỏ hơn).
+
+| Hạng mục | Số đo | So sánh / Ghi chú |
+|---|---:|---|
+| `VocabTrie compute_mask` (`Part A 78M` / `Qwen3-0.6B`) | `0.012` / `6.134 ms/tok` | `vocab=151,643` |
+| Continuous Batching 4 slot | **`250.1 tok/s`** | **`1.49×`** vs 1 slot (`167.5 tok/s`) |
+| Prefix Caching | `291.1 → 69.2 ms` TTFT | Giảm **`76.2%`** |
+| Speculative (`Qwen3 F16` + `Q4_K_M`) | `accept = 97.4%` | Decode `1.06×` (sẽ cao hơn khi draft nhỏ hơn) |
 
 ---
 
@@ -139,10 +154,13 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   - GPU `wgpu`: gộp **1 `CommandEncoder` + 1 `ComputePass` + 1 `queue.submit`**, `argmax_topk.wgsl` đọc về tối đa `1.024 B`, `vec4<f32>` tiled GEMM `16 KB` LDS.
 - **Khắc phục vấn đề gì:** Loại bỏ overhead gọi `queue.submit` nhiều lần mỗi token trên GPU, bỏ việc đọc nhảy cóc và giải nén lặp lại trọng số trên CPU, nâng mạnh độ chính xác `KV q8`.
 - **Kết quả đạt được:**
-  - **CPU `Qwen3-0.6B Q4_K_M + KV q8`:** `558.6 /` **`63.5 tok/s`** (**+71.7% vượt `llama.cpp` `36.98 tok/s`**!); `KV f16`: **`721.1 / 73.0 tok/s`** (**6.93× / 5.70×** `v0.4.0`).
-  - **Full-GPU `wgpu` `Qwen3-0.6B Q4_K_M`:** `783.4 / 66.6` (`kv=f16`), `759.9 / 66.5` (`kv=q8`) — **đạt 81–87% decode `llama.cpp` Vulkan** dù bị giới hạn bởi `WGSL`.
-  - Top-1 agreement `Qwen3 Q4_K_M + KV q8`: tăng từ `66.09%` (`v2`) → **`77.78%`**.
-  - `MiniMind-3`: CPU 8T **`4685.7 / 544.8`**, GPU **`3797.2 / 409.8 tok/s`**.
+
+| Model / Backend | Prefill (`tok/s`) | Decode (`tok/s`) | So sánh / Ghi chú |
+|---|---:|---:|---|
+| **`Qwen3-0.6B Q4_K_M` CPU 8T `kv=q8`** | `558.6` | **`63.5`** | **`+71.7%` vượt `llama.cpp` (`36.98`)**; Top-1 `66.09% →` **`77.78%`** |
+| **`Qwen3-0.6B Q4_K_M` CPU 8T `kv=f16`** | **`721.1`** | **`73.0`** | **`6.93× / 5.70×`** so với `v0.4.0` |
+| `Qwen3-0.6B Q4_K_M` `wgpu` `kv=f16` / `q8` | `783.4` / `759.9` | `66.6` / `66.5` | Đạt `81–87%` decode `llama.cpp` Vulkan |
+| **`MiniMind-3`** CPU 8T / `wgpu` | **`4685.7`** / `3797.2` | **`544.8`** / `409.8` | — |
 
 ---
 
@@ -166,9 +184,13 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   - `gemm_mtile4_*` L1D-blocked (`MT=8`), `DEFAULT_PREFILL_BATCH=512`, song song hoá `RepackedWeights` bằng `std::thread::scope`.
 - **Khắc phục vấn đề gì:** Chấm dứt nghẽn `Condvar` straggler ở 8 luồng CPU, cắt overhead gọi hàm toán học CRT và giảm thời gian nạp model.
 - **Kết quả đạt được:**
-  - CPU 8T `Qwen3-0.6B Q4_K_M`: `KV f16` bật lại **`522.5 / 70.4 tok/s`** (**+135% decode vs `v0.6.0`**), `KV q8` **`408.1 / 61.7 tok/s`** (**+83.4% vượt `llama.cpp` `33.65`**).
-  - Full-GPU `wgpu` `Q4_K_M + KV q8`: **`792.9 / 71.6 tok/s`** (**92.5%** decode `llama.cpp`).
-  - Thời gian nạp model (`load_ms`): `Qwen3-0.6B` giảm **`~555 ms → 194 ms`**, `MiniMind-3` **`39.4 ms → 13.3 ms`**.
+
+| Model / Cấu hình | Prefill (`tok/s`) | Decode (`tok/s`) | So sánh / Ghi chú |
+|---|---:|---:|---|
+| `Qwen3-0.6B Q4_K_M` CPU 8T `kv=f16` | **`522.5`** | **`70.4`** | `+135%` decode vs `v0.6.0`; load `555 → 194 ms` |
+| **`Qwen3-0.6B Q4_K_M` CPU 8T `kv=q8`** | `408.1` | **`61.7`** | **`+83.4%` vượt `llama.cpp` (`33.65`)** |
+| **`Qwen3-0.6B Q4_K_M` `wgpu` `kv=q8`** | **`792.9`** | **`71.6`** | `92.5%` decode `llama.cpp` |
+| `MiniMind-3` `load_ms` | — | — | **`39.4 → 13.3 ms`** |
 
 ---
 
@@ -181,9 +203,13 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   - [`VK_KHR_synchronization2`](https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_synchronization2.html) (`vkQueueSubmit2`, `vkCmdPipelineBarrier2`), Push Constants `64 B`, `VkArenaAllocator` + `HOST_CACHED` staging.
 - **Khắc phục vấn đề gì:** Phá vỡ trần hiệu năng của `wgpu`/`WGSL` (`naga 24.0.0` thiếu `f16`, `dot4I8Packed`, `coopmat`), đưa Prefill GPU tăng gấp đôi và cắt RAM thừa của `wgpu`.
 - **Kết quả đạt được:**
-  - `Qwen3-0.6B Q4_K_M`: `kv=q8` **`1567.4 / 78.7 tok/s`** (**2.04×** `wgpu`, **97.1%** decode `llama.cpp`), `kv=f16` **`1577.9 / 75.7 tok/s`** (**2.01×** `wgpu`).
-  - `Qwen3-0.6B Q8_0 kv=f16`: **`1340.0 / 42.1 tok/s`**, giảm Peak RSS **`391 MB`** so với `wgpu`.
-  - `MiniMind-3 Q4_K_M q8`: **`6691.0 / 530.4 tok/s`** (`load 5.8 ms`).
+
+| Model / Cấu hình (Native Vulkan 1.3) | Prefill (`tok/s`) | Decode (`tok/s`) | So sánh / Ghi chú |
+|---|---:|---:|---|
+| **`Qwen3-0.6B Q4_K_M kv=q8`** | **`1567.4`** | **`78.7`** | **`2.04×` `wgpu`**, `97.1%` decode `llama.cpp` |
+| **`Qwen3-0.6B Q4_K_M kv=f16`** | **`1577.9`** | **`75.7`** | **`2.01×` `wgpu`** |
+| `Qwen3-0.6B Q8_0 kv=f16` | `1340.0` | `42.1` | Giảm Peak RSS **`391 MB`** vs `wgpu` |
+| **`MiniMind-3 Q4_K_M kv=q8`** | **`6691.0`** | **`530.4`** | `load 5.8 ms` |
 
 ---
 
@@ -195,9 +221,13 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   - GPU Token Embedding (`embed_tokens.comp`), Wave32 `16`-row/WG `dp4a` + `MUL_MAT_ADD`, hợp nhất `qk_norm_rope + kv_append`, GQA register Split-K Flash-Decoding xuất thẳng `Q8_1`.
 - **Khắc phục vấn đề gì:** Thu hẹp nốt khoảng cách Prefill với `llama.cpp` do tile cũ `BM=64` nhỏ hơn `BM=128` và overhead copy `f32`/`embed`/barrier riêng lẻ.
 - **Kết quả đạt được:**
-  - **`Qwen3-0.6B Q4_K_M + KV q8`:** **`2428.2 / 76.3 tok/s`** (**vượt `llama.cpp` +2.0% ở Prefill**, **1.55×** `v7.0`, **3.01×** `wgpu`).
-  - `Qwen3-0.6B Q4_K_M + KV f16`: **`2214.1 / 66.6`** (**1.40×** `v7.0`); `Q8_0 f16`: **`2036.0 / 42.1`** (**1.52×** `v7.0`, giảm RSS `454.7 MB`).
-  - `MiniMind-3 Q4_K_M q8`: **`9907.9 / 565.8 tok/s`** (**1.48×** `v7.0`, `first tok 52 ms`).
+
+| Model / Cấu hình (Native Vulkan 1.3) | Prefill (`tok/s`) | Decode (`tok/s`) | So sánh / Ghi chú |
+|---|---:|---:|---|
+| **`Qwen3-0.6B Q4_K_M kv=q8`** | **`2428.2`** | **`76.3`** | **`+2.0%` prefill vs `llama.cpp`**, `1.55×` `v7.0`, `3.01×` `wgpu` |
+| `Qwen3-0.6B Q4_K_M kv=f16` | `2214.1` | `66.6` | `1.40×` `v7.0` |
+| `Qwen3-0.6B Q8_0 kv=f16` | `2036.0` | `42.1` | `1.52×` `v7.0`, `-454.7 MB` RSS |
+| **`MiniMind-3 Q4_K_M kv=q8`** | **`9907.9`** | **`565.8`** | `1.48×` `v7.0`, `first tok 52 ms` |
 
 ---
 
@@ -206,25 +236,29 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
 - **Công nghệ / kỹ thuật áp dụng:**
   - Lượng tử hoá hỗn hợp tối ưu bằng quy hoạch nguyên tuyến tính hai ràng buộc dung lượng–độ trễ theo **True Fisher** ([`arXiv:2612.31117`](https://arxiv.org/abs/2612.31117)), giải bằng [HiGHS / `scipy.optimize.milp`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.milp.html) (có bộ giải thuần NumPy fallback).
   - Ràng buộc cấu trúc đặc thù engine: giữ fusion `QKV`/`Gate+Up`, tránh lượng tử hoá activation kép, tied embeddings cộng 2 nguồn Fisher, loại `F16` mặc định trên Vulkan.
-  - Thêm lệnh `engine profile-kernels` và `--plan <plan.json>` trong `engine quantize`, bộ giả lập đối chiếu bit-exact `quant_sim.py`.
+  - Thêm lệnh `acme-engine profile-kernels` và `--plan <plan.json>` trong `acme-engine quantize`, bộ giả lập đối chiếu bit-exact `quant_sim.py`.
 - **Khắc phục vấn đề gì:** Thay heuristic gán cứng kiểu `Q4_K_M` bằng kế hoạch lượng tử hoá đo đúng tốc độ/dung lượng thực tế trên từng backend (CPU/Vulkan).
 - **Kết quả đạt được:** Pipeline 4 bước end-to-end hoạt động đầy đủ trên `MiniMind-3` và `Qwen3-0.6B` (`quant_sim.py` khớp `<= 1e-5` với Rust), giữ **0 crate Rust mới** và **0 proc-macro**.
 
 ---
 
 ### `v0.8.0` (`6d6a80b`) — ILP Pha 2 (`Q5_0`/`IQ4_NL`) + `AquaPIC` + Stage 2 Kernels + `KVBits` (`MMKV` v1)
-- **Spec:** [`B-ilp-quant-spec.md §7–8`](specs/B-ilp-quant-spec.md), [`B-engine-manual.md §6.11`](manual.vi.md)
+- **Spec:** [`B-ilp-quant-spec.md §7–8`](specs/B-ilp-quant-spec.md), [`manual.vi.md §6.11`](manual.vi.md)
 - **Công nghệ / kỹ thuật áp dụng:**
-  - **ILP Pha 2:** bổ sung đầy đủ **`Q5_0`** (`5.50 bpe`) và **`IQ4_NL`** (`4.50 bpe`, bảng tra phi tuyến 16 tâm) trên CPU/SIMD/`wgpu`/Vulkan, lệnh `engine ppl`, hiệu chỉnh độ trễ `recalibrate_latency.py` (sai số max `11.4% → 0.2%`), `--target-tok-s`.
+  - **ILP Pha 2:** bổ sung đầy đủ **`Q5_0`** (`5.50 bpe`) và **`IQ4_NL`** (`4.50 bpe`, bảng tra phi tuyến 16 tâm) trên CPU/SIMD/`wgpu`/Vulkan, lệnh `acme-engine ppl`, hiệu chỉnh độ trễ `recalibrate_latency.py` (sai số max `11.4% → 0.2%`), `--target-tok-s`.
   - **Đề xuất 1 — [`AquaPIC` (`arXiv:2612.36316`)](https://arxiv.org/abs/2612.36316) / [GPTQ (`arXiv:2210.17323`)](https://arxiv.org/abs/2210.17323):** bù lỗi block-Cholesky từng layer offline (`compensate_aquapic.py`) với `0` chi phí runtime.
   - **Đề xuất 2 — Stage 2 Kernel Opts:** CPU AVX-512 `gemm_mtile4_{q4k,q6k}_vnni512` (`<= 19` live ZMM, giải nén 1 lần cho mọi panel) + GQA-fused `cvt_f16_to_f32`; Vulkan `Q6_K` `14×uvec4 = 224 B`, `uvec2 q8_v2[]`, `coopmat_128` `BK=64` (`31.0 KB` LDS), Wave32 `qk_norm_rope`.
   - **Đề xuất 3 — [`KVBits` *"The 2KB Token"* (`arXiv:2612.40502`)](https://arxiv.org/abs/2612.40502):** sidecar nhị phân `MMKV` v1 (SVD + KL self-distillation), runtime `kvbits.rs` (`0 unsafe`, `0` alloc decode) thực thi **Absorbed Latent Attention** trực tiếp trên mã `int4` group-32 (CPU + Native Vulkan, 3 shader mới → tổng **51 SPIR-V**).
 - **Khắc phục vấn đề gì:** Lấp khoảng trống Pareto giữa `4.5–6.5 bpe`, khôi phục chất lượng model nén sâu miễn phí lúc chạy, đẩy tốc độ `Q4_K_M` và `ilp-fast` tiến sát/vượt `llama.cpp`, và nén mạnh VRAM lịch sử chat dài.
 - **Kết quả đạt được:**
-  - **`Qwen3-0.6B ilp-fast + AquaPIC`** (`damp=0.10`, `369.6 MB`, `RSS 931 MB`): PPL giảm `102.87 →` **`96.21`** (**khôn hơn `Q4_K_M` `97.38`**, sát `F16` `94.60`), tốc độ Vulkan `kv=q8` **`2358.0 / 82.6 tok/s`** (**+3.5% decode vượt `llama.cpp` `79.79`**).
-  - **`MiniMind-3 ilp-p2 + AquaPIC`:** PPL giảm `719.24` (`Q4_K_M`) → `714.06` (RTN) → **`670.16`**.
-  - **Cùng file `Q4_K_M` (Stage 2):** Vulkan `kv=q8` `2381.4 / 72.4 →` **`2410.0 / 75.7 tok/s`** (**+0.7% prefill vượt `llama.cpp`**); CPU 8T `kv=f16` `522.5 / 70.4 →` **`691.6 / 75.4 tok/s`** (**+32.4% prefill, +7.1% decode**).
-  - **`KVBits` (`Qwen3-0.6B`, `ctx=2304`):** VRAM KV giảm từ `252.0 MB` (`f16`) / `141.8 MB` (`q8`) → **`4.4 MB` (`r=64`, `57.3×`, `2.016 B/tok`)** / **`8.9 MB` (`r=128`, `28.3×`)**; KL healing 100 bước CPU kéo PPL từ `599.342 → 4.338` (`138×`↓); tốc độ còn chậm (`1573.7 / 30.3` ở `pp512`, `918.1 / 20.7` ở `pp2048`).
+
+| Model / Cấu hình | Prefill / Decode (`tok/s`) | PPL / KV VRAM | So sánh / Ghi chú |
+|---|---:|---:|---|
+| **`Qwen3-0.6B ilp-fast + AquaPIC`** (`369.6 MB`, Vulkan `kv=q8`) | **`2358.0 / 82.6`** | PPL **`96.21`** | **`+3.5%` decode vs `llama.cpp`**, khôn hơn `Q4_K_M` (`97.38`) |
+| `MiniMind-3 ilp-p2 + AquaPIC` | — | `719.24 → 714.06 →` **`670.16`** | `0` chi phí runtime |
+| `Qwen3-0.6B Q4_K_M` Vulkan `kv=q8` (Stage 2) | **`2410.0 / 75.7`** | — | Từ `2381.4 / 72.4`; **`+0.7%` prefill vs `llama.cpp`** |
+| `Qwen3-0.6B Q4_K_M` CPU 8T `kv=f16` (Stage 2) | **`691.6 / 75.4`** | — | `+32.4%` prefill / `+7.1%` decode vs `522.5 / 70.4` |
+| `KVBits r=64 / r=128` (`Qwen3-0.6B`, `ctx=2304`) | `1573.7 / 30.3` (`pp512`) · `918.1 / 20.7` (`pp2048`) | **`4.4 MB` (`57.3×`)** / **`8.9 MB` (`28.3×`)** | KL healing 100 bước CPU: `599,342 → 4,338` (`138×`↓) |
 
 ---
 
@@ -236,11 +270,15 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   - **1D — `matmul_{q4_k,q6_k}_coopmat_128` nạp `XBuf` bằng `uvec4` 128-bit:** cắt 4× số lệnh nạp A-matrix. *(Đã thử thu `smem_c` về `[256]` nhưng vòng `for (s=0..4) if (sg_id==s)` gây lỗi hạ mã `coopMatStore` trên driver RDNA3, nên giữ `smem_c[4 * 256]` — `vk_parity 9/9` pass.)*
 - **Khắc phục vấn đề gì:** Loại bỏ ~6,25% băng thông thừa của `Q6_K`, che độ trễ RAM ở `matvec`, bỏ convert `f16→f32→f16` thừa khi chạy `kv=f16` và giảm 4× lệnh load A-matrix ở Prefill.
 - **Kết quả đạt được (cùng phiên đo `v0.8.2` vs `llama.cpp b13141` `2374.29 / 80.76` `kv=q8_0`, `2678.50 / 81.87` `kv=f16`):**
-  - Profile vi mô `Q6_K`: `lm_head q6_k` `3328.9 →` **`3225.1 µs` (`-103.8 µs`)**, `ffn_gate_up_fused q6_k` `144.9 →` **`136.8 µs`**, `ffn_down q6_k` `70.9 →` **`68.2 µs`**, `lm_head q4_k` `2302.7 →` **`2255.4 µs`**.
-  - **`Q4_K_M kv=q8`:** `2410.0 / 75.7 →` **`2432.9 / 80.7 tok/s`** (**Prefill `+2.5%` vượt `llama.cpp`, Decode ngang bằng `99.9%` dù đo ở `pos=512..639` so với `0..127`!**).
-  - **`Q4_K_M kv=f16`:** `2410.0 / 72.7 →` **`2464.0 / 76.1 tok/s`** (`+54.0` prefill, `+3.4` decode).
-  - **`ilp-fast + AquaPIC kv=q8` (`370 MB`, `RSS 931 MB`, PPL `96.21`):** **`2346.7 / 84.8 tok/s`** (**Decode `+5.0%` vượt `llama.cpp`!**).
-  - **`MiniMind-3 Q4_K_M kv=q8`:** prefill vượt **`10.364 tok/s`** (`load 6.1 ms`).
+
+| Cấu hình / Micro-profile | Trước | Sau (`v0.8.1`) | So sánh / Ghi chú |
+|---|---:|---:|---|
+| `lm_head q6_k` / `q4_k` | `3328.9` / `2302.7 µs` | **`3225.1`** / **`2255.4 µs`** | `-103.8 µs` cho `Q6_K` |
+| `ffn_gate_up_fused` / `ffn_down` `q6_k` | `144.9` / `70.9 µs` | **`136.8`** / **`68.2 µs`** | Zero-pad `105×uvec4` |
+| **`Q4_K_M kv=q8`** | `2410.0 / 75.7` | **`2432.9 / 80.7 tok/s`** | Prefill **`+2.5%` vs `llama.cpp`**, Decode **`99.9%`** |
+| `Q4_K_M kv=f16` | `2410.0 / 72.7` | **`2464.0 / 76.1 tok/s`** | `+54.0` prefill, `+3.4` decode |
+| **`ilp-fast + AquaPIC kv=q8`** (`370 MB`, PPL `96.21`) | `2358.0 / 82.6` | **`2346.7 / 84.8 tok/s`** | Decode **`+5.0%` vs `llama.cpp`** |
+| **`MiniMind-3 Q4_K_M kv=q8`** | — | **`> 10,364 tok/s`** prefill | `load 6.1 ms` |
 
 ---
 
@@ -251,9 +289,14 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   - **2D — Tiled GQA `uvec4` + `dp4a` Prefill ([`flash_attn_kvbits_prefill.comp`](../src/gpu_vk/shaders/flash_attn_kvbits_prefill.comp)):** 4 query token/WG (`12.25 KB` LDS) chia sẻ `kvh` trong L1/L2, hỗ trợ xuất `f16x2` cho `Wo` `coopmat_128`.
 - **Khắc phục vấn đề gì:** Khắc phục tốc độ `KVBits` bản đầu (`20–30 tok/s`) do ít WG chạy song song, đọc `E/D` `FP32` nhảy cóc và giải mã `int4` scalar từng phần tử.
 - **Kết quả đạt được (`Qwen3-0.6B Q4_K_M`, Vulkan Full-GPU, giữ nén `57.3×` ở `ctx=2304`):**
-  - **`r=64` (`KV = 3.9–4.4 MB` vs `252 MB` `f16`):** `pp512 / tg128` `1573.7 / 30.3 →` **`1753.6 / 69.5 tok/s`** (**`2.29×` decode!**); `pp2048 / tg128` `918.1 / 20.7 →` **`1004.8 / 62.0 tok/s`** (**`3.00×` decode, đạt `94.4%` tốc độ `q8` `65.7 tok/s` với 1/32 VRAM KV!**).
-  - **`r=128` (`KV = 7.9–8.9 MB`):** `pp512 / tg128` `1129.3 / 19.1 →` **`1408.6 / 62.7 tok/s`** (**`3.28×` decode!**); `pp2048 / tg128` `562.3 / 12.5 →` **`786.9 / 55.7 tok/s`** (**`4.46×` decode!**).
-  - **Kiểm chứng chất lượng (`engine ppl`, `backend=vulkan`):** `Qwen3-0.6B r=128` `4338.33 →` **`4328.27`** (`-0.23%`, khớp tuyệt đối); `MiniMind-3 r=64` `3358.17 →` **`3440.08`** (`+2.4%` sai số nhỏ từ lượng tử `f16x2` `E/D` + `int8` `q_lat`).
+
+| Cấu hình `KVBits` | KV VRAM | `v0.8.0` (`pp / tg`) | `v0.8.2` (`pp / tg`) | So sánh / Chất lượng |
+|---|---:|---:|---:|---|
+| **`r=64` (`pp512 / tg128`)** | **`3.9 MB`** | `1573.7 / 30.3` | **`1753.6 / 69.5`** | Decode **`2.29×`** |
+| **`r=64` (`pp2048 / tg128`)** | **`4.4 MB`** | `918.1 / 20.7` | **`1004.8 / 62.0`** | Decode **`3.00×`** (`94.4%` `q8` ở `1/32` VRAM) |
+| **`r=128` (`pp512 / tg128`)** | **`7.9 MB`** | `1129.3 / 19.1` | **`1408.6 / 62.7`** | Decode **`3.28×`** |
+| **`r=128` (`pp2048 / tg128`)** | **`8.9 MB`** | `562.3 / 12.5` | **`786.9 / 55.7`** | Decode **`4.46×`**, PPL `4338.33 → 4328.27` (`-0.23%`) |
+| `MiniMind-3 r=64` PPL | — | `3358.17` | `3440.08` | `+2.4%` do `f16x2` `E/D` + `int8` `q_lat` |
   - **Cổng chất lượng:** `fmt` PASS, **5/5 `clippy`** PASS, `ilp_quant 5/5`, `kvbits 3/3` (`CPU==Vulkan`), `vk_parity 9/9` (`0` decode GPU alloc), **`0` `proc-macro`** (`default` & `gpu-vulkan`).
 
 ---
@@ -265,14 +308,15 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   - **Cache ngữ pháp ở Server & CLI:** [`server/tools.rs`](../src/server/tools.rs) tách `compile_tool_grammar_spec`; [`server/scheduler.rs`](../src/server/scheduler.rs) thêm `GrammarCache` (cap `64`) dùng chung giữa các request `json_object`, JSON Schema, GBNF và `tools`; [`main.rs`](../src/main.rs) biên dịch `CompiledGrammar` 1 lần cho `generate` và mọi lượt `chat`.
   - **Native Vulkan GPU-side Masked Top-K / Argmax (1-submit, `0` GPU alloc):** [`argmax_topk_pass1.comp`](../src/gpu_vk/shaders/argmax_topk_pass1.comp) thêm binding 3 `MaskBuf` và push constant `use_mask` cho cả nhánh nhanh Wave32 (`top_k == 1`) lẫn nhánh tổng quát (`top_k <= 128`); [`gpu_vk/session.rs`](../src/gpu_vk/session.rs), [`gpu_backend.rs`](../src/gpu_backend.rs) và [`model/forward.rs`](../src/model/forward.rs) cấp phát tĩnh `grammar_mask_buf` (~`19 KB` cho `Qwen3`) + `mask_upload_bytes` trước `baseline_allocs`, cho phép `Session::step_sample` chạy **1 `vkQueueSubmit2`** duy nhất khi có `allowed_mask` (không kéo `606 KB` logits về CPU).
 - **Khắc phục vấn đề gì:** Trước `v0.8.3`, `VocabTrie::compute_mask` duyệt DFS từ vựng mất `6.083 ms/tok` (đỉnh `14.974 ms`) trên `Qwen3-0.6B` (`vocab=151.669`) cộng chi phí kéo `606 KB` logits về CPU, kéo tụt tốc độ decode GPU khi ép JSON Schema / Tool Calling.
-- **Kết quả đạt được (`AMD Radeon 780M`, `Qwen3-0.6B Q4_K_M`, cùng máy với baseline `v0.8.2`):**
-  - **Micro-benchmark `compute_mask` (`tests/grammar.rs`):**
-    - `Part A 78M` (`vocab=24.000`): `compile = 0.43 ms`, `compute_mask` `0.012 ms/tok →` **`0.000 ms/tok`** (`max 0.000 ms/tok`).
-    - `Qwen3-0.6B` (`vocab=151.669`): `compile = 7.10 ms`, `compute_mask` `6.083 ms/tok (max 14.974 ms) →` **`0.014 ms/tok (max 0.033 ms)`** (**nhanh hơn `435×` trung bình, `454×` đỉnh**).
-  - **End-to-end Vulkan Full-GPU (`engine generate`, `kv=q8`, `temp=0`, prompt `31` tok, sau khi khôi phục 51 `.spv` `-O`):**
-    - Decode tự do (không schema, `128` tok): **`82.29 tok/s`** (`1.56 s`).
-    - Decode ép **`--json-schema`** (XGrammar + Vulkan GPU masked Top-K, `91` tok hoàn tất JSON hợp lệ): **`82.68 tok/s`** (`1.10 s`, **ngang bằng ~100% tốc độ tự do**; bản trước đó chưa khôi phục `-O` đạt `78.08` vs `81.93 tok/s`).
-  - **Standard `engine bench` (`pp512 / tg128`, `kv=q8`):** `2356.6 / 75.9` (`load 126.3 ms`).
+- **Kết quả đạt được (`AMD Radeon 780M`, `Qwen3-0.6B Q4_K_M`):**
+
+| Kịch bản đo | Trước (`v0.8.2`) | Sau (`v0.8.3`) | Ghi chú |
+|---|---:|---:|---|
+| `compute_mask` `Part A 78M` (`vocab=24,000`) | `0.012 ms/tok` | **`0.000 ms/tok`** | `compile = 0.43 ms` |
+| **`compute_mask` `Qwen3-0.6B` (`vocab=151,669`)** | `6.083 ms/tok` *(max `14.974`)* | **`0.014 ms/tok`** *(max `0.033`)* | **`435×` TB / `454×` đỉnh** |
+| Vulkan decode tự do (`128 tok`, `kv=q8`) | — | **`82.29 tok/s`** | `1.56 s` |
+| **Vulkan decode `--json-schema` (`91 tok`)** | — | **`82.68 tok/s`** | **`~100%`** tốc độ tự do |
+| `acme-engine bench` (`pp512 / tg128`, `kv=q8`) | — | `2356.6 / 75.9 tok/s` | `load 126.3 ms` |
   - **Cổng chất lượng:** `fmt` PASS, **5/5 `clippy`** PASS (`default`, `gpu-vulkan`, `gpu-wgpu`, `gpu-wgpu,gpu-vulkan`, `aarch64-unknown-linux-gnu`), `grammar 5/5` (gồm parity vét cạn đa bước cho JSON Schema, GBNF nullable/ambiguous, triggered `<tool_call>` và `0` heap alloc), `vk_parity 10/10` (gồm `test_vk_masked_topk_parity` greedy + `top_k=16` với `0` GPU alloc), `continuous_batching 3/3`, `server_api 1/1`, `speculative 5/5`, **`0` `proc-macro`** (`default` & `gpu-vulkan`); chỉ `argmax_topk_pass1.spv` được biên dịch lại qua `glslang.exe` (Vulkan 1.3; `spirv-val` chưa có sẵn trong `scratch\vk-tools\bin`).
 
 ---
@@ -281,17 +325,18 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
 - **Công nghệ / kỹ thuật áp dụng:**
   - [**NumericBridge (`arXiv:2612.41334`)**](https://arxiv.org/abs/2612.41334) — khung đối chiếu số học từng tầng chéo backend trong [`parity.rs`](../src/parity.rs) (`0 unsafe`): thu thập `embed`, `(L{i}.post_attn, L{i}.post_ffn)` và `logits`; tính `max_abs_err`, `mean_abs_err`, `rmse`, `rel_l2_err`, `cosine_sim`, `nan_inf_count`, `top1`, `top5_overlap`, `kl_div` (softmax `f64` ổn định); tự chỉ đích danh `first_divergent_stage` và phân loại nguyên nhân gốc (`nan_or_inf`, `layout_or_indexing`, `norm_or_scale_mismatch`, `quant_or_rounding_drift`).
   - **Hook trace `0` chi phí đường nóng:** [`model/layer.rs`](../src/model/layer.rs) thêm `forward_layer_traced` / `forward_layer_batch_traced`; [`gpu_vk/session.rs`](../src/gpu_vk/session.rs) thêm `record_trace_copy` (`trace_staging: Option<&VkAllocatedBuffer>`, không đổi `baseline_allocs` hay dispatch khi `None`); [`gpu_backend.rs`](../src/gpu_backend.rs) & [`model/forward.rs`](../src/model/forward.rs) xuất `Session::trace_prefill` / `trace_step` (đầy đủ per-layer trên CPU & Vulkan, `embed`+`logits` trên `wgpu`).
-  - **Lệnh CLI `engine parity` ([`main.rs`](../src/main.rs)):** hỗ trợ `--ref <scalar|cpu>`, `--cand <cpu|vulkan|wgpu>`, `--kv-type`, `--ref-kv-type` (mặc định khớp `--kv-type` khi `--ref cpu`), `--n-prompt`, `--tokens`, `--cos-tol`, `--abs-tol`, `--json-out` (không BOM), đồng thời sửa banner `--help` động theo `engine v{VERSION}`.
+  - **Lệnh CLI `acme-engine parity` ([`main.rs`](../src/main.rs)):** hỗ trợ `--ref <scalar|cpu>`, `--cand <cpu|vulkan|wgpu>`, `--kv-type`, `--ref-kv-type` (mặc định khớp `--kv-type` khi `--ref cpu`), `--n-prompt`, `--tokens`, `--cos-tol`, `--abs-tol`, `--json-out` (không BOM), đồng thời sửa banner `--help` động theo `engine v{VERSION}`.
 - **Khắc phục vấn đề gì:** Trước `v0.8.4`, các test parity chỉ so sánh logits cuối nên khó khoanh vùng tầng/shader đầu tiên bị lệch số (như lỗi `coopMatStore` `cos=0.0414` hay trôi số `KVBits f16x2` ở `v0.8.1–v0.8.2`).
-- **Kết quả chẩn đoán thực tế đầu tiên (`AMD Radeon 780M`, `engine parity` & `tests/parity_bridge.rs`):**
-  - **Cùng kiểu KV (`CPU` vs `Vulkan`):**
-    - `MiniMind-3 Q4_K_M kv=f16`: worst `decode_step_0/L7.post_ffn`, `1-cos = 4.34e-3`, `max_abs = 0.287`, `top5 = 5/5`, `kl = 1.102e-2` (**PASS**).
-    - `MiniMind-3 Q4_K_M kv=q8`: worst `decode_step_1/logits`, `1-cos = 3.42e-3`, `max_abs = 1.187`, `top1 = OK`, `top5 = 5/5`, `kl = 1.478e-2` (**PASS**).
-    - `Qwen3-0.6B Q4_K_M kv=f16`: worst `prefill/logits`, `1-cos = 3.41e-3`, `max_abs = 0.927`, `top1 = OK`, `top5 = 5/5`, `kl = 4.878e-3` (**PASS**).
-    - `Qwen3-0.6B Q4_K_M kv=q8`: worst `prefill/logits`, `1-cos = 9.28e-3`, `max_abs = 1.534`, `top1 = OK`, `top5 = 4/5`, `kl = 3.450e-2` (**PASS**).
-  - **Phát hiện gốc rễ thật trên `Qwen3-0.6B` (`--ref-kv-type f32`):**
-    - Nhiễu lượng tử **`CPU f32` vs `CPU f16` KV** tại `L0.post_attn`: **`1-cos = 2.04e-6`** (prefill) / `1.02e-5` (decode).
-    - Nhiễu lượng tử **`CPU f32` vs `CPU Q8_G` KV** tại `L0.post_attn`: **`1-cos = 9.79e-3`** (prefill) / **`1.53e-2`** (decode) — cao hơn **`4.800×`** so với `f16` ngay trên CPU (trong khi `CPU Q8_G` vs `Vulkan Q8_G` lệch nhỏ hơn `7×`: `1.38e-3..2.05e-3`), chỉ ra cơ hội cải thiện chất lượng `Q8_G` cho các kênh outlier tầng đầu `Qwen3` ở bản sau.
+- **Kết quả chẩn đoán thực tế đầu tiên (`AMD Radeon 780M`, `acme-engine parity` & `tests/parity_bridge.rs`):**
+
+| Cặp đối chiếu | Tầng lệch nhất | `1-cos` | `max_abs` | `top5` / `kl` | Kết quả |
+|---|---|---:|---:|---|---|
+| `MiniMind-3 Q4_K_M kv=f16` (`CPU` vs `Vulkan`) | `decode_step_0/L7.post_ffn` | `4.34e-3` | `0.287` | `5/5` / `1.102e-2` | **PASS** |
+| `MiniMind-3 Q4_K_M kv=q8` (`CPU` vs `Vulkan`) | `decode_step_1/logits` | `3.42e-3` | `1.187` | `5/5` / `1.478e-2` | **PASS** |
+| `Qwen3-0.6B Q4_K_M kv=f16` (`CPU` vs `Vulkan`) | `prefill/logits` | `3.41e-3` | `0.927` | `5/5` / `4.878e-3` | **PASS** |
+| `Qwen3-0.6B Q4_K_M kv=q8` (`CPU` vs `Vulkan`) | `prefill/logits` | `9.28e-3` | `1.534` | `4/5` / `3.450e-2` | **PASS** |
+| `Qwen3-0.6B` `CPU f32` vs `CPU f16` KV | `L0.post_attn` | `2.04e-6` / `1.02e-5` | — | — | Tham chiếu |
+| **`Qwen3-0.6B` `CPU f32` vs `CPU Q8_G` KV** | `L0.post_attn` | **`9.79e-3` / `1.53e-2`** | — | — | Cao hơn `4,800×` vs `f16` (`CPU↔Vulkan` chỉ `1.38e-3..2.05e-3`) |
   - **Cổng chất lượng:** `fmt` PASS, **5/5 `clippy`** PASS (`default`, `gpu-vulkan`, `gpu-wgpu`, `gpu-wgpu,gpu-vulkan`, `aarch64-unknown-linux-gnu`), `parity_bridge 3/3` (gồm auto-bisect 4 loại lỗi nhân tạo + JSON roundtrip + `CPU Scalar` vs `SIMD` + `Vulkan selftest` & real models), `vk_parity 10/10`, `grammar 5/5` (`Qwen3` `0.007 ms/tok` mean), `kvbits 3/3`, **`0` `proc-macro`** (`default` & `gpu-vulkan`).
 
 ---
@@ -301,7 +346,7 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   - [**Speculative Decoding (Leviathan et al., `arXiv:2211.17192`)**](https://arxiv.org/abs/2211.17192) — sửa nút thắt `Session::forward_all_batched` trước đây bị rơi về `self.forward_all` tuần tự (`K+1` lần đọc trọng số & `K+1` submit) trên Full-GPU Vulkan: bổ sung **`VkVerifyBuffers` lazy** (`VK_MAX_VERIFY_BATCH = 16`, `0` VRAM & `0` alloc cho decode thường) trong [`gpu_vk/session.rs`](../src/gpu_vk/session.rs), [`gpu_backend.rs`](../src/gpu_backend.rs) và [`model/forward.rs`](../src/model/forward.rs), chạy `rmsnorm` + `matmul_*_coopmat` đa hàng cho `lm_head` trong **1 `vkQueueSubmit2`** duy nhất (0 chỉnh sửa shader, `SPV_DIFF=0`).
   - [**Prompt Lookup Decoding (PLD)**](https://github.com/apoorvumang/prompt-lookup-decoding) — thêm `PromptLookupConfig`, `PromptLookupRunner` và `lookup_ngram_draft` (`0 unsafe`) trong [`speculative.rs`](../src/speculative.rs): khớp hậu tố n-gram dài nhất & gần nhất trong `prompt + generated`, lọc tiền tố hợp lệ theo `GrammarMatcher` (`snapshot`/`restore`), **0 model nháp / 0 VRAM phụ**, bảo toàn chính xác greedy lẫn phân phối stochastic (Dirac-delta `q(t)=1` → chấp nhận `p(t)` / lấy mẫu lại trên `p` đã đặt `p(t)=0`), và tự rơi về `step_sample` (GPU Top-K / Masked Top-K) khi miss để giữ overhead ~0%.
   - **Nối đồng bộ CLI / `bench` / `serve`:** cờ `--draft-ngram <2..=6>` (`min_ngram = n.min(3)`, loại trừ lẫn nhau với `--draft-model`) trong [`main.rs`](../src/main.rs), [`server/routes.rs`](../src/server/routes.rs) và [`server/scheduler.rs`](../src/server/scheduler.rs).
-  - **Phát hiện & vá lỗi phần cứng AMD RDNA3 bằng `v0.8.4` NumericBridge:** `engine parity` khoanh vùng lỗi có sẵn trên `flash_attn_prefill_coopmat` khi `kv_type != F32`, `start_pos + batch > 16` và workgroup cuối có subgroup 1 rỗng (`last_wg_toks <= 16` — xảy ra ở mọi batched verify `batch <= 16` và prefill `n_tok % 32 in 1..=16`, gây `L0.post_attn 1-cos = 0.58–0.75`). Vá gọn trong [`gpu_vk/session.rs`](../src/gpu_vk/session.rs) bằng điều kiện `prefer_coop_fa = kv_type != F32 && batch >= 17 && last_wg_toks > 16` (`0` sửa `.spv`): `L0.post_attn` giảm từ `0.628 → 6.61e-4` (`n=24, chunk=8`), `0.586 → 4.53e-4` (`n=48 kv=q8`), `0.639 → 9.92e-5` (`n=48 kv=f16`); self-draft `Qwen3 Q4_K_M` nhảy từ `5.8%` → **`100.0%` accept**.
+  - **Phát hiện & vá lỗi phần cứng AMD RDNA3 bằng `v0.8.4` NumericBridge:** `acme-engine parity` khoanh vùng lỗi có sẵn trên `flash_attn_prefill_coopmat` khi `kv_type != F32`, `start_pos + batch > 16` và workgroup cuối có subgroup 1 rỗng (`last_wg_toks <= 16` — xảy ra ở mọi batched verify `batch <= 16` và prefill `n_tok % 32 in 1..=16`, gây `L0.post_attn 1-cos = 0.58–0.75`). Vá gọn trong [`gpu_vk/session.rs`](../src/gpu_vk/session.rs) bằng điều kiện `prefer_coop_fa = kv_type != F32 && batch >= 17 && last_wg_toks > 16` (`0` sửa `.spv`): `L0.post_attn` giảm từ `0.628 → 6.61e-4` (`n=24, chunk=8`), `0.586 → 4.53e-4` (`n=48 kv=q8`), `0.639 → 9.92e-5` (`n=48 kv=f16`); self-draft `Qwen3 Q4_K_M` nhảy từ `5.8%` → **`100.0%` accept**.
 - **Khắc phục vấn đề gì:** Mở khoá tăng tốc thực tế của cả `--draft-model` lẫn `--draft-ngram` trên Vulkan Full-GPU (`Qwen3-0.6B`) vượt xa ngưỡng băng thông decode 1-token (~`80 tok/s`).
 - **Kết quả đo thực tế (`AMD Radeon 780M`, `Qwen3-0.6B`, Vulkan Full-GPU `kv=q8` vs `llama.cpp b13141` `79.79–80.76 tok/s`):**
 
@@ -329,8 +374,8 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   - **Trích 3 tầng hidden state trên CPU & Native Vulkan (`0` sửa shader, `SPV_DIFF=0`):** thêm `VkEagleTapBuffers` lazy (`HostStaging`, `0` VRAM / `0` alloc cho decode thường) và `record_eagle_tap_copy` trong [`gpu_vk/session.rs`](../src/gpu_vk/session.rs), [`gpu_backend.rs`](../src/gpu_backend.rs), [`model/forward.rs`](../src/model/forward.rs) (`prefill_with_features`, `forward_all_batched_with_features`).
   - **Tích hợp đồng bộ & lossless:** `Eagle3Runner` hỗ trợ greedy exact, residual sampling trên tập con `d2t` (bảo toàn 100% cả token nằm ngoài `d2t`), adaptive `K`, lọc `GrammarMatcher` kèm fallback target khi grammar chặn sạch `d2t`; nối cờ `--eagle3 <path.eagle3>` vào `generate`, `bench`, `serve` (loại trừ lẫn nhau với `--draft-model` và `--draft-ngram`).
   - **Công cụ chuyển đổi HuggingFace & Trainer Colab GPU:**
-    - [`engine/tools/eagle3/convert_hf_eagle3.py`](../tools/eagle3/convert_hf_eagle3.py) (thuần Python + NumPy, không cần cài `safetensors`/`transformers`): tải và convert trực tiếp checkpoint chính thức **`LlamaForCausalLMEagle3`** từ HuggingFace (ví dụ [`GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge`](https://huggingface.co/GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge), 68K ShareGPT × 10 epochs, MIT) sang `.eagle3` (`MMEG` v1) trong `10` giây.
-    - [`engine/tools/eagle3/train_eagle3.py`](../tools/eagle3/train_eagle3.py): hỗ trợ `--device cuda`, `--bf16`, `--hf-dataset`, `--batch-size`, `--save-every` để train trên Google Colab GPU hoặc thử nghiệm nhanh CPU.
+    - [`tools/eagle3/convert_hf_eagle3.py`](../tools/eagle3/convert_hf_eagle3.py) (thuần Python + NumPy, không cần cài `safetensors`/`transformers`): tải và convert trực tiếp checkpoint chính thức **`LlamaForCausalLMEagle3`** từ HuggingFace (ví dụ [`GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge`](https://huggingface.co/GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge), 68K ShareGPT × 10 epochs, MIT) sang `.eagle3` (`MMEG` v1) trong `10` giây.
+    - [`tools/eagle3/train_eagle3.py`](../tools/eagle3/train_eagle3.py): hỗ trợ `--device cuda`, `--bf16`, `--hf-dataset`, `--batch-size`, `--save-every` để train trên Google Colab GPU hoặc thử nghiệm nhanh CPU.
 - **Kết quả đo thực tế (`AMD Radeon 780M`, Vulkan Full-GPU `kv=q8`, sidecar thật `GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge` `106.64 MB`, `V_d=32000/151936`, `tap=[1, 13, 24]`):**
 
 | Model / Kịch bản (`128 tok`, `temp=0`) | Standalone (`tok/s`) | `--eagle3` (`tok/s`) | Accept / K | So sánh |
@@ -419,12 +464,18 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   - Ưu tiên backend tự động: **`cuda` → `vulkan` → `wgpu` → `cpu`** (`--gpu-backend auto|cuda|vulkan|wgpu`).
   - Bổ sung **notebook Colab 1-click** [`notebooks/acme_engine_cuda_colab.ipynb`](../notebooks/acme_engine_cuda_colab.ipynb), [`scripts/build_cuda.sh`](../scripts/build_cuda.sh) và [`tests/cuda_parity.rs`](../tests/cuda_parity.rs) (`MM_REQUIRE_CUDA=1`, kèm test `KVBits`).
 - **Kết quả đo thật trên Colab NVIDIA GPU (`Qwen3-0.6B Q4_K_M`, `ac96d85`, `5/5` `cuda_parity` PASS trong `1.56s`, `1-cos = 2.65e-8`):**
-  - `MMQ + Split-K + Graphs (kv=q8, pp512/tg128)`: `721.0 / 50.8 tok/s` (`cuBLASLt`: `422.5 / 50.3`, `No-SplitK`: `824.0 / 15.6`, `No-Graphs`: `820.0 / 50.2`)
-  - `MMQ + Split-K + Graphs (kv=f16, pp512/tg128)`: `1.271,6 / 63,3 tok/s`
-  - `MMQ + Split-K + Graphs (kv=q8, pp2048/tg128)`: `340,4 / 27,0 tok/s`
-  - `--draft-ngram 3 (K=4, 100% accept, kv=q8)`: `800,2 / 44,9 tok/s`
-  - `KVBits r=64 (ctx=2304, 4.4 MB KV, nén 56.9×)`: `893,0 / 58,3 tok/s`
-  - Tham chiếu `llama.cpp` CUDA (cùng phiên đo): `kv=q8_0 pp512/tg128` `8.990,3 / 247,8`, `kv=f16` `10.456,7 / 272,1`, `kv=q8_0 pp2048` `8.000,1 / 261,6`.
+
+| Cấu hình (`Qwen3-0.6B Q4_K_M`) | Prefill (`tok/s`) | Decode (`tok/s`) | So sánh / Ghi chú |
+|---|---:|---:|---|
+| `MMQ + Split-K + Graphs` (`kv=q8`, `pp512/tg128`) | `721.0` | `50.8` | `3.26×` decode vs `No-SplitK` |
+| `cuBLASLt + Split-K + Graphs` (`kv=q8`, `pp512/tg128`) | `422.5` | `50.3` | — |
+| `MMQ + No-SplitK` (`kv=q8`, `pp512/tg128`) | `824.0` | `15.6` | Không Split-K |
+| `MMQ + No-Graphs` (`kv=q8`, `pp512/tg128`) | `820.0` | `50.2` | — |
+| `MMQ + Split-K + Graphs` (`kv=f16`, `pp512/tg128`) | `1,271.6` | `63.3` | — |
+| `MMQ + Split-K + Graphs` (`kv=q8`, `pp2048/tg128`) | `340.4` | `27.0` | — |
+| `--draft-ngram 3` (`K=4`, `100%` accept, `kv=q8`) | `800.2` | `44.9` | — |
+| **`KVBits r=64`** (`ctx=2304`, `4.4 MB` KV, `56.9×`) | **`893.0`** | **`58.3`** | `2.6×` / `2.16×` vs `kv=q8` `pp2048` |
+| *`llama.cpp` CUDA (`kv=q8_0` / `f16` `pp512`, `q8_0` `pp2048`)* | `8,990.3` / `10,456.7` / `8,000.1` | `247.8` / `272.1` / `261.6` | Tham chiếu cùng phiên |
 - **Lưu ý kiểm chứng:** Máy phát triển cục bộ dùng GPU AMD (không có `nvcc`/`nvidia-smi`), nên đã xác minh bằng `ACME_CUDA_CHECK_ONLY=1` trên **7 target `clippy`**, `PROC_MACRO_CUDA=0`, kiểm đếm tĩnh **54/54 ký hiệu kernel**, kiểm tra JSON/flag notebook, unit test và toàn bộ test hồi quy Vulkan. Mở notebook Colab (T4/L4/A100) hoặc chạy `./scripts/build_cuda.sh` trên máy NVIDIA GPU để biên dịch `.fatbin` và đo benchmark phần cứng thật.
 - **Giới hạn đã biết ở `v0.10.0`:** `KVBits` trên CUDA hiện chỉ hỗ trợ `--kv-mode strict` (chưa hỗ trợ `shift`); `profile-kernels` báo lỗi rõ ràng nếu truyền `--gpu-backend cuda`.
 
@@ -438,12 +489,15 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   3. **`lm_head` chỉ tính token cuối & cache `cuBLASLt`:** Prefill chỉ chạy `lm_head` (`151.936 × 1.024`) cho đúng token cuối (`LmHeadMode::LastToken`) thay vì cả `512` token (cắt `99.8%` việc thừa); `CudaCublasLt` cache `desc`, `pref` và thuật toán heuristic theo kích thước ma trận.
   4. **`prefill_gemm.cu`:** Nâng cấp WMMA MMQ lên **`BK=64` (`22.5 KB` LDS)** với load `float4` cho `sA`, giải nén cặp `Q4_K`/`Q6_K` đọc `1` lần ra `64` cột `sB`, copy thẳng `F16`, và tối ưu `acme_dequant_f16_{q4_k,q6_k}` cho nhánh đối chiếu `cuBLASLt`.
 - **Kết quả đo thật trên Colab NVIDIA GPU (`Qwen3-0.6B Q4_K_M`, `d2d1ce1`, `5/5` `cuda_parity` PASS trong `1.65s`, `1-cos = 3.38e-10`):**
-  - `MMQ + Split-K + Graphs (kv=f16, pp512/tg128)`: **`3.166,5 / 227,7 tok/s`** (`+3.60×` decode so với `v0.10.0` `63,3`)
-  - `MMQ + No-Graphs (kv=q8, pp512/tg128, warm)`: **`3.149,7 / 225,1 tok/s`**
-  - `MMQ + No-SplitK (kv=q8, pp512/tg128, warm)`: **`3.171,2 / 18,0 tok/s`**
-  - `MMQ + Split-K + Graphs (kv=q8, pp2048/tg128)`: **`2.058,8 / 171,8 tok/s`** (`+6.05×` / `+6.36×` so với `v0.10.0` `340,4 / 27,0`)
-  - `--draft-ngram 3 (K=4, 96% accept, kv=q8)`: **`3.130,7 / 244,4 tok/s`** (`+5.44×` so với `v0.10.0` `44,9`)
-  - Tham chiếu `llama.cpp` CUDA (cùng file GGUF): `kv=q8_0 pp512/tg128` **`9.762,3 / 281,4`**, `kv=f16 pp512/tg128` **`10.793,5 / 286,6`**, `kv=q8_0 pp2048/tg128` **`8.946,6 / 281,4`**.
+
+| Cấu hình (`Qwen3-0.6B Q4_K_M`) | Prefill (`tok/s`) | Decode (`tok/s`) | So sánh / Ghi chú |
+|---|---:|---:|---|
+| **`MMQ + Split-K + Graphs` (`kv=f16`, `pp512/tg128`)** | **`3,166.5`** | **`227.7`** | **`+3.60×`** decode vs `v0.10.0` (`63.3`) |
+| `MMQ + No-Graphs` (`kv=q8`, `pp512/tg128`, warm) | `3,149.7` | `225.1` | — |
+| `MMQ + No-SplitK` (`kv=q8`, `pp512/tg128`, warm) | `3,171.2` | `18.0` | Không Split-K |
+| `MMQ + Split-K + Graphs` (`kv=q8`, `pp2048/tg128`) | `2,058.8` | `171.8` | **`+6.05×` / `+6.36×`** vs `v0.10.0` |
+| `--draft-ngram 3` (`K=4`, `96%` accept, `kv=q8`) | `3,130.7` | **`244.4`** | **`+5.44×`** vs `v0.10.0` |
+| *`llama.cpp` CUDA (`kv=q8_0` / `f16` `pp512`, `q8_0` `pp2048`)* | `9,762.3` / `10,793.5` / `8,946.6` | `281.4` / `286.6` / `281.4` | Tham chiếu cùng phiên |
 
 ---
 
@@ -455,13 +509,16 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   4. **Verify lô nhỏ (`2 <= batch <= 9`) & greedy GPU `batch_argmax`:** Thay thế `acme_flash_attn_prefill` (chỉ `8` block ở `B=5`) bằng vòng lặp Split-K-16 theo token cho `batch <= 9`; thêm `Session::supports_gpu_batch_argmax()` và nối nhánh GPU `batch_argmax` (`20 B` DtoH thay vì `3,04 MB` logits) vào `PromptLookupRunner` và `SpeculativeRunner` khi greedy không kèm grammar.
   5. **Warm-up GPU công bằng khi đo `bench`:** Chạy nháp `16` token prefill + `2` bước decode trước khi bấm giờ trong `bench.rs` và benchmark `--draft-ngram` trong `main.rs` (khớp phương pháp `llama-bench`), đồng thời cập nhật Cell 7 trong [`notebooks/acme_engine_cuda_colab.ipynb`](../notebooks/acme_engine_cuda_colab.ipynb) để đo `Auto`, `MMQ`, `cuBLASLt`, `No-Graphs`, `kv=f16`, `pp2048` và `--draft-ngram 3`.
 - **Kết quả đo thật trên Colab NVIDIA GPU (`Qwen3-0.6B Q4_K_M`, `7cb0712`, `5/5` `cuda_parity` PASS trong `1.51s`, `1-cos = 3.38e-10`):**
-  - `Auto + Split-K-16 + Graphs (kv=f16, pp512/tg128)`: **`8.841,6 / 222,5 tok/s`** (`+2.79×` prefill so với `v0.10.1`)
-  - `Auto + No-Graphs (kv=q8, pp512/tg128, warm)`: **`8.805,9 / 219,7 tok/s`** (`+2.78×` prefill so với `v0.10.1`)
-  - `cuBLASLt + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`8.648,6 / 220,6 tok/s`**
-  - `Auto + Split-K-16 + Graphs (kv=q8, pp2048/tg128)`: **`3.370,9 / 186,1 tok/s`** (`+64%` / `+8.3%` so với `v0.10.1`)
-  - `--draft-ngram 3 (K=4, 100% accept, kv=q8)`: **`8.623,4 / 396,7 tok/s`** (**vượt `llama.cpp` `282,4 tok/s` tới `+40.5%`**!)
-  - `KVBits r=64 (ctx=2304, 4.4 MB KV, 56.9×)`: **`1.607,3 / 121,1 tok/s`** (`+80%` prefill / `2.08×` decode so với `v0.10.0`)
-  - Tham chiếu `llama.cpp` CUDA (cùng file GGUF): `kv=q8_0 pp512/tg128` **`10.164,9 / 282,4`**, `kv=f16 pp512/tg128` **`11.312,5 / 289,3`**, `kv=q8_0 pp2048/tg128` **`8.959,1 / 279,4`**.
+
+| Cấu hình (`Qwen3-0.6B Q4_K_M`) | Prefill (`tok/s`) | Decode (`tok/s`) | So sánh / Ghi chú |
+|---|---:|---:|---|
+| **`Auto + Split-K-16 + Graphs` (`kv=f16`, `pp512/tg128`)** | **`8,841.6`** | `222.5` | **`+2.79×`** prefill vs `v0.10.1` |
+| `Auto + No-Graphs` (`kv=q8`, `pp512/tg128`, warm) | `8,805.9` | `219.7` | **`+2.78×`** prefill vs `v0.10.1` |
+| `cuBLASLt + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`) | `8,648.6` | `220.6` | — |
+| `Auto + Split-K-16 + Graphs` (`kv=q8`, `pp2048/tg128`) | `3,370.9` | `186.1` | `+64%` / `+8.3%` vs `v0.10.1` |
+| **`--draft-ngram 3` (`K=4`, `100%` accept, `kv=q8`)** | `8,623.4` | **`396.7`** | **`+40.5%` vượt `llama.cpp` (`282.4`)** |
+| **`KVBits r=64`** (`ctx=2304`, `4.4 MB` KV, `56.9×`) | `1,607.3` | `121.1` | `+80%` prefill / `2.08×` decode vs `v0.10.0` |
+| *`llama.cpp` CUDA (`kv=q8_0` / `f16` `pp512`, `q8_0` `pp2048`)* | `10,164.9` / `11,312.5` / `8,959.1` | `282.4` / `289.3` / `279.4` | Tham chiếu cùng phiên |
 
 ---
 
@@ -473,16 +530,21 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   4. **Vector hóa `ops.cu` & `reuse_x_f16` (`cuda/ops.cu`, `src/gpu_cuda/session.rs`):** Chuyển RoPE sang `expf`/`sincosf`, vector hóa ghi KV `head_dim=128` (`uint2` `F16`, `int32` + sub-warp 8-lane `Q8_G`), vector hóa `acme_f32_to_f16` (`float4 → uint2`), bỏ qua convert `f32→f16` thừa ở `attn_k`, `attn_v` và `ffn_up`.
   5. **Warm-up P0 clock, test parity `hd=128 Q4_K_M` & Cell 7:** Kéo dài warm-up (`w_len <= 256` + `16` bước decode), thêm `test_cuda_hd128_q4km_wmma_fa2_and_swar_parity` kiểm chứng cả `Auto` `cuBLASLt` (`pp=68`), `WMMA MMQ` (`pp=20`) và SWAR `Q6_K`/`Q4_K` decode, và thêm cấu hình `--draft-tokens 8 --draft-adaptive` vào Cell 7.
 - **Kết quả đo thật trên Colab NVIDIA GPU (`Qwen3-0.6B Q4_K_M`, `2e1b207`, thắng `llama.cpp` 4/6 hạng mục):**
-  - `Auto + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`10.199,0 / 235,5 tok/s`** (**vượt `llama.cpp` `9.268,7 / 226,1` cả prefill `+10.0%` lẫn decode `+4.2%`**)
-  - `cuBLASLt + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`11.737,5 / 234,4 tok/s`** (**`+26.6%` prefill vs `llama.cpp`**)
-  - `Auto + Split-K-16 + Graphs (kv=f16, pp512/tg128)`: **`12.138,5 / 235,7 tok/s`** (**`+24.7%` prefill vs `llama.cpp` `9.735,9`**)
-  - `Auto + No-Graphs (kv=q8, pp512/tg128)`: **`11.434,9 / 235,2 tok/s`**
-  - `MMQ + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: `3.344,9 / 234,8 tok/s`
-  - `Auto + Split-K-16 + Graphs (kv=q8, pp2048/tg128)`: **`6.376,0 / 203,7 tok/s`** (`+89.1%` prefill so với `v0.10.2` `3.370,9`; vs `llama.cpp` `8.880,7 / 280,7`)
-  - `--draft-ngram 3 (K=4, 98% accept, kv=q8)`: **`11.356,1 / 391,8 tok/s`**
-  - `--draft-ngram 3 -k 8 --draft-adaptive (K=8, 90% accept, kv=q8)`: **`11.380,4 / 438,9 tok/s`** (**`1.94×` `llama.cpp` `226,1`**)
-  - `KVBits r=64 (ctx=2304, 4.4 MB KV, 56.9×)`: **`1.655,2 / 123,2 tok/s`**
-  - *Lưu ý Cell 4 `[D]`:* `5/6` PASS; test mới `test_cuda_hd128_q4km_wmma_fa2_and_swar_parity` fail ở `decode_step_1` (`L0.post_ffn max_abs=0.785 > 0.5`, trong khi `logits` vẫn PASS `max_abs=0.215`, `top1=124`) do trọng số giả lập 1D rank-2 + `kv_type` lệch `F32` vs `F16` và rút gọn góc RoPE dưới `--use_fast_math` — đã khắc phục ở `v0.10.4`.
+
+| Cấu hình (`Qwen3-0.6B Q4_K_M`) | Prefill (`tok/s`) | Decode (`tok/s`) | So sánh / Ghi chú |
+|---|---:|---:|---|
+| **`Auto + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`)** | **`10,199.0`** | **`235.5`** | Vượt `llama.cpp` (`+10.0%` pp / `+4.2%` tg) |
+| **`cuBLASLt + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`)** | **`11,737.5`** | `234.4` | **`+26.6%` prefill vs `llama.cpp`** |
+| **`Auto + Split-K-16 + Graphs` (`kv=f16`, `pp512/tg128`)** | **`12,138.5`** | **`235.7`** | **`+24.7%` prefill vs `llama.cpp` (`9,735.9`)** |
+| `Auto + No-Graphs` (`kv=q8`, `pp512/tg128`) | `11,434.9` | `235.2` | — |
+| `MMQ + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`) | `3,344.9` | `234.8` | — |
+| `Auto + Split-K-16 + Graphs` (`kv=q8`, `pp2048/tg128`) | `6,376.0` | `203.7` | `+89.1%` prefill vs `v0.10.2` (`3,370.9`) |
+| `--draft-ngram 3` (`K=4`, `98%` accept, `kv=q8`) | `11,356.1` | `391.8` | — |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** (`K=8`, `90%`) | `11,380.4` | **`438.9`** | **`1.94×` `llama.cpp` (`226.1`)** |
+| `KVBits r=64` (`ctx=2304`, `4.4 MB` KV, `56.9×`) | `1,655.2` | `123.2` | — |
+| *`llama.cpp` CUDA (`kv=q8_0` / `f16` `pp512`, `q8_0` `pp2048`)* | `9,268.7` / `9,735.9` / `8,880.7` | `226.1` / — / `280.7` | Tham chiếu cùng phiên |
+
+- *Lưu ý Cell 4 `[D]`:* `5/6` PASS; test mới `test_cuda_hd128_q4km_wmma_fa2_and_swar_parity` fail ở `decode_step_1` (`L0.post_ffn max_abs=0.785 > 0.5`, trong khi `logits` vẫn PASS `max_abs=0.215`, `top1=124`) do trọng số giả lập 1D rank-2 + `kv_type` lệch `F32` vs `F16` và rút gọn góc RoPE dưới `--use_fast_math` — đã khắc phục ở `v0.10.4`.
 
 ---
 
@@ -494,14 +556,18 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   4. **1-pass `pp2048` prefill & giữ VRAM gọn (`src/gpu_cuda/session.rs`, `src/gpu_backend.rs`, `src/model/forward.rs`):** Tự scale `eff_prefill_batch` lên tới `2048` cho CUDA (qua `BackendSession::effective_prefill_chunk`, giữ nguyên giới hạn `512` của `Vulkan`/`wgpu` TDR), giới hạn `logits_rows = MAX_VERIFY_BATCH (16)` để tiết kiệm ~300 MB VRAM, pre-warm `cuBLASLt` cả `512` lẫn `batch_cap`, và dùng `LastToken` cho `run_forward_*` khi `batch > 16`.
   5. **Sửa `test_cuda_hd128_q4km_wmma_fa2_and_swar_parity` (`tests/cuda_parity.rs`):** Đổi trọng số 1D rank-2 sang ma trận full-rank trộn số nguyên tố 2D `mat_fn(cols, seed)`, so cùng `kv_type`, sửa `cos_tol: 1e-2` (`1 - cos <= 0.01`), `abs_tol: 0.5` và bổ sung assertion `top5_overlap >= 4`, `kl_div < 1e-2`.
 - **Kết quả đo thật trên Colab NVIDIA GPU (`Qwen3-0.6B Q4_K_M`, `76d72a0`, `6/6` `cuda_parity` PASS trong `2.45s`, `1-cos = 3.38e-10`):**
-  - `Auto + Split-K-16 + Graphs (kv=f16, pp512/tg128)`: **`9.220,7 / 260,7 tok/s`** (`+10.6%` decode so với `v0.10.3` `235,7`)
-  - `Auto + No-Graphs (kv=q8, pp512/tg128)`: **`8.944,2 / 258,5 tok/s`**
-  - `cuBLASLt + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`8.942,7 / 259,1 tok/s`** (`+10.5%` decode so với `v0.10.3` `234,4`)
-  - `Auto + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: **`7.734,3 / 254,6 tok/s`**
-  - `MMQ + Split-K-16 + Graphs (kv=q8, pp512/tg128)`: `2.948,6 / 237,9 tok/s`
-  - `Auto 1-Pass pp2048 + Reg-WMMA FA2 (kv=q8, pp2048/tg128)`: **`6.658,8 / 227,8 tok/s`** (`+4.4%` prefill / `+11.8%` decode so với `v0.10.3` `6.376,0 / 203,7`)
-  - `--draft-ngram 3 (K=4, 100% accept, kv=q8)`: **`8.803,4 / 409,3 tok/s`**
-  - `--draft-ngram 3 -k 8 --draft-adaptive (K=8, 94.1% accept, kv=q8)`: **`8.803,0 / 463,7 tok/s`** (**`+62.5%` vượt `llama.cpp` `285,4`**)
-  - `KVBits r=64 (ctx=2304, 4.4 MB KV, nén 56.9×)`: **`1.691,6 / 129,3 tok/s`**
-  - Tham chiếu `llama.cpp` CUDA (cùng file GGUF): `kv=q8_0 pp512/tg128` **`10.274,7 / 285,4`**, `kv=f16 pp512/tg128` **`10.942,8 / 287,9`**, `kv=q8_0 pp2048/tg128` **`9.085,1 / 284,7`** (lưu ý `llama-bench` đo `tg128` ở KV rỗng `-d 0`, còn ACME đo tại độ sâu KV `512`/`2048`).
-  - *Chẩn đoán cho `v0.10.5`:* `double log()/exp()` trong `acme_rope_sincos` làm chậm prefill trên Tesla T4 (`1:32` FP64 rate, ~`13 ms` ở `pp512`, ~`53 ms` ở `pp2048`); precompute bảng `512 B` `rope_inv_freq` + gộp `rmsnorm_f16`/`swiglu_f16` và `Q6_K` 4-row/warp dự kiến kéo cả prefill lẫn decode vượt mốc `v0.10.3`/`llama.cpp`.
+
+| Cấu hình (`Qwen3-0.6B Q4_K_M`) | Prefill (`tok/s`) | Decode (`tok/s`) | So sánh / Ghi chú |
+|---|---:|---:|---|
+| **`Auto + Split-K-16 + Graphs` (`kv=f16`, `pp512/tg128`)** | **`9,220.7`** | **`260.7`** | **`+10.6%` decode vs `v0.10.3` (`235.7`)** |
+| `Auto + No-Graphs` (`kv=q8`, `pp512/tg128`) | `8,944.2` | `258.5` | — |
+| `cuBLASLt + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`) | `8,942.7` | **`259.1`** | **`+10.5%` decode vs `v0.10.3` (`234.4`)** |
+| `Auto + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`) | `7,734.3` | `254.6` | — |
+| `MMQ + Split-K-16 + Graphs` (`kv=q8`, `pp512/tg128`) | `2,948.6` | `237.9` | — |
+| **`Auto 1-Pass pp2048 + Reg-WMMA FA2` (`kv=q8`, `pp2048`)** | **`6,658.8`** | **`227.8`** | **`+4.4%` pp / `+11.8%` tg vs `v0.10.3`** |
+| `--draft-ngram 3` (`K=4`, `100%` accept, `kv=q8`) | `8,803.4` | `409.3` | — |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** (`K=8`, `94.1%`) | `8,803.0` | **`463.7`** | **`+62.5%` vượt `llama.cpp` (`285.4`)** |
+| **`KVBits r=64`** (`ctx=2304`, `4.4 MB` KV, `56.9×`) | **`1,691.6`** | **`129.3`** | — |
+| *`llama.cpp` CUDA (`kv=q8_0` / `f16` `pp512`, `q8_0` `pp2048`)* | `10,274.7` / `10,942.8` / `9,085.1` | `285.4` / `287.9` / `284.7` | `llama-bench` đo `tg` ở `-d 0` |
+
+- *Chẩn đoán cho `v0.10.5`:* `double log()/exp()` trong `acme_rope_sincos` làm chậm prefill trên Tesla T4 (`1:32` FP64 rate, ~`13 ms` ở `pp512`, ~`53 ms` ở `pp2048`); precompute bảng `512 B` `rope_inv_freq` + gộp `rmsnorm_f16`/`swiglu_f16` và `Q6_K` 4-row/warp dự kiến kéo cả prefill lẫn decode vượt mốc `v0.10.3`/`llama.cpp`.
