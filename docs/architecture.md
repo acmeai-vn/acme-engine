@@ -104,7 +104,7 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 | **`v0.9.1`** | 1-layer **EAGLE-3** sidecar (`LlamaForCausalLMEagle3` / `MMEG` v1), 3-layer Vulkan feature tap, HF converter & Colab trainer | `F16` **`35.8 tok/s`** (`+30%`); `Q4_K_M` `61.3%` accept (`K=8`) | Done |
 | **`v0.9.2`** | **`VkEagleDraft`** fully on Vulkan (`Q8_0`/`Q4_0`), **GPU Verify Batch Argmax** (`B × 8 B`), **Auto-Bypass** (`K=0`) | Draft `10.3 →` **`1.63 ms/tok`** (`6.3×`); `Q4_K_M` `103.4`, `F16` **`77.4 tok/s`** (`2.94×`) | Done |
 | **`v0.9.3`** | **Small-Batch `dp4a` Verify** (`mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a`, `B_TILE=9`, **`56` SPIR-V**) | `bench ngram` **`320.7 tok/s`** (`4.05×`), `EAGLE-3 Q4_K_M` **`131.1 tok/s`** (`1.53×`) | Done |
-| **`v0.10.0`–`v0.10.7`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `60` kernels: per-warp bank-free WMMA FA2, fused `QKV`/`Gate+Up` `cuBLASLt`, precomputed `f64` RoPE, `rmsnorm_f16`/`swiglu_f16`, 4-row/warp `Q6_K` `lm_head`, Split-K-16 Flash-Decoding, WMMA MMQ, `KVBits` Split-K `dp4a`, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Colab T4 (`v0.10.7` verified): **`6/6` parity PASS (`2.33s`)**; `kv=q8: 12,951.6 / 263.0` (`+28.8%` pp / `+4.9%` `d=512`), `pp2048: 8,502.9 / 229.6` (`96.1%` pp / `+5.4%` `d=2048`), `ngram K=8: 425.5` (`1.70×`); `v0.10.5` non-throttled `kv=f16: 12,613.8 / 264.3`, `KVBits: 1,757.8 / 130.8` | **Current** |
+| **`v0.10.0`–`v0.10.7`** | Zero-dep **Native CUDA (`sm_75+`)** (`gpu-cuda = []`, `6` `.cu` / `60` kernels: per-warp bank-free WMMA FA2, fused `QKV`/`Gate+Up` `cuBLASLt`, precomputed `f64` RoPE, `rmsnorm_f16`/`swiglu_f16`, 4-row/warp `Q6_K` `lm_head`, Split-K-16 Flash-Decoding, WMMA MMQ, `KVBits` Split-K `dp4a`, **`CUDA Graphs`**, [Colab 1-click](../notebooks/acme_engine_cuda_colab.ipynb)) | Colab T4 (`v0.10.7` verified): **`6/6` parity PASS (`2.33s`)**; `kv=q8: 12,951.6 / 263.0` (`+28.8%` pp / `+4.9%` `d=512`), `pp2048: 8,502.9 / 229.6` (`96.1%` pp / `+5.4%` `d=2048`), `ngram K=8: 425.5` (`1.70×`), `KVBits: 1,715.4 / 128.0`; `v0.10.5` non-throttled `kv=f16: 12,613.8 / 264.3` | **Current** |
 
 ---
 
@@ -346,7 +346,7 @@ flowchart TD
 | **`kv=f16` (`pp512 / tg128`)** | **`12,613.8 / 264.3 tok/s`** *(`v0.10.5` non-throttled; `v0.10.7` hit `713ms` Colab throttle at `9,931.6 / 253.2`)* | `10,751.3 / 288.5 tok/s` *(`v0.10.5`, `-d 0`)* | **`+17.3%` faster prefill** |
 | **`kv=q8` (`pp2048 / tg128`)** | **`8,502.9 / 229.6 tok/s`** | `8,847.9 / 217.8 tok/s` *(`-d 2048`; `-d 0`: `276.7`)* | **`+5.4%` fair-depth tg** (`96.1%` pp, ~`9.4 ms` delta) |
 | **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`425.5 tok/s`** *(`90.8%` accept; peak `460.9` in `v0.10.5`)* | `250.8 tok/s` *(`-d 512`)* | **`1.70×` faster** |
-| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,757.8 / 130.8 tok/s`** *(`v0.10.5`)* | — | **`56.9×` KV compression** |
+| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,715.4 / 128.0 tok/s`** *(`v0.10.7`; peak `1,757.8 / 130.8` in `v0.10.5`)* | — | **`56.9×` KV compression** |
 
 *(See [`changelog.md`](changelog.md) and [`manual.md §6`](manual.md) for full historical comparisons.)*
 
