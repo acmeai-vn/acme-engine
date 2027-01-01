@@ -216,11 +216,15 @@ pub const SELFTEST_HEAD_DIM: usize = 8;
 pub const SELFTEST_FFN: usize = 64;
 pub const SELFTEST_LAYERS: usize = 1;
 
-/// Dựng model tổng hợp: 1 khối, d=32, 4 đầu q / 2 đầu kv, head_dim=8.
-///
-/// Bảng từ = 256 token byte + `"ch"` + `"<|im_end|>"` (258 token), nên
-/// tokenizer trong file cũng kiểm tra được.
-pub fn selftest_builder() -> Builder {
+/// Dựng model tổng hợp tuỳ kích thước (1+ khối, bảng từ 258 token GPT-2 byte-level).
+pub fn selftest_builder_sized(
+    layers: usize,
+    d_model: usize,
+    ffn: usize,
+    heads: usize,
+    kv_heads: usize,
+    ctx: usize,
+) -> Builder {
     use crate::tokenizer::bytes::byte_to_char;
 
     let mut tokens: Vec<String> = (0..256u32)
@@ -232,10 +236,11 @@ pub fn selftest_builder() -> Builder {
     types.push(1);
     types.push(3);
 
-    let d = SELFTEST_D_MODEL;
-    let q = SELFTEST_HEADS * SELFTEST_HEAD_DIM;
-    let kv = SELFTEST_KV_HEADS * SELFTEST_HEAD_DIM;
-    let i = SELFTEST_FFN;
+    let head_dim = d_model / heads;
+    let d = d_model;
+    let q = heads * head_dim;
+    let kv = kv_heads * head_dim;
+    let i = ffn;
     let v = tokens.len();
 
     // Giá trị giả nhưng xác định: sin/10 để trọng số nằm trong [-0.1, 0.1].
@@ -245,17 +250,17 @@ pub fn selftest_builder() -> Builder {
     let mut b = Builder::new()
         .kv_str("general.architecture", "minimind")
         .kv_str("general.name", "engine-selftest")
-        .kv_u32("minimind.block_count", SELFTEST_LAYERS as u32)
+        .kv_u32("minimind.block_count", layers as u32)
         .kv_u32("minimind.embedding_length", d as u32)
         .kv_u32("minimind.feed_forward_length", i as u32)
-        .kv_u32("minimind.attention.head_count", SELFTEST_HEADS as u32)
-        .kv_u32("minimind.attention.head_count_kv", SELFTEST_KV_HEADS as u32)
-        .kv_u32("minimind.attention.key_length", SELFTEST_HEAD_DIM as u32)
-        .kv_u32("minimind.attention.value_length", SELFTEST_HEAD_DIM as u32)
+        .kv_u32("minimind.attention.head_count", heads as u32)
+        .kv_u32("minimind.attention.head_count_kv", kv_heads as u32)
+        .kv_u32("minimind.attention.key_length", head_dim as u32)
+        .kv_u32("minimind.attention.value_length", head_dim as u32)
         .kv_f32("minimind.attention.layer_norm_rms_epsilon", 1e-6)
         .kv_f32("minimind.rope.freq_base", 1e6)
-        .kv_u32("minimind.rope.dimension_count", SELFTEST_HEAD_DIM as u32)
-        .kv_u32("minimind.context_length", 512)
+        .kv_u32("minimind.rope.dimension_count", head_dim as u32)
+        .kv_u32("minimind.context_length", ctx as u32)
         .kv_u32("minimind.vocab_size", v as u32)
         .kv_bool("minimind.attention.qk_norm", true)
         .kv_bool("minimind.tie_word_embeddings", true)
@@ -269,7 +274,7 @@ pub fn selftest_builder() -> Builder {
         .f32_tensor("token_embd.weight", vec![v, d], small)
         .f32_tensor("output_norm.weight", vec![d], ones);
 
-    for layer in 0..SELFTEST_LAYERS {
+    for layer in 0..layers {
         let p = |s: &str| format!("blk.{layer}.{s}");
         b = b
             .f32_tensor(&p("attn_norm.weight"), vec![d], ones)
@@ -277,8 +282,8 @@ pub fn selftest_builder() -> Builder {
             .f16_tensor(&p("attn_k.weight"), vec![kv, d], small)
             .f16_tensor(&p("attn_v.weight"), vec![kv, d], small)
             .f16_tensor(&p("attn_output.weight"), vec![d, q], small)
-            .f32_tensor(&p("attn_q_norm.weight"), vec![SELFTEST_HEAD_DIM], ones)
-            .f32_tensor(&p("attn_k_norm.weight"), vec![SELFTEST_HEAD_DIM], ones)
+            .f32_tensor(&p("attn_q_norm.weight"), vec![head_dim], ones)
+            .f32_tensor(&p("attn_k_norm.weight"), vec![head_dim], ones)
             .f32_tensor(&p("ffn_norm.weight"), vec![d], ones)
             .f16_tensor(&p("ffn_gate.weight"), vec![i, d], small)
             .f16_tensor(&p("ffn_up.weight"), vec![i, d], small)
@@ -287,8 +292,31 @@ pub fn selftest_builder() -> Builder {
     b
 }
 
-/// Ghi file GGUF tổng hợp ra đĩa. Trả về số byte đã ghi.
-pub fn write_selftest_gguf(path: impl AsRef<Path>) -> Result<usize> {
+/// Dựng model tổng hợp: 1 khối, d=32, 4 đầu q / 2 đầu kv, head_dim=8.
+///
+/// Bảng từ = 256 token byte + `"ch"` + `"<|im_end|>"` (258 token), nên
+/// tokenizer trong file cũng kiểm tra được.
+pub fn selftest_builder() -> Builder {
+    selftest_builder_sized(
+        SELFTEST_LAYERS,
+        SELFTEST_D_MODEL,
+        SELFTEST_FFN,
+        SELFTEST_HEADS,
+        SELFTEST_KV_HEADS,
+        512,
+    )
+}
+
+/// Ghi file GGUF tổng hợp tuỳ kích thước ra đĩa. Trả về số byte đã ghi.
+pub fn write_selftest_gguf_sized(
+    path: impl AsRef<Path>,
+    layers: usize,
+    d_model: usize,
+    ffn: usize,
+    heads: usize,
+    kv_heads: usize,
+    ctx: usize,
+) -> Result<usize> {
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -298,12 +326,25 @@ pub fn write_selftest_gguf(path: impl AsRef<Path>) -> Result<usize> {
             })?;
         }
     }
-    let bytes = selftest_builder().build(32);
+    let bytes = selftest_builder_sized(layers, d_model, ffn, heads, kv_heads, ctx).build(32);
     std::fs::write(path, &bytes).map_err(|source| AppError::Io {
         path: path.display().to_string(),
         source,
     })?;
     Ok(bytes.len())
+}
+
+/// Ghi file GGUF tổng hợp ra đĩa. Trả về số byte đã ghi.
+pub fn write_selftest_gguf(path: impl AsRef<Path>) -> Result<usize> {
+    write_selftest_gguf_sized(
+        path,
+        SELFTEST_LAYERS,
+        SELFTEST_D_MODEL,
+        SELFTEST_FFN,
+        SELFTEST_HEADS,
+        SELFTEST_KV_HEADS,
+        512,
+    )
 }
 
 /// Thông số model 78M Phần A (`docs/B-v1-spec.md §1.3`).

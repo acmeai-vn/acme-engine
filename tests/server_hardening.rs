@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use acme_engine::gguf::GgufFile;
 use acme_engine::gpu_config::DeviceMode;
+use acme_engine::ops::KernelKind;
 use acme_engine::server::{start_server, RunningServer, ServerConfig};
-use acme_engine::testkit::write_selftest_gguf;
+use acme_engine::testkit::{write_selftest_gguf, write_selftest_gguf_sized};
 use acme_engine::{parse_json, JsonValue, SessionOptions};
 
 fn http_send_raw(addr: SocketAddr, req_bytes: &[u8]) -> (u16, String, String) {
@@ -58,6 +59,12 @@ fn spawn_hardened_server(
 fn temp_gguf(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("acme_hard_{tag}_{}.gguf", std::process::id()));
     write_selftest_gguf(&p).unwrap();
+    p
+}
+
+fn temp_sized_gguf(tag: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("acme_hard_{tag}_{}.gguf", std::process::id()));
+    write_selftest_gguf_sized(&p, 4, 128, 256, 4, 2, 512).unwrap();
     p
 }
 
@@ -467,7 +474,7 @@ fn speculative_ngram_streams_incrementally_and_honors_cancel() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc};
 
-    let tmp = temp_gguf("spec_cancel");
+    let tmp = temp_sized_gguf("spec_cancel");
     let sched = SchedulerHandle::start(SchedulerConfig {
         model_path: tmp.clone(),
         model_name: "selftest-spec".into(),
@@ -479,11 +486,13 @@ fn speculative_ngram_streams_incrementally_and_honors_cancel() {
             adaptive: false,
         },
         parallel: 2,
-        total_ctx: 512,
+        total_ctx: 1024,
         prefill_chunk: 32,
         max_queue: 8,
         session_opts: SessionOptions {
             device: DeviceMode::Cpu,
+            threads: Some(1),
+            kernel: KernelKind::Scalar,
             ..Default::default()
         },
     })
@@ -494,8 +503,8 @@ fn speculative_ngram_streams_incrementally_and_honors_cancel() {
     sched
         .submit(GenerationRequest {
             prompt_text: None,
-            prompt_tokens: Some(vec![1, 2, 3, 4, 5, 6, 7, 8]),
-            max_tokens: 32,
+            prompt_tokens: Some(vec![65, 66, 67, 68, 69, 70, 71, 72]),
+            max_tokens: 480,
             sampler: SamplerConfig::greedy(),
             stop_sequences: Vec::new(),
             grammar: RequestGrammar::None,
@@ -515,7 +524,7 @@ fn speculative_ngram_streams_incrementally_and_honors_cancel() {
         StreamEvent::Delta(d) => {
             assert!(!d.is_empty());
             deltas += 1;
-            cancel.store(true, Ordering::Relaxed);
+            cancel.store(true, Ordering::SeqCst);
         }
         StreamEvent::Done { .. } => panic!("received Done before any Delta"),
         StreamEvent::Error(e) => panic!("unexpected error: {e}"),
@@ -531,11 +540,20 @@ fn speculative_ngram_streams_incrementally_and_honors_cancel() {
     }
 
     assert!(deltas >= 1, "expected at least 1 streamed delta");
+    assert!(
+        deltas < 200,
+        "expected early cancel well before max_tokens=480 (deltas={deltas})"
+    );
     assert!(saw_error.is_none(), "unexpected error: {saw_error:?}");
     assert!(
         !saw_done,
         "expected cancelled speculative request to abort before Done (deltas={deltas})"
     );
+
+    let idle_deadline = Instant::now() + Duration::from_millis(500);
+    while sched.metrics.slots_busy.load(Ordering::Relaxed) != 0 && Instant::now() < idle_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(
         sched.metrics.slots_busy.load(Ordering::Relaxed),
         0,
@@ -554,9 +572,9 @@ fn speculative_ngram_interleaves_concurrent_slots_without_blocking() {
     };
     use acme_engine::speculative::SpeculativeConfig;
     use std::sync::atomic::AtomicBool;
-    use std::sync::{mpsc, Arc};
+    use std::sync::{mpsc, Arc, Mutex};
 
-    let tmp = temp_gguf("spec_interleave");
+    let tmp = temp_sized_gguf("spec_interleave");
     let sched = SchedulerHandle::start(SchedulerConfig {
         model_path: tmp.clone(),
         model_name: "selftest-spec-par".into(),
@@ -568,11 +586,13 @@ fn speculative_ngram_interleaves_concurrent_slots_without_blocking() {
             adaptive: false,
         },
         parallel: 2,
-        total_ctx: 512,
+        total_ctx: 1024,
         prefill_chunk: 32,
         max_queue: 8,
         session_opts: SessionOptions {
             device: DeviceMode::Cpu,
+            threads: Some(1),
+            kernel: KernelKind::Scalar,
             ..Default::default()
         },
     })
@@ -581,14 +601,14 @@ fn speculative_ngram_interleaves_concurrent_slots_without_blocking() {
     let (tx_a, rx_a) = mpsc::channel();
     let (tx_b, rx_b) = mpsc::channel();
     for (tx, prompt) in [
-        (tx_a, vec![1, 2, 3, 4, 5, 6, 7, 8]),
-        (tx_b, vec![2, 3, 4, 5, 6, 7, 8, 9]),
+        (tx_a, vec![65, 66, 67, 68, 69, 70, 71, 72]),
+        (tx_b, vec![66, 67, 68, 69, 70, 71, 72, 73]),
     ] {
         sched
             .submit(GenerationRequest {
                 prompt_text: None,
                 prompt_tokens: Some(prompt),
-                max_tokens: 20,
+                max_tokens: 24,
                 sampler: SamplerConfig::greedy(),
                 stop_sequences: Vec::new(),
                 grammar: RequestGrammar::None,
@@ -598,67 +618,71 @@ fn speculative_ngram_interleaves_concurrent_slots_without_blocking() {
             .unwrap();
     }
 
-    let mut a_deltas = 0usize;
-    let mut b_deltas = 0usize;
-    let mut a_done = false;
-    let mut b_done = false;
-    let mut b_delta_before_a_done = false;
-    let mut a_delta_before_b_done = false;
-    let mut a_completion = 0usize;
-    let mut b_completion = 0usize;
+    let timeline = Arc::new(Mutex::new(Vec::<(char, bool)>::new()));
+    let spawn_reader = |tag: char, rx: mpsc::Receiver<StreamEvent>| {
+        let tl = Arc::clone(&timeline);
+        thread::spawn(move || {
+            let mut deltas = 0usize;
+            let mut done = false;
+            let mut completion = 0usize;
+            while let Ok(ev) = rx.recv_timeout(Duration::from_secs(10)) {
+                match ev {
+                    StreamEvent::Delta(_) => {
+                        deltas += 1;
+                        tl.lock().unwrap().push((tag, false));
+                    }
+                    StreamEvent::Done {
+                        completion_tokens, ..
+                    } => {
+                        done = true;
+                        completion = completion_tokens;
+                        tl.lock().unwrap().push((tag, true));
+                        break;
+                    }
+                    StreamEvent::Error(e) => panic!("slot {tag} error: {e}"),
+                }
+            }
+            (deltas, done, completion)
+        })
+    };
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while (!a_done || !b_done) && Instant::now() < deadline {
-        while let Ok(ev) = rx_a.try_recv() {
-            match ev {
-                StreamEvent::Delta(_) => {
-                    a_deltas += 1;
-                    if !b_done {
-                        a_delta_before_b_done = true;
-                    }
-                }
-                StreamEvent::Done {
-                    completion_tokens, ..
-                } => {
-                    a_done = true;
-                    a_completion = completion_tokens;
-                }
-                StreamEvent::Error(e) => panic!("slot A error: {e}"),
-            }
-        }
-        while let Ok(ev) = rx_b.try_recv() {
-            match ev {
-                StreamEvent::Delta(_) => {
-                    b_deltas += 1;
-                    if !a_done {
-                        b_delta_before_a_done = true;
-                    }
-                }
-                StreamEvent::Done {
-                    completion_tokens, ..
-                } => {
-                    b_done = true;
-                    b_completion = completion_tokens;
-                }
-                StreamEvent::Error(e) => panic!("slot B error: {e}"),
-            }
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
+    let ha = spawn_reader('A', rx_a);
+    let hb = spawn_reader('B', rx_b);
+    let (a_deltas, a_done, a_completion) = ha.join().expect("reader A panicked");
+    let (b_deltas, b_done, b_completion) = hb.join().expect("reader B panicked");
 
     assert!(
         a_done && b_done,
         "both slots must finish (a={a_done}, b={b_done})"
     );
-    assert_eq!(a_completion, 20, "slot A completion_tokens={a_completion}");
-    assert_eq!(b_completion, 20, "slot B completion_tokens={b_completion}");
+    assert_eq!(a_completion, 24, "slot A completion_tokens={a_completion}");
+    assert_eq!(b_completion, 24, "slot B completion_tokens={b_completion}");
     assert!(
         a_deltas >= 2 && b_deltas >= 2,
         "expected multi-round deltas: a={a_deltas}, b={b_deltas}"
     );
+
+    let events = timeline.lock().unwrap();
+    let first_a_delta = events
+        .iter()
+        .position(|&(t, is_done)| t == 'A' && !is_done)
+        .expect("missing A delta");
+    let first_b_delta = events
+        .iter()
+        .position(|&(t, is_done)| t == 'B' && !is_done)
+        .expect("missing B delta");
+    let a_done_idx = events
+        .iter()
+        .position(|&(t, is_done)| t == 'A' && is_done)
+        .expect("missing A done");
+    let b_done_idx = events
+        .iter()
+        .position(|&(t, is_done)| t == 'B' && is_done)
+        .expect("missing B done");
+
     assert!(
-        b_delta_before_a_done && a_delta_before_b_done,
-        "expected concurrent speculative slots to interleave (a_before_b={a_delta_before_b_done}, b_before_a={b_delta_before_a_done})"
+        first_b_delta < a_done_idx && first_a_delta < b_done_idx,
+        "expected concurrent speculative slots to interleave: first_a={first_a_delta}, first_b={first_b_delta}, a_done={a_done_idx}, b_done={b_done_idx}"
     );
 
     sched.shutdown();
