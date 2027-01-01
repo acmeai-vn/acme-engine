@@ -508,7 +508,7 @@ Bổ sung 4 shader `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, Wave32 `2
 | EAGLE-3 GPU (`Q8_0`, `K=4`) — `"def fibonacci(n):"` | `57.43` | **`87.92`** | **`1.04×` baseline** |
 | EAGLE-3 GPU (`Q8_0`, adaptive) — ChatML `<think>` | `69.05` | **`78.03`** | `+55.4%` vs `v0.9.1` |
 
-### 6.16 Native CUDA (`v0.10.0`–`v0.11.2` vs. `llama.cpp`, Google Colab NVIDIA Tesla T4)
+### 6.16 Native CUDA (`v0.10.0`–`v0.11.3` vs. `llama.cpp`, Google Colab NVIDIA Tesla T4)
 
 Model: `Qwen3-0.6B-Q4_K_M.gguf` (đơn vị: `tok/s`, `pp / tg`). Số đo chi tiết từng bản xem tại [`changelog.vi.md`](changelog.vi.md).
 
@@ -539,6 +539,14 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` (đơn vị: `tok/s`, `pp / tg`). Số đo chi t
 | `8` | `8/8` | `0` | **`231.3`** | `577.9/1150.0/1155.1` | `17.08/17.21/17.22` | `2209.1` |
 
 *(Hiện `batched_decode_step` ở `src/model/forward.rs` đang fallback tuần tự `sess.step(tok)` trên full-GPU nên `Agg tok/s` đi ngang ở `c=4/8`; GPU Batched Decode là nâng cấp trọng tâm kế tiếp.)*
+
+**Kiểm chứng `Qwen3-4B-Q4_K_M` (`v0.11.3` `33ecda1`, `kv=q8`, `--runs 3`, `rss=5451 MB`, `kv=162.0 MB`):**
+
+| Engine (`Qwen3-4B-Q4_K_M`, `kv=q8`, Colab T4) | `pp512` (`tok/s`) | `tg128` (`tok/s`) | `TTFT` / `TPOT (p50/p95/p99 ms)` | So sánh / Ghi chú |
+|---|---:|---:|---|---|
+| ACME Engine `v0.11.2` (`93c68e9`) | `40.3 ± 3.0` | `47.2 ± 2.7` | `12765.1` / `21.23 (20.95/22.90/23.26)` | Trước bản vá `w_f16_scratch` `32 MiB` |
+| **ACME Engine `v0.11.3` (`33ecda1`)** | **`2,636.7 ± 29.9`** | **`47.1 ± 0.5`** | **`194.5`** / `21.24 (21.27/21.86/21.97)` | **`65.4×` vs `v0.11.2`**, **`+28.7%` pp vs `llama.cpp`** (`80.5%` decode `-d 512`) |
+| `llama.cpp` CUDA (`-ngl 99 -fa 1`) | `2,048.15 ± 7.06` | `62.42 ± 1.11` *(`-d 0`)* · **`58.49 ± 0.63`** *(`-d 512`)* | — | Cùng file `Qwen3-4B-Q4_K_M.gguf` |
 
 ```bash
 # Build & chạy thử trên máy NVIDIA sm_75+ (hoặc mở notebooks/acme_engine_cuda_colab.ipynb trên Colab)

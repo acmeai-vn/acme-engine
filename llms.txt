@@ -36,6 +36,7 @@
 | `kv=q8` (`pp2048 / tg128`) | `16,372.5 / 229.9 tok/s` | `8,944.2 / 220.4 tok/s` (`-d 2048`; `-d 0`: `281.6`) | `+83.1%` (`1.83×`) pp / `+4.3%` fair-depth tg (`tpot p99 = 4.70 ms`, `0 B` stack frame) |
 | `--draft-ngram 3 -k 8 --draft-adaptive` | `448.6 tok/s` (`94.1%` accept) | `254.3 tok/s` (`-d 512`) | `1.76×` faster (`100%` at `K=4`: `385.3`) |
 | `KVBits r=64` (`ctx=2304`, `pp2048/tg128`) | `1,775.1 / 131.7 tok/s` | — | `4.4 MB` KV (`56.9×` compression, `tpot p50 = 7.57 ms`) |
+| `Qwen3-4B-Q4_K_M` (`kv=q8`, `pp512 / tg128`, 3 runs) | `2,636.7 ± 29.9 / 47.1 ± 0.5 tok/s` | `2,048.15 / 58.49 tok/s` (`-d 512`; `-d 0`: `62.42`) | `+28.7%` (`1.29×`) faster prefill (`65.4×` vs `v0.11.2`, `TTFT 194.5 ms`); decode `80.5%` |
 
 ## CLI Subcommands
 
