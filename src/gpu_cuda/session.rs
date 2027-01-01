@@ -949,11 +949,11 @@ impl CudaSession {
             {
                 (self.mods.matvec_q6_k_r4, 16u32)
             } else {
-                    (
-                        self.mods.matvec_fn(mat.ty)?,
-                        CudaModules::matvec_rows_per_block(mat.ty),
-                    )
-                };
+                (
+                    self.mods.matvec_fn(mat.ty)?,
+                    CudaModules::matvec_rows_per_block(mat.ty),
+                )
+            };
             let mut w_p = mat.buf.ptr();
             let mut x_p = match mat.ty {
                 GgmlType::F16 | GgmlType::F32 => x_f32.ptr(),
