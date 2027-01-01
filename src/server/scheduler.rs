@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use crate::eagle3::{Eagle3Config, Eagle3Runner, Eagle3Weights};
+use crate::eagle3::{Eagle3Config, Eagle3Runner, Eagle3SessionState, Eagle3Weights};
 use crate::error::{AppError, Result};
 use crate::gguf::GgufFile;
 use crate::gpu_config::{DeviceMode, GpuOffload};
@@ -21,8 +21,9 @@ use crate::server::metrics::ServerMetrics;
 use crate::server::sse::StopStreamBuffer;
 use crate::server::tools::{compile_tool_grammar_spec, ToolChoice, ToolDef};
 use crate::speculative::{
-    check_vocab_compatibility, PromptLookupConfig, PromptLookupRunner, SpeculativeConfig,
-    SpeculativeRunner, MAX_NGRAM_N, MIN_NGRAM_N,
+    check_vocab_compatibility, PromptLookupConfig, PromptLookupRunner, PromptLookupSessionState,
+    SpeculativeConfig, SpeculativeRunner, SpeculativeSessionState, MAX_DRAFT_TOKENS, MAX_NGRAM_N,
+    MIN_NGRAM_N,
 };
 use crate::thread_pool::ThreadPool;
 use crate::tokenizer::Bpe;
@@ -280,6 +281,20 @@ pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
+enum SlotSpecState {
+    DraftModel {
+        state: SpeculativeSessionState,
+        draft_sampler: Sampler,
+    },
+    PromptLookup {
+        state: PromptLookupSessionState,
+    },
+    Eagle3 {
+        state: Eagle3SessionState,
+        draft_sampler: Sampler,
+    },
+}
+
 struct ActiveTask {
     prompt_tokens: Vec<u32>,
     prefill_pos: usize,
@@ -298,7 +313,7 @@ struct ActiveTask {
     last_logits: Vec<f32>,
     last_argmax_tok: Option<u32>,
     pending_input_tok: Option<u32>,
-    speculative_done: bool,
+    spec_state: Option<SlotSpecState>,
 }
 
 enum SlotPhase {
@@ -309,6 +324,7 @@ enum SlotPhase {
 
 struct Slot<'g, 'm> {
     session: Session<'g, 'm>,
+    draft_session: Option<Session<'g, 'm>>,
     cached_tokens: Vec<u32>,
     phase: SlotPhase,
     last_idle_tick: u64,
@@ -407,9 +423,32 @@ fn run_worker(
                 cfg.session_opts.clone(),
             )
         };
+        let draft_session = match &draft_model {
+            Some(dm) => {
+                let d_res = if slot_idx == 0 {
+                    Session::with_options(dm, slot_ctx, cfg.session_opts.clone())
+                } else {
+                    Session::with_shared_slot(
+                        slots[0].draft_session.as_ref().expect("slot 0 draft"),
+                        dm,
+                        slot_ctx,
+                        cfg.session_opts.clone(),
+                    )
+                };
+                match d_res {
+                    Ok(ds) => Some(ds),
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                }
+            }
+            None => None,
+        };
         match sess_res {
             Ok(session) => slots.push(Slot {
                 session,
+                draft_session,
                 cached_tokens: Vec::with_capacity(slot_ctx),
                 phase: SlotPhase::Idle,
                 last_idle_tick: 0,
@@ -428,17 +467,7 @@ fn run_worker(
         let _ = crate::model::warm_batched_cuda_graphs(&mut s_refs);
     }
 
-    let mut draft_session = match &draft_model {
-        Some(dm) => match Session::with_options(dm, slot_ctx, cfg.session_opts.clone()) {
-            Ok(ds) => Some(ds),
-            Err(e) => {
-                let _ = init_tx.send(Err(e));
-                return;
-            }
-        },
-        None => None,
-    };
-    let mut spec_runner = if draft_session.is_some() {
+    let mut spec_runner = if draft_model.is_some() {
         match SpeculativeRunner::new(cfg.draft_cfg, stop_ids.clone(), target_model.cfg.vocab) {
             Ok(r) => Some(r),
             Err(e) => {
@@ -513,6 +542,7 @@ fn run_worker(
     );
     let mut waiting: std::collections::VecDeque<(GenerationRequest, Instant)> =
         std::collections::VecDeque::new();
+    let mut round_out: Vec<u32> = Vec::with_capacity(MAX_DRAFT_TOKENS + 1);
     let mut tick: u64 = 0;
 
     loop {
@@ -557,7 +587,7 @@ fn run_worker(
 
         // 2) Nhận request từ hàng đợi vào slot Idle có Prefix dài nhất
         let speculative_mode =
-            draft_session.is_some() || prompt_lookup_runner.is_some() || eagle3_runner.is_some();
+            spec_runner.is_some() || prompt_lookup_runner.is_some() || eagle3_runner.is_some();
         while waiting.front().is_some() {
             if waiting
                 .front()
@@ -632,8 +662,10 @@ fn run_worker(
             }
         }
 
-        // 4) Nếu đang chạy Speculative (`--draft-model`), xử lý các slot chưa hoàn tất qua SpeculativeRunner
-        if let (Some(dsess), Some(runner)) = (draft_session.as_mut(), spec_runner.as_mut()) {
+        // 4) Chế độ Speculative (`--draft-model` / `--draft-ngram` / `--eagle3`):
+        //    mỗi tick chạy tối đa 1 vòng draft-verify cho từng slot đang Decoding để
+        //    stream token ngay lập tức, xen kẽ slot không chặn, và huỷ sớm khi client ngắt.
+        if speculative_mode {
             for slot in &mut slots {
                 if !matches!(slot.phase, SlotPhase::Decoding) {
                     continue;
@@ -641,422 +673,371 @@ fn run_worker(
                 let Some(mut task) = slot.active.take() else {
                     continue;
                 };
-                if task.speculative_done {
-                    slot.active = Some(task);
+                if task.cancel_flag.load(Ordering::Relaxed) {
+                    slot.phase = SlotPhase::Idle;
+                    slot.last_idle_tick = tick;
                     continue;
                 }
-                dsess.reset();
-                let mut d_sampler =
-                    Sampler::new(target_model.cfg.vocab, task.sampler.config().clone());
-                let g_opt = task.matcher.as_mut().map(|g| (g, &trie));
-                slot.session.reset();
-                slot.cached_tokens.clear();
-                let prev_drafted = runner.stats.drafted;
-                let prev_accepted = runner.stats.accepted;
-                match runner.generate(
-                    dsess,
-                    &mut slot.session,
-                    &bpe,
-                    &task.prompt_tokens,
-                    task.max_tokens,
-                    &mut d_sampler,
-                    &mut task.sampler,
-                    g_opt,
-                ) {
-                    Ok(gen_toks) => {
-                        let ttft_ms =
-                            (task.started_at.elapsed().as_secs_f64() * 1e3).round() as u64;
-                        metrics
-                            .prefill_tokens_total
-                            .fetch_add(task.prompt_tokens.len() as u64, Ordering::Relaxed);
-                        metrics.ttft_ms.observe(ttft_ms);
-                        if gen_toks.len() > 1 {
-                            metrics.tpot_ms.observe(ttft_ms / gen_toks.len() as u64);
-                        }
-                        metrics.speculative_drafted_total.fetch_add(
-                            (runner.stats.drafted - prev_drafted) as u64,
-                            Ordering::Relaxed,
-                        );
-                        metrics.speculative_accepted_total.fetch_add(
-                            (runner.stats.accepted - prev_accepted) as u64,
-                            Ordering::Relaxed,
-                        );
-                        if slot.session.shift_count() > 0 {
-                            slot.cached_tokens.clear();
-                        } else {
-                            slot.cached_tokens.extend_from_slice(&task.prompt_tokens);
-                            slot.cached_tokens.extend_from_slice(&gen_toks);
-                        }
-                        let mut finish_reason: &'static str = "length";
-                        for &tok in &gen_toks {
-                            if stop_ids.contains(&tok) {
-                                finish_reason = "stop";
-                                break;
+                if task.max_tokens == 0 {
+                    let _ = task.event_tx.send(StreamEvent::Done {
+                        finish_reason: "length",
+                        prompt_tokens: task.prompt_tokens.len(),
+                        completion_tokens: 0,
+                        prefilled_tokens: 0,
+                        raw_text: String::new(),
+                    });
+                    slot.phase = SlotPhase::Idle;
+                    slot.last_idle_tick = tick;
+                    continue;
+                }
+
+                round_out.clear();
+                let mut err_msg: Option<String> = None;
+                let mut runner_done = false;
+
+                if task.spec_state.is_none() {
+                    slot.session.reset();
+                    slot.cached_tokens.clear();
+                    if let (Some(dsess), Some(_runner)) =
+                        (slot.draft_session.as_mut(), spec_runner.as_ref())
+                    {
+                        dsess.reset();
+                        match SpeculativeRunner::start_session(
+                            dsess,
+                            &mut slot.session,
+                            &task.prompt_tokens,
+                        ) {
+                            Ok(state) => {
+                                let prefilled = task.prompt_tokens.len().saturating_sub(1);
+                                task.prefilled_new_tokens = prefilled;
+                                metrics
+                                    .prefill_tokens_total
+                                    .fetch_add(prefilled as u64, Ordering::Relaxed);
+                                let draft_sampler = Sampler::new(
+                                    target_model.cfg.vocab,
+                                    task.sampler.config().clone(),
+                                );
+                                task.spec_state = Some(SlotSpecState::DraftModel {
+                                    state,
+                                    draft_sampler,
+                                });
                             }
-                            let (delta, hit_stop) = task.stop_buf.push_token(&bpe, tok);
-                            if !delta.is_empty() {
-                                task.raw_text.push_str(&delta);
-                                let _ = task.event_tx.send(StreamEvent::Delta(delta));
-                            }
-                            task.generated.push(tok);
-                            if hit_stop {
-                                finish_reason = "stop";
-                                break;
-                            }
+                            Err(e) => err_msg = Some(e.to_string()),
                         }
-                        if finish_reason == "length" {
-                            let tail = task.stop_buf.finish(&bpe);
-                            if !tail.is_empty() {
-                                task.raw_text.push_str(&tail);
-                                let _ = task.event_tx.send(StreamEvent::Delta(tail));
+                    } else if prompt_lookup_runner.is_some() {
+                        match PromptLookupRunner::start_session(
+                            &mut slot.session,
+                            &task.prompt_tokens,
+                        ) {
+                            Ok(state) => {
+                                let prefilled = task.prompt_tokens.len().saturating_sub(1);
+                                task.prefilled_new_tokens = prefilled;
+                                metrics
+                                    .prefill_tokens_total
+                                    .fetch_add(prefilled as u64, Ordering::Relaxed);
+                                task.spec_state = Some(SlotSpecState::PromptLookup { state });
                             }
+                            Err(e) => err_msg = Some(e.to_string()),
                         }
-                        metrics
-                            .decode_tokens_total
-                            .fetch_add(task.generated.len() as u64, Ordering::Relaxed);
-                        let _ = task.event_tx.send(StreamEvent::Done {
-                            finish_reason,
-                            prompt_tokens: task.prompt_tokens.len(),
-                            completion_tokens: task.generated.len(),
-                            prefilled_tokens: task.prompt_tokens.len(),
-                            raw_text: task.raw_text,
-                        });
+                    } else if let (Some(e3w), Some(runner)) =
+                        (eagle3_weights.as_ref(), eagle3_runner.as_mut())
+                    {
+                        let g_opt = task.matcher.as_mut().map(|g| (g, &trie));
+                        match runner.start_session(
+                            &mut slot.session,
+                            e3w,
+                            &bpe,
+                            &task.prompt_tokens,
+                            task.max_tokens,
+                            &mut task.sampler,
+                            g_opt,
+                            &mut round_out,
+                        ) {
+                            Ok(state) => {
+                                let prefilled = task.prompt_tokens.len();
+                                task.prefilled_new_tokens = prefilled;
+                                metrics
+                                    .prefill_tokens_total
+                                    .fetch_add(prefilled as u64, Ordering::Relaxed);
+                                runner_done = state.done;
+                                let draft_sampler =
+                                    Sampler::new(e3w.draft_vocab, task.sampler.config().clone());
+                                task.spec_state = Some(SlotSpecState::Eagle3 {
+                                    state,
+                                    draft_sampler,
+                                });
+                            }
+                            Err(e) => err_msg = Some(e.to_string()),
+                        }
                     }
-                    Err(e) => {
-                        let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
+                } else {
+                    match task.spec_state.as_mut() {
+                        Some(SlotSpecState::DraftModel {
+                            state,
+                            draft_sampler,
+                        }) => {
+                            if let (Some(dsess), Some(runner)) =
+                                (slot.draft_session.as_mut(), spec_runner.as_mut())
+                            {
+                                let prev_drafted = runner.stats.drafted;
+                                let prev_accepted = runner.stats.accepted;
+                                let g_opt = task.matcher.as_mut().map(|g| (g, &trie));
+                                match runner.step_round(
+                                    state,
+                                    dsess,
+                                    &mut slot.session,
+                                    &bpe,
+                                    task.max_tokens,
+                                    draft_sampler,
+                                    &mut task.sampler,
+                                    g_opt,
+                                    &mut round_out,
+                                ) {
+                                    Ok(done) => {
+                                        runner_done = done;
+                                        metrics.speculative_drafted_total.fetch_add(
+                                            (runner.stats.drafted - prev_drafted) as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                        metrics.speculative_accepted_total.fetch_add(
+                                            (runner.stats.accepted - prev_accepted) as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                    Err(e) => err_msg = Some(e.to_string()),
+                                }
+                            }
+                        }
+                        Some(SlotSpecState::PromptLookup { state }) => {
+                            if let Some(runner) = prompt_lookup_runner.as_mut() {
+                                let prev_drafted = runner.stats.drafted;
+                                let prev_accepted = runner.stats.accepted;
+                                let g_opt = task.matcher.as_mut().map(|g| (g, &trie));
+                                match runner.step_round(
+                                    state,
+                                    &mut slot.session,
+                                    &bpe,
+                                    task.max_tokens,
+                                    &mut task.sampler,
+                                    g_opt,
+                                    &mut round_out,
+                                ) {
+                                    Ok(done) => {
+                                        runner_done = done;
+                                        metrics.speculative_drafted_total.fetch_add(
+                                            (runner.stats.drafted - prev_drafted) as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                        metrics.speculative_accepted_total.fetch_add(
+                                            (runner.stats.accepted - prev_accepted) as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                    Err(e) => err_msg = Some(e.to_string()),
+                                }
+                            }
+                        }
+                        Some(SlotSpecState::Eagle3 {
+                            state,
+                            draft_sampler,
+                        }) => {
+                            if let (Some(e3w), Some(runner)) =
+                                (eagle3_weights.as_ref(), eagle3_runner.as_mut())
+                            {
+                                let prev_drafted = runner.stats.drafted;
+                                let prev_accepted = runner.stats.accepted;
+                                let g_opt = task.matcher.as_mut().map(|g| (g, &trie));
+                                match runner.step_round(
+                                    state,
+                                    &mut slot.session,
+                                    e3w,
+                                    &bpe,
+                                    task.max_tokens,
+                                    draft_sampler,
+                                    &mut task.sampler,
+                                    g_opt,
+                                    &mut round_out,
+                                ) {
+                                    Ok(done) => {
+                                        runner_done = done;
+                                        metrics.speculative_drafted_total.fetch_add(
+                                            (runner.stats.drafted - prev_drafted) as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                        metrics.speculative_accepted_total.fetch_add(
+                                            (runner.stats.accepted - prev_accepted) as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                    Err(e) => err_msg = Some(e.to_string()),
+                                }
+                            }
+                        }
+                        None => {}
                     }
                 }
-                task.speculative_done = true;
-                slot.phase = SlotPhase::Idle;
-                slot.last_idle_tick = tick;
+
+                if let Some(msg) = err_msg {
+                    let _ = task.event_tx.send(StreamEvent::Error(msg));
+                    slot.phase = SlotPhase::Idle;
+                    slot.last_idle_tick = tick;
+                    continue;
+                }
+
+                let finished = emit_speculative_tokens(
+                    slot,
+                    &mut task,
+                    &round_out,
+                    runner_done,
+                    &bpe,
+                    &stop_ids,
+                    &metrics,
+                );
+                if finished {
+                    slot.phase = SlotPhase::Idle;
+                    slot.last_idle_tick = tick;
+                } else {
+                    slot.active = Some(task);
+                }
             }
         }
 
-        // 4b) Nếu đang chạy Prompt Lookup Speculative (`--draft-ngram`), xử lý tương tự 1 lượt GPU verify
-        if let Some(runner) = prompt_lookup_runner.as_mut() {
-            for slot in &mut slots {
-                if !matches!(slot.phase, SlotPhase::Decoding) {
-                    continue;
-                }
-                let Some(mut task) = slot.active.take() else {
-                    continue;
-                };
-                if task.speculative_done {
-                    slot.active = Some(task);
-                    continue;
-                }
-                let g_opt = task.matcher.as_mut().map(|g| (g, &trie));
-                slot.session.reset();
-                slot.cached_tokens.clear();
-                let prev_drafted = runner.stats.drafted;
-                let prev_accepted = runner.stats.accepted;
-                match runner.generate(
-                    &mut slot.session,
-                    &bpe,
-                    &task.prompt_tokens,
-                    task.max_tokens,
-                    &mut task.sampler,
-                    g_opt,
-                ) {
-                    Ok(gen_toks) => {
-                        let ttft_ms =
-                            (task.started_at.elapsed().as_secs_f64() * 1e3).round() as u64;
-                        metrics
-                            .prefill_tokens_total
-                            .fetch_add(task.prompt_tokens.len() as u64, Ordering::Relaxed);
-                        metrics.ttft_ms.observe(ttft_ms);
-                        if gen_toks.len() > 1 {
-                            metrics.tpot_ms.observe(ttft_ms / gen_toks.len() as u64);
-                        }
-                        metrics.speculative_drafted_total.fetch_add(
-                            (runner.stats.drafted - prev_drafted) as u64,
-                            Ordering::Relaxed,
-                        );
-                        metrics.speculative_accepted_total.fetch_add(
-                            (runner.stats.accepted - prev_accepted) as u64,
-                            Ordering::Relaxed,
-                        );
-                        if slot.session.shift_count() > 0 {
-                            slot.cached_tokens.clear();
-                        } else {
-                            slot.cached_tokens.extend_from_slice(&task.prompt_tokens);
-                            slot.cached_tokens.extend_from_slice(&gen_toks);
-                        }
-                        let mut finish_reason: &'static str = "length";
-                        for &tok in &gen_toks {
-                            if stop_ids.contains(&tok) {
-                                finish_reason = "stop";
-                                break;
-                            }
-                            let (delta, hit_stop) = task.stop_buf.push_token(&bpe, tok);
-                            if !delta.is_empty() {
-                                task.raw_text.push_str(&delta);
-                                let _ = task.event_tx.send(StreamEvent::Delta(delta));
-                            }
-                            task.generated.push(tok);
-                            if hit_stop {
-                                finish_reason = "stop";
-                                break;
-                            }
-                        }
-                        if finish_reason == "length" {
-                            let tail = task.stop_buf.finish(&bpe);
-                            if !tail.is_empty() {
-                                task.raw_text.push_str(&tail);
-                                let _ = task.event_tx.send(StreamEvent::Delta(tail));
-                            }
-                        }
-                        metrics
-                            .decode_tokens_total
-                            .fetch_add(task.generated.len() as u64, Ordering::Relaxed);
-                        let _ = task.event_tx.send(StreamEvent::Done {
-                            finish_reason,
-                            prompt_tokens: task.prompt_tokens.len(),
-                            completion_tokens: task.generated.len(),
-                            prefilled_tokens: task.prompt_tokens.len(),
-                            raw_text: task.raw_text,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
-                    }
-                }
-                task.speculative_done = true;
-                slot.phase = SlotPhase::Idle;
-                slot.last_idle_tick = tick;
-            }
-        }
-
-        // 4c) Nếu đang chạy EAGLE-3 1-layer sidecar (`--eagle3`)
-        if let (Some(e3w), Some(runner)) = (eagle3_weights.as_ref(), eagle3_runner.as_mut()) {
-            for slot in &mut slots {
-                if !matches!(slot.phase, SlotPhase::Decoding) {
-                    continue;
-                }
-                let Some(mut task) = slot.active.take() else {
-                    continue;
-                };
-                if task.speculative_done {
-                    slot.active = Some(task);
-                    continue;
-                }
-                let mut d_sampler = Sampler::new(e3w.draft_vocab, task.sampler.config().clone());
-                let g_opt = task.matcher.as_mut().map(|g| (g, &trie));
-                slot.session.reset();
-                slot.cached_tokens.clear();
-                let prev_drafted = runner.stats.drafted;
-                let prev_accepted = runner.stats.accepted;
-                match runner.generate(
-                    &mut slot.session,
-                    e3w,
-                    &bpe,
-                    &task.prompt_tokens,
-                    task.max_tokens,
-                    &mut d_sampler,
-                    &mut task.sampler,
-                    g_opt,
-                ) {
-                    Ok(gen_toks) => {
-                        let ttft_ms =
-                            (task.started_at.elapsed().as_secs_f64() * 1e3).round() as u64;
-                        metrics
-                            .prefill_tokens_total
-                            .fetch_add(task.prompt_tokens.len() as u64, Ordering::Relaxed);
-                        metrics.ttft_ms.observe(ttft_ms);
-                        if gen_toks.len() > 1 {
-                            metrics.tpot_ms.observe(ttft_ms / gen_toks.len() as u64);
-                        }
-                        metrics.speculative_drafted_total.fetch_add(
-                            (runner.stats.drafted - prev_drafted) as u64,
-                            Ordering::Relaxed,
-                        );
-                        metrics.speculative_accepted_total.fetch_add(
-                            (runner.stats.accepted - prev_accepted) as u64,
-                            Ordering::Relaxed,
-                        );
-                        if slot.session.shift_count() > 0 {
-                            slot.cached_tokens.clear();
-                        } else {
-                            slot.cached_tokens.extend_from_slice(&task.prompt_tokens);
-                            slot.cached_tokens.extend_from_slice(&gen_toks);
-                        }
-                        let mut finish_reason: &'static str = "length";
-                        for &tok in &gen_toks {
-                            if stop_ids.contains(&tok) {
-                                finish_reason = "stop";
-                                break;
-                            }
-                            let (delta, hit_stop) = task.stop_buf.push_token(&bpe, tok);
-                            if !delta.is_empty() {
-                                task.raw_text.push_str(&delta);
-                                let _ = task.event_tx.send(StreamEvent::Delta(delta));
-                            }
-                            task.generated.push(tok);
-                            if hit_stop {
-                                finish_reason = "stop";
-                                break;
-                            }
-                        }
-                        if finish_reason == "length" {
-                            let tail = task.stop_buf.finish(&bpe);
-                            if !tail.is_empty() {
-                                task.raw_text.push_str(&tail);
-                                let _ = task.event_tx.send(StreamEvent::Delta(tail));
-                            }
-                        }
-                        metrics
-                            .decode_tokens_total
-                            .fetch_add(task.generated.len() as u64, Ordering::Relaxed);
-                        let _ = task.event_tx.send(StreamEvent::Done {
-                            finish_reason,
-                            prompt_tokens: task.prompt_tokens.len(),
-                            completion_tokens: task.generated.len(),
-                            prefilled_tokens: task.prompt_tokens.len(),
-                            raw_text: task.raw_text,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
-                    }
-                }
-                task.speculative_done = true;
-                slot.phase = SlotPhase::Idle;
-                slot.last_idle_tick = tick;
-            }
-        }
-
-        // 5) Lấy mẫu token tiếp theo từ `last_logits` cho mọi slot đang `Decoding`
+        // 5) Lấy mẫu token tiếp theo từ `last_logits` cho mọi slot đang `Decoding` (chế độ thường)
         let mut step_indices: Vec<usize> = Vec::new();
         let mut step_tokens: Vec<u32> = Vec::new();
 
-        for (idx, slot) in slots.iter_mut().enumerate() {
-            if !matches!(slot.phase, SlotPhase::Decoding) {
-                continue;
-            }
-            let Some(mut task) = slot.active.take() else {
-                continue;
-            };
-            if task.cancel_flag.load(Ordering::Relaxed) {
-                slot.phase = SlotPhase::Idle;
-                slot.last_idle_tick = tick;
-                continue;
-            }
-            if task.max_tokens == 0 {
-                let _ = task.event_tx.send(StreamEvent::Done {
-                    finish_reason: "length",
-                    prompt_tokens: task.prompt_tokens.len(),
-                    completion_tokens: 0,
-                    prefilled_tokens: task.prefilled_new_tokens,
-                    raw_text: String::new(),
-                });
-                slot.phase = SlotPhase::Idle;
-                slot.last_idle_tick = tick;
-                continue;
-            }
+        if !speculative_mode {
+            for (idx, slot) in slots.iter_mut().enumerate() {
+                if !matches!(slot.phase, SlotPhase::Decoding) {
+                    continue;
+                }
+                let Some(mut task) = slot.active.take() else {
+                    continue;
+                };
+                if task.cancel_flag.load(Ordering::Relaxed) {
+                    slot.phase = SlotPhase::Idle;
+                    slot.last_idle_tick = tick;
+                    continue;
+                }
+                if task.max_tokens == 0 {
+                    let _ = task.event_tx.send(StreamEvent::Done {
+                        finish_reason: "length",
+                        prompt_tokens: task.prompt_tokens.len(),
+                        completion_tokens: 0,
+                        prefilled_tokens: task.prefilled_new_tokens,
+                        raw_text: String::new(),
+                    });
+                    slot.phase = SlotPhase::Idle;
+                    slot.last_idle_tick = tick;
+                    continue;
+                }
 
-            let sample_res = if task.matcher.is_none() && task.sampler.is_greedy() {
-                if let Some(tok) = task.last_argmax_tok.take() {
-                    Ok(tok)
+                let sample_res = if task.matcher.is_none() && task.sampler.is_greedy() {
+                    if let Some(tok) = task.last_argmax_tok.take() {
+                        Ok(tok)
+                    } else {
+                        task.sampler
+                            .sample_with_mask(&task.last_logits, &task.generated, None)
+                    }
                 } else {
-                    task.sampler
-                        .sample_with_mask(&task.last_logits, &task.generated, None)
-                }
-            } else {
-                task.last_argmax_tok = None;
-                match task.matcher.as_mut() {
-                    Some(gm) => match gm.compute_mask(&trie) {
-                        Ok(mask) => {
+                    task.last_argmax_tok = None;
+                    match task.matcher.as_mut() {
+                        Some(gm) => match gm.compute_mask(&trie) {
+                            Ok(mask) => task.sampler.sample_with_mask(
+                                &task.last_logits,
+                                &task.generated,
+                                mask,
+                            ),
+                            Err(e) => Err(e),
+                        },
+                        None => {
                             task.sampler
-                                .sample_with_mask(&task.last_logits, &task.generated, mask)
+                                .sample_with_mask(&task.last_logits, &task.generated, None)
                         }
-                        Err(e) => Err(e),
-                    },
-                    None => task
-                        .sampler
-                        .sample_with_mask(&task.last_logits, &task.generated, None),
-                }
-            };
+                    }
+                };
 
-            let tok = match sample_res {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
-                    slot.phase = SlotPhase::Idle;
-                    slot.last_idle_tick = tick;
-                    continue;
-                }
-            };
+                let tok = match sample_res {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
+                        slot.phase = SlotPhase::Idle;
+                        slot.last_idle_tick = tick;
+                        continue;
+                    }
+                };
 
-            if let Some(gm) = task.matcher.as_mut() {
-                if let Err(e) = gm.advance_token(&bpe, tok) {
-                    let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
-                    slot.phase = SlotPhase::Idle;
-                    slot.last_idle_tick = tick;
-                    continue;
+                if let Some(gm) = task.matcher.as_mut() {
+                    if let Err(e) = gm.advance_token(&bpe, tok) {
+                        let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
+                        slot.phase = SlotPhase::Idle;
+                        slot.last_idle_tick = tick;
+                        continue;
+                    }
                 }
-            }
 
-            let now = Instant::now();
-            if !task.first_tok_recorded {
-                task.first_tok_recorded = true;
-                metrics
-                    .ttft_ms
-                    .observe(now.duration_since(task.started_at).as_millis() as u64);
-            } else if let Some(prev) = task.last_tok_at {
-                metrics
-                    .tpot_ms
-                    .observe(now.duration_since(prev).as_millis() as u64);
-            }
-            task.last_tok_at = Some(now);
+                let now = Instant::now();
+                if !task.first_tok_recorded {
+                    task.first_tok_recorded = true;
+                    metrics
+                        .ttft_ms
+                        .observe(now.duration_since(task.started_at).as_millis() as u64);
+                } else if let Some(prev) = task.last_tok_at {
+                    metrics
+                        .tpot_ms
+                        .observe(now.duration_since(prev).as_millis() as u64);
+                }
+                task.last_tok_at = Some(now);
 
-            let mut finish_reason: Option<&'static str> = None;
-            if stop_ids.contains(&tok) {
-                let tail = task.stop_buf.finish(&bpe);
-                if !tail.is_empty() {
-                    task.raw_text.push_str(&tail);
-                    let _ = task.event_tx.send(StreamEvent::Delta(tail));
-                }
-                finish_reason = Some("stop");
-            } else {
-                task.generated.push(tok);
-                metrics.decode_tokens_total.fetch_add(1, Ordering::Relaxed);
-                let (delta, hit_stop) = task.stop_buf.push_token(&bpe, tok);
-                if !delta.is_empty() {
-                    task.raw_text.push_str(&delta);
-                    let _ = task.event_tx.send(StreamEvent::Delta(delta));
-                }
-                if hit_stop {
-                    finish_reason = Some("stop");
-                } else if task.generated.len() >= task.max_tokens
-                    || (slot.session.pos() >= slot_ctx
-                        && matches!(slot.session.kv_mode(), KvMode::Strict))
-                {
+                let mut finish_reason: Option<&'static str> = None;
+                if stop_ids.contains(&tok) {
                     let tail = task.stop_buf.finish(&bpe);
                     if !tail.is_empty() {
                         task.raw_text.push_str(&tail);
                         let _ = task.event_tx.send(StreamEvent::Delta(tail));
                     }
-                    finish_reason = Some("length");
+                    finish_reason = Some("stop");
+                } else {
+                    task.generated.push(tok);
+                    metrics.decode_tokens_total.fetch_add(1, Ordering::Relaxed);
+                    let (delta, hit_stop) = task.stop_buf.push_token(&bpe, tok);
+                    if !delta.is_empty() {
+                        task.raw_text.push_str(&delta);
+                        let _ = task.event_tx.send(StreamEvent::Delta(delta));
+                    }
+                    if hit_stop {
+                        finish_reason = Some("stop");
+                    } else if task.generated.len() >= task.max_tokens
+                        || (slot.session.pos() >= slot_ctx
+                            && matches!(slot.session.kv_mode(), KvMode::Strict))
+                    {
+                        let tail = task.stop_buf.finish(&bpe);
+                        if !tail.is_empty() {
+                            task.raw_text.push_str(&tail);
+                            let _ = task.event_tx.send(StreamEvent::Delta(tail));
+                        }
+                        finish_reason = Some("length");
+                    }
                 }
-            }
 
-            if let Some(reason) = finish_reason {
-                let _ = task.event_tx.send(StreamEvent::Done {
-                    finish_reason: reason,
-                    prompt_tokens: task.prompt_tokens.len(),
-                    completion_tokens: task.generated.len(),
-                    prefilled_tokens: task.prefilled_new_tokens,
-                    raw_text: task.raw_text,
-                });
-                slot.phase = SlotPhase::Idle;
-                slot.last_idle_tick = tick;
-                continue;
-            }
+                if let Some(reason) = finish_reason {
+                    let _ = task.event_tx.send(StreamEvent::Done {
+                        finish_reason: reason,
+                        prompt_tokens: task.prompt_tokens.len(),
+                        completion_tokens: task.generated.len(),
+                        prefilled_tokens: task.prefilled_new_tokens,
+                        raw_text: task.raw_text,
+                    });
+                    slot.phase = SlotPhase::Idle;
+                    slot.last_idle_tick = tick;
+                    continue;
+                }
 
-            task.pending_input_tok = Some(tok);
-            slot.active = Some(task);
-            step_indices.push(idx);
-            step_tokens.push(tok);
+                task.pending_input_tok = Some(tok);
+                slot.active = Some(task);
+                step_indices.push(idx);
+                step_tokens.push(tok);
+            }
         }
 
         // 6) Gộp lô `batched_decode_step` (ưu tiên GPU Argmax fast path khi mọi slot greedy & không grammar)
@@ -1214,6 +1195,104 @@ fn run_worker(
         metrics.slots_busy.store(busy_now, Ordering::Relaxed);
         metrics.requests_active.store(busy_now, Ordering::Relaxed);
     }
+}
+
+/// Phát từng token vừa sinh trong 1 vòng speculative, ghi nhận TTFT/TPOT thật và dừng sớm khi huỷ/ngắt kết nối.
+/// Trả về `true` khi slot đã hoàn tất (hoặc bị huỷ) và sẵn sàng về `Idle`.
+fn emit_speculative_tokens(
+    slot: &mut Slot<'_, '_>,
+    task: &mut ActiveTask,
+    round_tokens: &[u32],
+    runner_done: bool,
+    bpe: &Bpe,
+    stop_ids: &[u32],
+    metrics: &ServerMetrics,
+) -> bool {
+    if task.cancel_flag.load(Ordering::Relaxed) {
+        return true;
+    }
+
+    if !round_tokens.is_empty() {
+        let now = Instant::now();
+        if !task.first_tok_recorded {
+            task.first_tok_recorded = true;
+            metrics
+                .ttft_ms
+                .observe(now.duration_since(task.started_at).as_millis() as u64);
+        } else if let Some(prev) = task.last_tok_at {
+            let per_tok = now.duration_since(prev).as_millis() as u64 / round_tokens.len() as u64;
+            metrics.tpot_ms.observe(per_tok);
+        }
+        task.last_tok_at = Some(now);
+    }
+
+    let mut finish_reason: Option<&'static str> = None;
+    let mut needs_tail_flush = false;
+
+    for &tok in round_tokens {
+        if task.cancel_flag.load(Ordering::Relaxed) {
+            return true;
+        }
+        if stop_ids.contains(&tok) {
+            finish_reason = Some("stop");
+            needs_tail_flush = true;
+            break;
+        }
+        let (delta, hit_stop) = task.stop_buf.push_token(bpe, tok);
+        if !delta.is_empty() {
+            task.raw_text.push_str(&delta);
+            if task.event_tx.send(StreamEvent::Delta(delta)).is_err() {
+                return true;
+            }
+        }
+        task.generated.push(tok);
+        metrics.decode_tokens_total.fetch_add(1, Ordering::Relaxed);
+        if hit_stop {
+            finish_reason = Some("stop");
+            break;
+        }
+        if task.generated.len() >= task.max_tokens {
+            finish_reason = Some("length");
+            needs_tail_flush = true;
+            break;
+        }
+    }
+
+    if finish_reason.is_none() && runner_done {
+        finish_reason = Some("length");
+        needs_tail_flush = true;
+    }
+
+    let Some(reason) = finish_reason else {
+        return false;
+    };
+
+    if needs_tail_flush {
+        let tail = task.stop_buf.finish(bpe);
+        if !tail.is_empty() {
+            task.raw_text.push_str(&tail);
+            if task.event_tx.send(StreamEvent::Delta(tail)).is_err() {
+                return true;
+            }
+        }
+    }
+
+    if slot.session.shift_count() > 0 {
+        slot.cached_tokens.clear();
+    } else {
+        slot.cached_tokens.clear();
+        slot.cached_tokens.extend_from_slice(&task.prompt_tokens);
+        slot.cached_tokens.extend_from_slice(&task.generated);
+    }
+
+    let _ = task.event_tx.send(StreamEvent::Done {
+        finish_reason: reason,
+        prompt_tokens: task.prompt_tokens.len(),
+        completion_tokens: task.generated.len(),
+        prefilled_tokens: task.prefilled_new_tokens,
+        raw_text: std::mem::take(&mut task.raw_text),
+    });
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1380,6 +1459,6 @@ fn admit_request(
         last_logits: Vec::new(),
         last_argmax_tok: None,
         pending_input_tok: None,
-        speculative_done: false,
+        spec_state: None,
     });
 }

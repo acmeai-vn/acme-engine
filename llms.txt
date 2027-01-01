@@ -41,7 +41,7 @@
 
 ## CLI Subcommands
 
-- `acme-engine serve` — Hardened OpenAI-compatible HTTP/1.1 + SSE server with bounded worker pool (`--max-connections`, `--http-workers`, `--write-timeout-ms`), continuous batching, prefix cache, and lock-free `acme_*` Prometheus histograms (`/metrics`: `acme_ttft_ms`, `acme_tpot_ms`, `acme_queue_wait_ms`)
+- `acme-engine serve` — Hardened OpenAI-compatible HTTP/1.1 + SSE server with bounded worker pool (`--max-connections`, `--http-workers`, `--write-timeout-ms`), continuous batching, non-blocking per-round speculative streaming/cancellation (`--draft-model`, `--draft-ngram`, `--eagle3`), prefix cache, and lock-free `acme_*` Prometheus histograms (`/metrics`: `acme_ttft_ms`, `acme_tpot_ms`, `acme_queue_wait_ms`)
 - `acme-engine chat` — Interactive terminal REPL chat
 - `acme-engine generate` — Single-prompt generation with sampling, grammar/JSON Schema, EAGLE-3, or N-gram drafting
 - `acme-engine inspect` — Inspect GGUF metadata, tensor types, and RAM estimate

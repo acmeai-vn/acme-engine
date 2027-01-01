@@ -896,18 +896,42 @@ impl Eagle3State {
 }
 
 /// Bộ điều phối EAGLE-3 Speculative Decoding (`0 unsafe`).
+enum Eagle3SessionMode {
+    Gpu {
+        cur_feat_3d: Vec<f32>,
+        pending_tap: Option<usize>,
+        draft_logits_buf: Vec<f32>,
+        fast_gpu_argmax: bool,
+    },
+    Cpu {
+        draft: Box<Eagle3State>,
+        fused_feat: Vec<f32>,
+        cur_draft_feat: Vec<f32>,
+        cur_feat: Vec<f32>,
+        rope_layout: RopeLayout,
+    },
+}
+
+/// Trạng thái từng slot khi chạy `Eagle3Runner` theo từng vòng không chặn.
+pub struct Eagle3SessionState {
+    mode: Eagle3SessionMode,
+    cur_tok: u32,
+    recent: Vec<u32>,
+    pub generated_count: usize,
+    pub done: bool,
+    bypass_remaining: usize,
+    low_accept_streak: usize,
+    bypass_window: usize,
+}
+
 pub struct Eagle3Runner {
     pub cfg: Eagle3Config,
     pub stats: SpeculativeStats,
     pub bypass_tokens: usize,
-    bypass_remaining: usize,
-    low_accept_streak: usize,
-    bypass_window: usize,
     stop_ids: Vec<u32>,
     draft_probs: Vec<Vec<f32>>,
     target_prob: Vec<f32>,
     full_q: Vec<f32>,
-    recent_scratch: Vec<u32>,
 }
 
 impl Eagle3Runner {
@@ -924,16 +948,175 @@ impl Eagle3Runner {
         Ok(Self {
             stats: SpeculativeStats::new(cfg.k_draft),
             bypass_tokens: 0,
-            bypass_remaining: 0,
-            low_accept_streak: 0,
-            bypass_window: 32,
             cfg,
             stop_ids,
             draft_probs,
             target_prob: vec![0.0; target_vocab],
             full_q: vec![0.0; target_vocab],
-            recent_scratch: Vec::with_capacity(512),
         })
+    }
+
+    /// Khởi tạo phiên EAGLE-3 cho 1 prompt trên `target` đã reset, sinh ngay token đầu tiên vào `out_tokens`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_session(
+        &mut self,
+        target: &mut Session<'_, '_>,
+        weights: &Eagle3Weights,
+        bpe: &Bpe,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        sampler_target: &mut Sampler,
+        mut grammar: Option<(&mut GrammarMatcher, &VocabTrie)>,
+        out_tokens: &mut Vec<u32>,
+    ) -> Result<Eagle3SessionState> {
+        out_tokens.clear();
+        if prompt.is_empty() {
+            return Err(AppError::InvalidInput(
+                "eagle3 generate cần ít nhất 1 prompt token".into(),
+            ));
+        }
+
+        let max_ctx = target.pos() + prompt.len() + max_new_tokens + 16;
+        let is_gpu = target.supports_gpu_eagle_draft();
+        let mode = if is_gpu {
+            let quant = EagleGpuQuant::from_env();
+            target.init_gpu_eagle_draft(weights, max_ctx, quant)?;
+            Eagle3SessionMode::Gpu {
+                cur_feat_3d: Vec::new(),
+                pending_tap: None,
+                draft_logits_buf: vec![0.0f32; weights.draft_vocab],
+                fast_gpu_argmax: target.supports_gpu_batch_argmax(),
+            }
+        } else {
+            let d = weights.d_model;
+            let rope_layout = target.rope_layout();
+            let draft = Box::new(Eagle3State::new(
+                weights,
+                &target.model().cfg,
+                max_ctx,
+                Some(target.threads()),
+            ));
+            Eagle3SessionMode::Cpu {
+                draft,
+                fused_feat: vec![0.0f32; d],
+                cur_draft_feat: vec![0.0f32; d],
+                cur_feat: vec![0.0f32; d],
+                rope_layout,
+            }
+        };
+
+        let (logits0, feats0) = target.prefill_with_features(prompt, weights.tap_layers)?;
+        let mut recent = prompt.to_vec();
+        let mut state = Eagle3SessionState {
+            mode,
+            cur_tok: 0,
+            recent: Vec::new(),
+            generated_count: 0,
+            done: max_new_tokens == 0,
+            bypass_remaining: 0,
+            low_accept_streak: 0,
+            bypass_window: 32,
+        };
+
+        match &mut state.mode {
+            Eagle3SessionMode::Gpu { cur_feat_3d, .. } => {
+                for i in 0..prompt.len().saturating_sub(1) {
+                    target.gpu_eagle_draft_step(
+                        EagleGpuFeatSource::CpuFeat3d(&feats0[i]),
+                        prompt[i + 1],
+                        EagleGpuStepOut::None,
+                    )?;
+                }
+                *cur_feat_3d = feats0[prompt.len() - 1].clone();
+            }
+            Eagle3SessionMode::Cpu {
+                draft,
+                fused_feat,
+                cur_feat,
+                rope_layout,
+                ..
+            } => {
+                let target_model = target.model();
+                for i in 0..prompt.len().saturating_sub(1) {
+                    draft.fuse_features(weights, &feats0[i], fused_feat)?;
+                    draft.step(
+                        weights,
+                        target_model,
+                        fused_feat,
+                        prompt[i + 1],
+                        *rope_layout,
+                        false,
+                    )?;
+                }
+                draft.fuse_features(weights, &feats0[prompt.len() - 1], cur_feat)?;
+            }
+        }
+
+        if max_new_tokens > 0 {
+            let mask0 = match grammar.as_mut() {
+                Some((g, trie)) => g.compute_mask(trie)?,
+                None => None,
+            };
+            sampler_target.distribution(&logits0, &recent, mask0, &mut self.target_prob)?;
+            let first_tok = sampler_target.sample_from_probs(&self.target_prob);
+            out_tokens.push(first_tok);
+            recent.push(first_tok);
+            if let Some((g, _)) = grammar.as_mut() {
+                g.advance_token(bpe, first_tok)?;
+            }
+            state.cur_tok = first_tok;
+            state.generated_count = 1;
+            state.done =
+                self.stop_ids.contains(&first_tok) || state.generated_count >= max_new_tokens;
+        }
+        state.recent = recent;
+        Ok(state)
+    }
+
+    /// Thực thi đúng 1 vòng bypass hoặc draft-verify EAGLE-3, ghi token mới vào `out_tokens`.
+    /// Trả về `Ok(true)` khi đã gặp stop token hoặc đạt `max_new_tokens`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_round(
+        &mut self,
+        state: &mut Eagle3SessionState,
+        target: &mut Session<'_, '_>,
+        weights: &Eagle3Weights,
+        bpe: &Bpe,
+        max_new_tokens: usize,
+        sampler_draft: &mut Sampler,
+        sampler_target: &mut Sampler,
+        grammar: Option<(&mut GrammarMatcher, &VocabTrie)>,
+        out_tokens: &mut Vec<u32>,
+    ) -> Result<bool> {
+        out_tokens.clear();
+        if state.done || state.generated_count >= max_new_tokens {
+            state.done = true;
+            return Ok(true);
+        }
+        match &state.mode {
+            Eagle3SessionMode::Gpu { .. } => self.step_round_gpu(
+                state,
+                target,
+                weights,
+                bpe,
+                max_new_tokens,
+                sampler_draft,
+                sampler_target,
+                grammar,
+                out_tokens,
+            ),
+            Eagle3SessionMode::Cpu { .. } => self.step_round_cpu(
+                state,
+                target,
+                weights,
+                bpe,
+                max_new_tokens,
+                sampler_draft,
+                sampler_target,
+                grammar,
+                out_tokens,
+            ),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -946,7 +1129,7 @@ impl Eagle3Runner {
         max_new_tokens: usize,
         sampler_draft: &mut Sampler,
         sampler_target: &mut Sampler,
-        grammar: Option<(&mut GrammarMatcher, &VocabTrie)>,
+        mut grammar: Option<(&mut GrammarMatcher, &VocabTrie)>,
     ) -> Result<Vec<u32>> {
         if prompt.is_empty() {
             return Err(AppError::InvalidInput(
@@ -956,722 +1139,331 @@ impl Eagle3Runner {
         if max_new_tokens == 0 {
             return Ok(Vec::new());
         }
-        self.bypass_remaining = 0;
-        self.low_accept_streak = 0;
-        self.bypass_window = 32;
-
-        if target.supports_gpu_eagle_draft() {
-            return self.generate_gpu(
-                target,
-                weights,
-                bpe,
-                prompt,
-                max_new_tokens,
-                sampler_draft,
-                sampler_target,
-                grammar,
-            );
-        }
-        self.generate_cpu(
+        let mut generated = Vec::with_capacity(max_new_tokens);
+        let mut round_out = Vec::with_capacity(MAX_DRAFT_TOKENS + 1);
+        let g_start = grammar.as_mut().map(|(g, trie)| (&mut **g, *trie));
+        let mut state = self.start_session(
             target,
             weights,
             bpe,
             prompt,
             max_new_tokens,
-            sampler_draft,
             sampler_target,
-            grammar,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn generate_gpu(
-        &mut self,
-        target: &mut Session<'_, '_>,
-        weights: &Eagle3Weights,
-        bpe: &Bpe,
-        prompt: &[u32],
-        max_new_tokens: usize,
-        sampler_draft: &mut Sampler,
-        sampler_target: &mut Sampler,
-        mut grammar: Option<(&mut GrammarMatcher, &VocabTrie)>,
-    ) -> Result<Vec<u32>> {
-        let max_ctx = target.pos() + prompt.len() + max_new_tokens + 16;
-        let quant = EagleGpuQuant::from_env();
-        target.init_gpu_eagle_draft(weights, max_ctx, quant)?;
-
-        let (logits0, feats0) = target.prefill_with_features(prompt, weights.tap_layers)?;
-        for i in 0..prompt.len().saturating_sub(1) {
-            target.gpu_eagle_draft_step(
-                EagleGpuFeatSource::CpuFeat3d(&feats0[i]),
-                prompt[i + 1],
-                EagleGpuStepOut::None,
-            )?;
-        }
-
-        self.recent_scratch.clear();
-        self.recent_scratch.extend_from_slice(prompt);
-        let mut generated = Vec::with_capacity(max_new_tokens);
-
-        let mask0 = match grammar.as_mut() {
-            Some((g, trie)) => g.compute_mask(trie)?,
-            None => None,
-        };
-        sampler_target.distribution(
-            &logits0,
-            &self.recent_scratch,
-            mask0,
-            &mut self.target_prob,
+            g_start,
+            &mut round_out,
         )?;
-        let first_tok = sampler_target.sample_from_probs(&self.target_prob);
-        generated.push(first_tok);
-        self.recent_scratch.push(first_tok);
-        if let Some((g, _)) = grammar.as_mut() {
-            g.advance_token(bpe, first_tok)?;
+        generated.extend_from_slice(&round_out);
+        while !state.done {
+            let g_opt = grammar.as_mut().map(|(g, trie)| (&mut **g, *trie));
+            self.step_round(
+                &mut state,
+                target,
+                weights,
+                bpe,
+                max_new_tokens,
+                sampler_draft,
+                sampler_target,
+                g_opt,
+                &mut round_out,
+            )?;
+            generated.extend_from_slice(&round_out);
         }
-        if self.stop_ids.contains(&first_tok) || generated.len() >= max_new_tokens {
-            return Ok(generated);
-        }
-
-        let mut cur_tok = first_tok;
-        let mut cur_feat_3d = feats0[prompt.len() - 1].clone();
-        let mut pending_tap: Option<usize> = None;
-        let mut draft_logits_buf = vec![0.0f32; weights.draft_vocab];
-        let fast_gpu_argmax = target.supports_gpu_batch_argmax();
-
-        while generated.len() < max_new_tokens {
-            let rem = max_new_tokens - generated.len();
-            if self.bypass_remaining > 0 {
-                let fast_bypass = grammar.is_none()
-                    && sampler_target.is_greedy()
-                    && sampler_target.config().repeat_penalty == 1.0;
-                if self.bypass_remaining > 1 && rem > 1 {
-                    let next = if fast_bypass {
-                        target.step_sample(
-                            cur_tok,
-                            sampler_target,
-                            &self.recent_scratch,
-                            None,
-                            false,
-                        )?
-                    } else {
-                        let logits = target.step(cur_tok)?.to_vec();
-                        let mask_opt = match grammar.as_mut() {
-                            Some((g, trie)) => g.compute_mask(trie)?,
-                            None => None,
-                        };
-                        sampler_target.distribution(
-                            &logits,
-                            &self.recent_scratch,
-                            mask_opt,
-                            &mut self.target_prob,
-                        )?;
-                        sampler_target.sample_from_probs(&self.target_prob)
-                    };
-                    generated.push(next);
-                    self.recent_scratch.push(next);
-                    if let Some((g, _)) = grammar.as_mut() {
-                        g.advance_token(bpe, next)?;
-                    }
-                    self.bypass_tokens += 1;
-                    self.bypass_remaining -= 1;
-                    cur_tok = next;
-                    if self.stop_ids.contains(&next) {
-                        break;
-                    }
-                    continue;
-                }
-                // Token cuối của cửa sổ bypass: thu feature mới để thăm dò lại EAGLE-3.
-                let next = if fast_bypass && fast_gpu_argmax {
-                    let (args, _) = target.forward_all_batched_argmax_with_features(
-                        &[cur_tok],
-                        weights.tap_layers,
-                        false,
-                    )?;
-                    pending_tap = Some(0);
-                    args[0]
-                } else {
-                    let (t_logits, t_feats) =
-                        target.forward_all_batched_with_features(&[cur_tok], weights.tap_layers)?;
-                    let mask_opt = match grammar.as_mut() {
-                        Some((g, trie)) => g.compute_mask(trie)?,
-                        None => None,
-                    };
-                    sampler_target.distribution(
-                        &t_logits[0],
-                        &self.recent_scratch,
-                        mask_opt,
-                        &mut self.target_prob,
-                    )?;
-                    cur_feat_3d.copy_from_slice(&t_feats[0]);
-                    pending_tap = None;
-                    sampler_target.sample_from_probs(&self.target_prob)
-                };
-                target.gpu_eagle_draft_reset();
-                generated.push(next);
-                self.recent_scratch.push(next);
-                if let Some((g, _)) = grammar.as_mut() {
-                    g.advance_token(bpe, next)?;
-                }
-                self.bypass_tokens += 1;
-                self.bypass_remaining = 0;
-                cur_tok = next;
-                if self.stop_ids.contains(&next) {
-                    break;
-                }
-                continue;
-            }
-
-            let k_cur = self.stats.current_k.min(rem);
-            let target_base = target.pos();
-            let draft_base = target.gpu_eagle_draft_pos();
-            let g_snap = grammar.as_ref().map(|(g, _)| g.snapshot());
-            let draft_greedy_no_grammar = grammar.is_none() && sampler_draft.is_greedy();
-
-            let mut draft_toks = Vec::with_capacity(k_cur);
-            let mut cur_draft_tok = cur_tok;
-            for j in 0..k_cur {
-                let feat_src = if j == 0 {
-                    match pending_tap {
-                        Some(slot) => EagleGpuFeatSource::TapSlot(slot),
-                        None => EagleGpuFeatSource::CpuFeat3d(&cur_feat_3d),
-                    }
-                } else {
-                    EagleGpuFeatSource::PrevHidden
-                };
-                let d_idx = if draft_greedy_no_grammar {
-                    let mut idx = 0u32;
-                    target.gpu_eagle_draft_step(
-                        feat_src,
-                        cur_draft_tok,
-                        EagleGpuStepOut::Argmax(&mut idx),
-                    )?;
-                    idx as usize
-                } else {
-                    target.gpu_eagle_draft_step(
-                        feat_src,
-                        cur_draft_tok,
-                        EagleGpuStepOut::FullLogits(&mut draft_logits_buf),
-                    )?;
-                    let mask_opt = match grammar.as_mut() {
-                        Some((g, trie)) => g.compute_mask(trie)?,
-                        None => None,
-                    };
-                    if !compute_draft_probs(
-                        &draft_logits_buf,
-                        &weights.d2t,
-                        mask_opt,
-                        sampler_draft,
-                        &mut self.draft_probs[j],
-                    ) {
-                        break;
-                    }
-                    sampler_draft.sample_from_probs(&self.draft_probs[j]) as usize
-                };
-                let tok = weights.d2t[d_idx.min(weights.d2t.len() - 1)];
-                draft_toks.push(tok);
-                if let Some((g, _)) = grammar.as_mut() {
-                    g.advance_token(bpe, tok)?;
-                }
-                cur_draft_tok = tok;
-                if self.stop_ids.contains(&tok) {
-                    break;
-                }
-            }
-
-            if let (Some((g, _)), Some(ref snap)) = (grammar.as_mut(), &g_snap) {
-                g.restore(snap);
-            }
-
-            let drafted_count = draft_toks.len();
-            if drafted_count == 0 {
-                target.gpu_eagle_draft_truncate(draft_base)?;
-                let (t_logits, t_feats) =
-                    target.forward_all_batched_with_features(&[cur_tok], weights.tap_layers)?;
-                let mask_opt = match grammar.as_mut() {
-                    Some((g, trie)) => g.compute_mask(trie)?,
-                    None => None,
-                };
-                sampler_target.distribution(
-                    &t_logits[0],
-                    &self.recent_scratch,
-                    mask_opt,
-                    &mut self.target_prob,
-                )?;
-                let next = sampler_target.sample_from_probs(&self.target_prob);
-                generated.push(next);
-                self.recent_scratch.push(next);
-                if let Some((g, _)) = grammar.as_mut() {
-                    g.advance_token(bpe, next)?;
-                }
-                let feat_src = match pending_tap {
-                    Some(slot) => EagleGpuFeatSource::TapSlot(slot),
-                    None => EagleGpuFeatSource::CpuFeat3d(&cur_feat_3d),
-                };
-                target.gpu_eagle_draft_step(feat_src, cur_tok, EagleGpuStepOut::None)?;
-                cur_feat_3d.copy_from_slice(&t_feats[0]);
-                pending_tap = None;
-                cur_tok = next;
-                if self.stop_ids.contains(&next) {
-                    break;
-                }
-                continue;
-            }
-
-            self.stats.drafted += drafted_count;
-            self.stats.steps += 1;
-
-            let mut verify_in = Vec::with_capacity(drafted_count + 1);
-            verify_in.push(cur_tok);
-            verify_in.extend_from_slice(&draft_toks);
-
-            let use_verify_argmax = fast_gpu_argmax
-                && grammar.is_none()
-                && sampler_target.is_greedy()
-                && sampler_target.config().repeat_penalty == 1.0;
-
-            let mut round_accepted = 0usize;
-            let mut rejected_tok: Option<u32> = None;
-            let mut hit_stop = false;
-
-            if use_verify_argmax {
-                let (target_argmax, _) = target.forward_all_batched_argmax_with_features(
-                    &verify_in,
-                    weights.tap_layers,
-                    false,
-                )?;
-                for (i, &t) in draft_toks.iter().enumerate() {
-                    let want = target_argmax[i];
-                    if t == want {
-                        round_accepted += 1;
-                        generated.push(t);
-                        self.recent_scratch.push(t);
-                        if self.stop_ids.contains(&t) || generated.len() >= max_new_tokens {
-                            hit_stop = self.stop_ids.contains(&t);
-                            break;
-                        }
-                    } else {
-                        rejected_tok = Some(want);
-                        break;
-                    }
-                }
-
-                self.stats.accepted += round_accepted;
-                self.update_adaptive_k(round_accepted, drafted_count);
-
-                if hit_stop || generated.len() >= max_new_tokens {
-                    let keep_target = target_base + 1 + round_accepted;
-                    if target.pos() > keep_target {
-                        target.truncate(keep_target)?;
-                    }
-                    break;
-                }
-
-                if let Some(corrected) = rejected_tok {
-                    let keep_target = target_base + 1 + round_accepted;
-                    let keep_draft = draft_base + 1 + round_accepted;
-                    if target.pos() > keep_target {
-                        target.truncate(keep_target)?;
-                    }
-                    if target.gpu_eagle_draft_pos() > keep_draft {
-                        target.gpu_eagle_draft_truncate(keep_draft)?;
-                    }
-                    generated.push(corrected);
-                    self.recent_scratch.push(corrected);
-                    if self.stop_ids.contains(&corrected) {
-                        break;
-                    }
-                    pending_tap = Some(round_accepted);
-                    cur_tok = corrected;
-                } else {
-                    let m = drafted_count;
-                    target.gpu_eagle_draft_step(
-                        EagleGpuFeatSource::TapSlot(m - 1),
-                        draft_toks[m - 1],
-                        EagleGpuStepOut::None,
-                    )?;
-                    if let Some(&bonus) = target_argmax.get(m) {
-                        generated.push(bonus);
-                        self.recent_scratch.push(bonus);
-                        if self.stop_ids.contains(&bonus) {
-                            break;
-                        }
-                        pending_tap = Some(m);
-                        cur_tok = bonus;
-                    }
-                }
-            } else {
-                let (target_logits, target_feats) =
-                    target.forward_all_batched_with_features(&verify_in, weights.tap_layers)?;
-                for (i, row_logits) in target_logits.iter().enumerate().take(drafted_count) {
-                    let mask_opt = match grammar.as_mut() {
-                        Some((g, trie)) => g.compute_mask(trie)?,
-                        None => None,
-                    };
-                    sampler_target.distribution(
-                        row_logits,
-                        &self.recent_scratch,
-                        mask_opt,
-                        &mut self.target_prob,
-                    )?;
-                    let t = draft_toks[i];
-                    let ok = if sampler_target.is_greedy() {
-                        t as usize == argmax_slice(&self.target_prob)
-                    } else {
-                        for (idx, &tid) in weights.d2t.iter().enumerate() {
-                            self.full_q[tid as usize] = self.draft_probs[i][idx];
-                        }
-                        let p_t = self.target_prob[t as usize];
-                        let q_t = self.full_q[t as usize].max(1e-12);
-                        let ratio = (p_t / q_t).min(1.0);
-                        let acc = sampler_target.next_f32() < ratio;
-                        if acc {
-                            for &tid in &weights.d2t {
-                                self.full_q[tid as usize] = 0.0;
-                            }
-                        }
-                        acc
-                    };
-
-                    if ok {
-                        round_accepted += 1;
-                        generated.push(t);
-                        self.recent_scratch.push(t);
-                        if let Some((g, _)) = grammar.as_mut() {
-                            g.advance_token(bpe, t)?;
-                        }
-                        if self.stop_ids.contains(&t) || generated.len() >= max_new_tokens {
-                            hit_stop = self.stop_ids.contains(&t);
-                            break;
-                        }
-                    } else {
-                        let corrected = if sampler_target.is_greedy() {
-                            argmax_slice(&self.target_prob) as u32
-                        } else {
-                            let c = sampler_target.sample_residual(&self.target_prob, &self.full_q);
-                            for &tid in &weights.d2t {
-                                self.full_q[tid as usize] = 0.0;
-                            }
-                            c
-                        };
-                        rejected_tok = Some(corrected);
-                        break;
-                    }
-                }
-
-                self.stats.accepted += round_accepted;
-                self.update_adaptive_k(round_accepted, drafted_count);
-
-                if hit_stop || generated.len() >= max_new_tokens {
-                    let keep_target = target_base + 1 + round_accepted;
-                    if target.pos() > keep_target {
-                        target.truncate(keep_target)?;
-                    }
-                    break;
-                }
-
-                if let Some(corrected) = rejected_tok {
-                    let keep_target = target_base + 1 + round_accepted;
-                    let keep_draft = draft_base + 1 + round_accepted;
-                    if target.pos() > keep_target {
-                        target.truncate(keep_target)?;
-                    }
-                    if target.gpu_eagle_draft_pos() > keep_draft {
-                        target.gpu_eagle_draft_truncate(keep_draft)?;
-                    }
-                    generated.push(corrected);
-                    self.recent_scratch.push(corrected);
-                    if let Some((g, _)) = grammar.as_mut() {
-                        g.advance_token(bpe, corrected)?;
-                    }
-                    if self.stop_ids.contains(&corrected) {
-                        break;
-                    }
-                    cur_feat_3d.copy_from_slice(&target_feats[round_accepted]);
-                    pending_tap = Some(round_accepted);
-                    cur_tok = corrected;
-                } else {
-                    let m = drafted_count;
-                    target.gpu_eagle_draft_step(
-                        EagleGpuFeatSource::TapSlot(m - 1),
-                        draft_toks[m - 1],
-                        EagleGpuStepOut::None,
-                    )?;
-                    if let Some(bonus_logits) = target_logits.get(m) {
-                        let mask_opt = match grammar.as_mut() {
-                            Some((g, trie)) => g.compute_mask(trie)?,
-                            None => None,
-                        };
-                        sampler_target.distribution(
-                            bonus_logits,
-                            &self.recent_scratch,
-                            mask_opt,
-                            &mut self.target_prob,
-                        )?;
-                        let bonus = sampler_target.sample_from_probs(&self.target_prob);
-                        generated.push(bonus);
-                        self.recent_scratch.push(bonus);
-                        if let Some((g, _)) = grammar.as_mut() {
-                            g.advance_token(bpe, bonus)?;
-                        }
-                        if self.stop_ids.contains(&bonus) {
-                            break;
-                        }
-                        cur_feat_3d.copy_from_slice(&target_feats[m]);
-                        pending_tap = Some(m);
-                        cur_tok = bonus;
-                    }
-                }
-            }
-        }
-
         Ok(generated)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn generate_cpu(
+    fn step_round_gpu(
         &mut self,
+        state: &mut Eagle3SessionState,
         target: &mut Session<'_, '_>,
         weights: &Eagle3Weights,
         bpe: &Bpe,
-        prompt: &[u32],
         max_new_tokens: usize,
         sampler_draft: &mut Sampler,
         sampler_target: &mut Sampler,
         mut grammar: Option<(&mut GrammarMatcher, &VocabTrie)>,
-    ) -> Result<Vec<u32>> {
-        if prompt.is_empty() {
-            return Err(AppError::InvalidInput(
-                "eagle3 generate cần ít nhất 1 prompt token".into(),
-            ));
-        }
-        if max_new_tokens == 0 {
-            return Ok(Vec::new());
-        }
-
-        let d = weights.d_model;
-        let rope_layout = target.rope_layout();
-        let mut draft = Eagle3State::new(
-            weights,
-            &target.model().cfg,
-            target.pos() + prompt.len() + max_new_tokens + 16,
-            Some(target.threads()),
-        );
-        let mut fused_feat = vec![0.0f32; d];
-        let mut cur_draft_feat = vec![0.0f32; d];
-        let mut cur_feat = vec![0.0f32; d];
-
-        // 1) Prefill target kèm thu 3 tầng hidden states cho toàn bộ prompt.
-        let (logits0, feats0) = target.prefill_with_features(prompt, weights.tap_layers)?;
-        let target_model = target.model();
-
-        // 2) Đồng bộ draft qua prompt[1..len] bằng feat của prompt[0..len-1] -> invariant draft.pos == target.pos - 1.
-        for i in 0..prompt.len().saturating_sub(1) {
-            draft.fuse_features(weights, &feats0[i], &mut fused_feat)?;
-            draft.step(
-                weights,
-                target_model,
-                &fused_feat,
-                prompt[i + 1],
-                rope_layout,
-                false,
-            )?;
-        }
-
-        self.recent_scratch.clear();
-        self.recent_scratch.extend_from_slice(prompt);
-        let mut generated = Vec::with_capacity(max_new_tokens);
-
-        let mask0 = match grammar.as_mut() {
-            Some((g, trie)) => g.compute_mask(trie)?,
-            None => None,
+        out_tokens: &mut Vec<u32>,
+    ) -> Result<bool> {
+        let Eagle3SessionMode::Gpu {
+            cur_feat_3d,
+            pending_tap,
+            draft_logits_buf,
+            fast_gpu_argmax,
+        } = &mut state.mode
+        else {
+            unreachable!()
         };
-        sampler_target.distribution(
-            &logits0,
-            &self.recent_scratch,
-            mask0,
-            &mut self.target_prob,
-        )?;
-        let first_tok = sampler_target.sample_from_probs(&self.target_prob);
-        generated.push(first_tok);
-        self.recent_scratch.push(first_tok);
-        if let Some((g, _)) = grammar.as_mut() {
-            g.advance_token(bpe, first_tok)?;
-        }
-        if self.stop_ids.contains(&first_tok) || generated.len() >= max_new_tokens {
-            return Ok(generated);
-        }
+        let fast_gpu_argmax = *fast_gpu_argmax;
+        let rem = max_new_tokens - state.generated_count;
 
-        let mut cur_tok = first_tok;
-        draft.fuse_features(weights, &feats0[prompt.len() - 1], &mut cur_feat)?;
-
-        // 3) Vòng Draft-Verify-Truncate kèm phản hồi feature của EAGLE-3.
-        while generated.len() < max_new_tokens {
-            let rem = max_new_tokens - generated.len();
-            if self.bypass_remaining > 0 {
-                let fast_bypass = grammar.is_none()
-                    && sampler_target.is_greedy()
-                    && sampler_target.config().repeat_penalty == 1.0;
-                if self.bypass_remaining > 1 && rem > 1 {
-                    let next = if fast_bypass {
-                        target.step_sample(
-                            cur_tok,
-                            sampler_target,
-                            &self.recent_scratch,
-                            None,
-                            false,
-                        )?
-                    } else {
-                        let logits = target.step(cur_tok)?.to_vec();
-                        let mask_opt = match grammar.as_mut() {
-                            Some((g, trie)) => g.compute_mask(trie)?,
-                            None => None,
-                        };
-                        sampler_target.distribution(
-                            &logits,
-                            &self.recent_scratch,
-                            mask_opt,
-                            &mut self.target_prob,
-                        )?;
-                        sampler_target.sample_from_probs(&self.target_prob)
+        if state.bypass_remaining > 0 {
+            let fast_bypass = grammar.is_none()
+                && sampler_target.is_greedy()
+                && sampler_target.config().repeat_penalty == 1.0;
+            if state.bypass_remaining > 1 && rem > 1 {
+                let next = if fast_bypass {
+                    target.step_sample(state.cur_tok, sampler_target, &state.recent, None, false)?
+                } else {
+                    let logits = target.step(state.cur_tok)?.to_vec();
+                    let mask_opt = match grammar.as_mut() {
+                        Some((g, trie)) => g.compute_mask(trie)?,
+                        None => None,
                     };
-                    generated.push(next);
-                    self.recent_scratch.push(next);
-                    if let Some((g, _)) = grammar.as_mut() {
-                        g.advance_token(bpe, next)?;
-                    }
-                    self.bypass_tokens += 1;
-                    self.bypass_remaining -= 1;
-                    cur_tok = next;
-                    if self.stop_ids.contains(&next) {
-                        break;
-                    }
-                    continue;
+                    sampler_target.distribution(
+                        &logits,
+                        &state.recent,
+                        mask_opt,
+                        &mut self.target_prob,
+                    )?;
+                    sampler_target.sample_from_probs(&self.target_prob)
+                };
+                out_tokens.push(next);
+                state.recent.push(next);
+                state.generated_count += 1;
+                if let Some((g, _)) = grammar.as_mut() {
+                    g.advance_token(bpe, next)?;
                 }
-                let (t_logits, t_feats) =
-                    target.forward_all_batched_with_features(&[cur_tok], weights.tap_layers)?;
+                self.bypass_tokens += 1;
+                state.bypass_remaining -= 1;
+                state.cur_tok = next;
+                state.done =
+                    self.stop_ids.contains(&next) || state.generated_count >= max_new_tokens;
+                return Ok(state.done);
+            }
+            let next = if fast_bypass && fast_gpu_argmax {
+                let (args, _) = target.forward_all_batched_argmax_with_features(
+                    &[state.cur_tok],
+                    weights.tap_layers,
+                    false,
+                )?;
+                *pending_tap = Some(0);
+                args[0]
+            } else {
+                let (t_logits, t_feats) = target
+                    .forward_all_batched_with_features(&[state.cur_tok], weights.tap_layers)?;
                 let mask_opt = match grammar.as_mut() {
                     Some((g, trie)) => g.compute_mask(trie)?,
                     None => None,
                 };
                 sampler_target.distribution(
                     &t_logits[0],
-                    &self.recent_scratch,
+                    &state.recent,
                     mask_opt,
                     &mut self.target_prob,
                 )?;
-                let next = sampler_target.sample_from_probs(&self.target_prob);
-                draft.reset();
-                draft.fuse_features(weights, &t_feats[0], &mut cur_feat)?;
-                generated.push(next);
-                self.recent_scratch.push(next);
-                if let Some((g, _)) = grammar.as_mut() {
-                    g.advance_token(bpe, next)?;
-                }
-                self.bypass_tokens += 1;
-                self.bypass_remaining = 0;
-                cur_tok = next;
-                if self.stop_ids.contains(&next) {
-                    break;
-                }
-                continue;
+                cur_feat_3d.copy_from_slice(&t_feats[0]);
+                *pending_tap = None;
+                sampler_target.sample_from_probs(&self.target_prob)
+            };
+            target.gpu_eagle_draft_reset();
+            out_tokens.push(next);
+            state.recent.push(next);
+            state.generated_count += 1;
+            if let Some((g, _)) = grammar.as_mut() {
+                g.advance_token(bpe, next)?;
             }
-            let k_cur = self.stats.current_k.min(rem);
-            let target_base = target.pos();
-            let draft_base = draft.pos();
-            let g_snap = grammar.as_ref().map(|(g, _)| g.snapshot());
+            self.bypass_tokens += 1;
+            state.bypass_remaining = 0;
+            state.cur_tok = next;
+            state.done = self.stop_ids.contains(&next) || state.generated_count >= max_new_tokens;
+            return Ok(state.done);
+        }
 
-            let mut draft_toks = Vec::with_capacity(k_cur);
-            cur_draft_feat.copy_from_slice(&cur_feat);
-            let mut cur_draft_tok = cur_tok;
+        let k_cur = self.stats.current_k.min(rem);
+        let target_base = target.pos();
+        let draft_base = target.gpu_eagle_draft_pos();
+        let g_snap = grammar.as_ref().map(|(g, _)| g.snapshot());
+        let draft_greedy_no_grammar = grammar.is_none() && sampler_draft.is_greedy();
 
-            for j in 0..k_cur {
-                let t_model = target.model();
-                draft.step(
-                    weights,
-                    t_model,
-                    &cur_draft_feat,
+        let mut draft_toks = Vec::with_capacity(k_cur);
+        let mut cur_draft_tok = state.cur_tok;
+        for j in 0..k_cur {
+            let feat_src = if j == 0 {
+                match *pending_tap {
+                    Some(slot) => EagleGpuFeatSource::TapSlot(slot),
+                    None => EagleGpuFeatSource::CpuFeat3d(cur_feat_3d),
+                }
+            } else {
+                EagleGpuFeatSource::PrevHidden
+            };
+            let d_idx = if draft_greedy_no_grammar {
+                let mut idx = 0u32;
+                target.gpu_eagle_draft_step(
+                    feat_src,
                     cur_draft_tok,
-                    rope_layout,
-                    true,
+                    EagleGpuStepOut::Argmax(&mut idx),
+                )?;
+                idx as usize
+            } else {
+                target.gpu_eagle_draft_step(
+                    feat_src,
+                    cur_draft_tok,
+                    EagleGpuStepOut::FullLogits(draft_logits_buf),
                 )?;
                 let mask_opt = match grammar.as_mut() {
                     Some((g, trie)) => g.compute_mask(trie)?,
                     None => None,
                 };
                 if !compute_draft_probs(
-                    &draft.logits_draft,
+                    draft_logits_buf,
                     &weights.d2t,
                     mask_opt,
                     sampler_draft,
                     &mut self.draft_probs[j],
                 ) {
-                    // Grammar loại hết token trong draft_vocab -> dừng nháp sớm.
                     break;
                 }
-                let d_idx = sampler_draft.sample_from_probs(&self.draft_probs[j]) as usize;
-                let tok = weights.d2t[d_idx];
-                draft_toks.push(tok);
-                if let Some((g, _)) = grammar.as_mut() {
-                    g.advance_token(bpe, tok)?;
-                }
-                cur_draft_feat.copy_from_slice(draft.hidden_state());
-                cur_draft_tok = tok;
-                if self.stop_ids.contains(&tok) {
+                sampler_draft.sample_from_probs(&self.draft_probs[j]) as usize
+            };
+            let tok = weights.d2t[d_idx.min(weights.d2t.len() - 1)];
+            draft_toks.push(tok);
+            if let Some((g, _)) = grammar.as_mut() {
+                g.advance_token(bpe, tok)?;
+            }
+            cur_draft_tok = tok;
+            if self.stop_ids.contains(&tok) {
+                break;
+            }
+        }
+
+        if let (Some((g, _)), Some(ref snap)) = (grammar.as_mut(), &g_snap) {
+            g.restore(snap);
+        }
+
+        let drafted_count = draft_toks.len();
+        if drafted_count == 0 {
+            target.gpu_eagle_draft_truncate(draft_base)?;
+            let (t_logits, t_feats) =
+                target.forward_all_batched_with_features(&[state.cur_tok], weights.tap_layers)?;
+            let mask_opt = match grammar.as_mut() {
+                Some((g, trie)) => g.compute_mask(trie)?,
+                None => None,
+            };
+            sampler_target.distribution(
+                &t_logits[0],
+                &state.recent,
+                mask_opt,
+                &mut self.target_prob,
+            )?;
+            let next = sampler_target.sample_from_probs(&self.target_prob);
+            out_tokens.push(next);
+            state.recent.push(next);
+            state.generated_count += 1;
+            if let Some((g, _)) = grammar.as_mut() {
+                g.advance_token(bpe, next)?;
+            }
+            let feat_src = match *pending_tap {
+                Some(slot) => EagleGpuFeatSource::TapSlot(slot),
+                None => EagleGpuFeatSource::CpuFeat3d(cur_feat_3d),
+            };
+            target.gpu_eagle_draft_step(feat_src, state.cur_tok, EagleGpuStepOut::None)?;
+            cur_feat_3d.copy_from_slice(&t_feats[0]);
+            *pending_tap = None;
+            state.cur_tok = next;
+            state.done = self.stop_ids.contains(&next) || state.generated_count >= max_new_tokens;
+            return Ok(state.done);
+        }
+
+        self.stats.drafted += drafted_count;
+        self.stats.steps += 1;
+
+        let mut verify_in = Vec::with_capacity(drafted_count + 1);
+        verify_in.push(state.cur_tok);
+        verify_in.extend_from_slice(&draft_toks);
+
+        let use_verify_argmax = fast_gpu_argmax
+            && grammar.is_none()
+            && sampler_target.is_greedy()
+            && sampler_target.config().repeat_penalty == 1.0;
+
+        let mut round_accepted = 0usize;
+        let mut rejected_tok: Option<u32> = None;
+        let mut hit_stop = false;
+
+        if use_verify_argmax {
+            let (target_argmax, _) = target.forward_all_batched_argmax_with_features(
+                &verify_in,
+                weights.tap_layers,
+                false,
+            )?;
+            for (i, &t) in draft_toks.iter().enumerate() {
+                let want = target_argmax[i];
+                if t == want {
+                    round_accepted += 1;
+                    out_tokens.push(t);
+                    state.recent.push(t);
+                    state.generated_count += 1;
+                    if self.stop_ids.contains(&t) || state.generated_count >= max_new_tokens {
+                        hit_stop = self.stop_ids.contains(&t);
+                        break;
+                    }
+                } else {
+                    rejected_tok = Some(want);
                     break;
                 }
             }
 
-            // Khôi phục grammar về vị trí trước khi draft.
-            if let (Some((g, _)), Some(ref snap)) = (grammar.as_mut(), &g_snap) {
-                g.restore(snap);
+            self.stats.accepted += round_accepted;
+            update_eagle_adaptive_k(
+                self.cfg.adaptive,
+                self.cfg.k_draft,
+                &mut self.stats,
+                &mut state.bypass_remaining,
+                &mut state.low_accept_streak,
+                &mut state.bypass_window,
+                round_accepted,
+                drafted_count,
+            );
+
+            if hit_stop || state.generated_count >= max_new_tokens {
+                let keep_target = target_base + 1 + round_accepted;
+                if target.pos() > keep_target {
+                    target.truncate(keep_target)?;
+                }
+                state.done = true;
+                return Ok(true);
             }
 
-            let drafted_count = draft_toks.len();
-            if drafted_count == 0 {
-                // Fallback 1 token từ target khi grammar chặn sạch `d2t`.
-                draft.truncate(draft_base)?;
-                let (t_logits, t_feats) =
-                    target.forward_all_batched_with_features(&[cur_tok], weights.tap_layers)?;
-                let mask_opt = match grammar.as_mut() {
-                    Some((g, trie)) => g.compute_mask(trie)?,
-                    None => None,
-                };
-                sampler_target.distribution(
-                    &t_logits[0],
-                    &self.recent_scratch,
-                    mask_opt,
-                    &mut self.target_prob,
+            if let Some(corrected) = rejected_tok {
+                let keep_target = target_base + 1 + round_accepted;
+                let keep_draft = draft_base + 1 + round_accepted;
+                if target.pos() > keep_target {
+                    target.truncate(keep_target)?;
+                }
+                if target.gpu_eagle_draft_pos() > keep_draft {
+                    target.gpu_eagle_draft_truncate(keep_draft)?;
+                }
+                out_tokens.push(corrected);
+                state.recent.push(corrected);
+                state.generated_count += 1;
+                if self.stop_ids.contains(&corrected) || state.generated_count >= max_new_tokens {
+                    state.done = true;
+                    return Ok(true);
+                }
+                *pending_tap = Some(round_accepted);
+                state.cur_tok = corrected;
+            } else {
+                let m = drafted_count;
+                target.gpu_eagle_draft_step(
+                    EagleGpuFeatSource::TapSlot(m - 1),
+                    draft_toks[m - 1],
+                    EagleGpuStepOut::None,
                 )?;
-                let next = sampler_target.sample_from_probs(&self.target_prob);
-                generated.push(next);
-                self.recent_scratch.push(next);
-                if let Some((g, _)) = grammar.as_mut() {
-                    g.advance_token(bpe, next)?;
+                if let Some(&bonus) = target_argmax.get(m) {
+                    out_tokens.push(bonus);
+                    state.recent.push(bonus);
+                    state.generated_count += 1;
+                    if self.stop_ids.contains(&bonus) || state.generated_count >= max_new_tokens {
+                        state.done = true;
+                        return Ok(true);
+                    }
+                    *pending_tap = Some(m);
+                    state.cur_tok = bonus;
                 }
-                let t_model = target.model();
-                draft.step(weights, t_model, &cur_feat, cur_tok, rope_layout, false)?;
-                draft.fuse_features(weights, &t_feats[0], &mut cur_feat)?;
-                cur_tok = next;
-                if self.stop_ids.contains(&next) {
-                    break;
-                }
-                continue;
             }
-
-            self.stats.drafted += drafted_count;
-            self.stats.steps += 1;
-
-            let mut verify_in = Vec::with_capacity(drafted_count + 1);
-            verify_in.push(cur_tok);
-            verify_in.extend_from_slice(&draft_toks);
+        } else {
             let (target_logits, target_feats) =
                 target.forward_all_batched_with_features(&verify_in, weights.tap_layers)?;
-
-            let mut round_accepted = 0usize;
-            let mut rejected_tok: Option<u32> = None;
-            let mut hit_stop = false;
-
             for (i, row_logits) in target_logits.iter().enumerate().take(drafted_count) {
                 let mask_opt = match grammar.as_mut() {
                     Some((g, trie)) => g.compute_mask(trie)?,
@@ -1679,7 +1471,7 @@ impl Eagle3Runner {
                 };
                 sampler_target.distribution(
                     row_logits,
-                    &self.recent_scratch,
+                    &state.recent,
                     mask_opt,
                     &mut self.target_prob,
                 )?;
@@ -1704,12 +1496,13 @@ impl Eagle3Runner {
 
                 if ok {
                     round_accepted += 1;
-                    generated.push(t);
-                    self.recent_scratch.push(t);
+                    out_tokens.push(t);
+                    state.recent.push(t);
+                    state.generated_count += 1;
                     if let Some((g, _)) = grammar.as_mut() {
                         g.advance_token(bpe, t)?;
                     }
-                    if self.stop_ids.contains(&t) || generated.len() >= max_new_tokens {
+                    if self.stop_ids.contains(&t) || state.generated_count >= max_new_tokens {
                         hit_stop = self.stop_ids.contains(&t);
                         break;
                     }
@@ -1729,14 +1522,24 @@ impl Eagle3Runner {
             }
 
             self.stats.accepted += round_accepted;
-            self.update_adaptive_k(round_accepted, drafted_count);
+            update_eagle_adaptive_k(
+                self.cfg.adaptive,
+                self.cfg.k_draft,
+                &mut self.stats,
+                &mut state.bypass_remaining,
+                &mut state.low_accept_streak,
+                &mut state.bypass_window,
+                round_accepted,
+                drafted_count,
+            );
 
-            if hit_stop || generated.len() >= max_new_tokens {
+            if hit_stop || state.generated_count >= max_new_tokens {
                 let keep_target = target_base + 1 + round_accepted;
                 if target.pos() > keep_target {
                     target.truncate(keep_target)?;
                 }
-                break;
+                state.done = true;
+                return Ok(true);
             }
 
             if let Some(corrected) = rejected_tok {
@@ -1745,31 +1548,28 @@ impl Eagle3Runner {
                 if target.pos() > keep_target {
                     target.truncate(keep_target)?;
                 }
-                if draft.pos() > keep_draft {
-                    draft.truncate(keep_draft)?;
+                if target.gpu_eagle_draft_pos() > keep_draft {
+                    target.gpu_eagle_draft_truncate(keep_draft)?;
                 }
-                generated.push(corrected);
-                self.recent_scratch.push(corrected);
+                out_tokens.push(corrected);
+                state.recent.push(corrected);
+                state.generated_count += 1;
                 if let Some((g, _)) = grammar.as_mut() {
                     g.advance_token(bpe, corrected)?;
                 }
-                if self.stop_ids.contains(&corrected) {
-                    break;
+                if self.stop_ids.contains(&corrected) || state.generated_count >= max_new_tokens {
+                    state.done = true;
+                    return Ok(true);
                 }
-                draft.fuse_features(weights, &target_feats[round_accepted], &mut cur_feat)?;
-                cur_tok = corrected;
+                cur_feat_3d.copy_from_slice(&target_feats[round_accepted]);
+                *pending_tap = Some(round_accepted);
+                state.cur_tok = corrected;
             } else {
-                // Toàn bộ `drafted_count` token được chấp nhận: đưa `(feat[m-1], draft_toks[m-1])` vào draft để giữ invariant `draft.pos == target.pos - 1`.
                 let m = drafted_count;
-                draft.fuse_features(weights, &target_feats[m - 1], &mut fused_feat)?;
-                let t_model = target.model();
-                draft.step(
-                    weights,
-                    t_model,
-                    &fused_feat,
+                target.gpu_eagle_draft_step(
+                    EagleGpuFeatSource::TapSlot(m - 1),
                     draft_toks[m - 1],
-                    rope_layout,
-                    false,
+                    EagleGpuStepOut::None,
                 )?;
                 if let Some(bonus_logits) = target_logits.get(m) {
                     let mask_opt = match grammar.as_mut() {
@@ -1778,55 +1578,396 @@ impl Eagle3Runner {
                     };
                     sampler_target.distribution(
                         bonus_logits,
-                        &self.recent_scratch,
+                        &state.recent,
                         mask_opt,
                         &mut self.target_prob,
                     )?;
                     let bonus = sampler_target.sample_from_probs(&self.target_prob);
-                    generated.push(bonus);
-                    self.recent_scratch.push(bonus);
+                    out_tokens.push(bonus);
+                    state.recent.push(bonus);
+                    state.generated_count += 1;
                     if let Some((g, _)) = grammar.as_mut() {
                         g.advance_token(bpe, bonus)?;
                     }
-                    if self.stop_ids.contains(&bonus) {
-                        break;
+                    if self.stop_ids.contains(&bonus) || state.generated_count >= max_new_tokens {
+                        state.done = true;
+                        return Ok(true);
                     }
-                    draft.fuse_features(weights, &target_feats[m], &mut cur_feat)?;
-                    cur_tok = bonus;
+                    cur_feat_3d.copy_from_slice(&target_feats[m]);
+                    *pending_tap = Some(m);
+                    state.cur_tok = bonus;
                 }
             }
         }
 
-        Ok(generated)
+        Ok(false)
     }
 
-    fn update_adaptive_k(&mut self, accepted: usize, drafted: usize) {
-        if drafted == 0 {
-            return;
-        }
-        let alpha = accepted as f32 / drafted as f32;
-        self.stats.ema_alpha = self.stats.ema_alpha * 0.7 + alpha * 0.3;
-        if self.cfg.adaptive {
-            if self.stats.ema_alpha > 0.75 {
-                self.stats.current_k = (self.stats.current_k + 1).min(MAX_DRAFT_TOKENS);
-            } else if self.stats.ema_alpha < 0.35 {
-                let min_k = self.cfg.k_draft.clamp(1, 2);
-                self.stats.current_k = (self.stats.current_k - 1).max(min_k);
-            }
-            // Cầu chì Auto-Bypass (`K = 0`): tạm tắt nháp khi tỷ lệ trúng thấp kéo dài.
-            if self.stats.steps >= 4 {
-                if (accepted == 0 || alpha < 0.25) && self.stats.ema_alpha < 0.28 {
-                    self.low_accept_streak += 1;
-                    if self.low_accept_streak >= 2 {
-                        self.bypass_remaining = self.bypass_window;
-                        self.bypass_window = (self.bypass_window * 2).min(128);
-                        self.low_accept_streak = 0;
-                    }
+    #[allow(clippy::too_many_arguments)]
+    fn step_round_cpu(
+        &mut self,
+        state: &mut Eagle3SessionState,
+        target: &mut Session<'_, '_>,
+        weights: &Eagle3Weights,
+        bpe: &Bpe,
+        max_new_tokens: usize,
+        sampler_draft: &mut Sampler,
+        sampler_target: &mut Sampler,
+        mut grammar: Option<(&mut GrammarMatcher, &VocabTrie)>,
+        out_tokens: &mut Vec<u32>,
+    ) -> Result<bool> {
+        let Eagle3SessionMode::Cpu {
+            draft,
+            fused_feat,
+            cur_draft_feat,
+            cur_feat,
+            rope_layout,
+        } = &mut state.mode
+        else {
+            unreachable!()
+        };
+        let rope_layout = *rope_layout;
+        let rem = max_new_tokens - state.generated_count;
+
+        if state.bypass_remaining > 0 {
+            let fast_bypass = grammar.is_none()
+                && sampler_target.is_greedy()
+                && sampler_target.config().repeat_penalty == 1.0;
+            if state.bypass_remaining > 1 && rem > 1 {
+                let next = if fast_bypass {
+                    target.step_sample(state.cur_tok, sampler_target, &state.recent, None, false)?
                 } else {
-                    self.low_accept_streak = 0;
-                    if alpha >= 0.35 {
-                        self.bypass_window = 32;
+                    let logits = target.step(state.cur_tok)?.to_vec();
+                    let mask_opt = match grammar.as_mut() {
+                        Some((g, trie)) => g.compute_mask(trie)?,
+                        None => None,
+                    };
+                    sampler_target.distribution(
+                        &logits,
+                        &state.recent,
+                        mask_opt,
+                        &mut self.target_prob,
+                    )?;
+                    sampler_target.sample_from_probs(&self.target_prob)
+                };
+                out_tokens.push(next);
+                state.recent.push(next);
+                state.generated_count += 1;
+                if let Some((g, _)) = grammar.as_mut() {
+                    g.advance_token(bpe, next)?;
+                }
+                self.bypass_tokens += 1;
+                state.bypass_remaining -= 1;
+                state.cur_tok = next;
+                state.done =
+                    self.stop_ids.contains(&next) || state.generated_count >= max_new_tokens;
+                return Ok(state.done);
+            }
+            let (t_logits, t_feats) =
+                target.forward_all_batched_with_features(&[state.cur_tok], weights.tap_layers)?;
+            let mask_opt = match grammar.as_mut() {
+                Some((g, trie)) => g.compute_mask(trie)?,
+                None => None,
+            };
+            sampler_target.distribution(
+                &t_logits[0],
+                &state.recent,
+                mask_opt,
+                &mut self.target_prob,
+            )?;
+            let next = sampler_target.sample_from_probs(&self.target_prob);
+            draft.reset();
+            draft.fuse_features(weights, &t_feats[0], cur_feat)?;
+            out_tokens.push(next);
+            state.recent.push(next);
+            state.generated_count += 1;
+            if let Some((g, _)) = grammar.as_mut() {
+                g.advance_token(bpe, next)?;
+            }
+            self.bypass_tokens += 1;
+            state.bypass_remaining = 0;
+            state.cur_tok = next;
+            state.done = self.stop_ids.contains(&next) || state.generated_count >= max_new_tokens;
+            return Ok(state.done);
+        }
+
+        let k_cur = self.stats.current_k.min(rem);
+        let target_base = target.pos();
+        let draft_base = draft.pos();
+        let g_snap = grammar.as_ref().map(|(g, _)| g.snapshot());
+
+        let mut draft_toks = Vec::with_capacity(k_cur);
+        cur_draft_feat.copy_from_slice(cur_feat);
+        let mut cur_draft_tok = state.cur_tok;
+
+        for j in 0..k_cur {
+            let t_model = target.model();
+            draft.step(
+                weights,
+                t_model,
+                cur_draft_feat,
+                cur_draft_tok,
+                rope_layout,
+                true,
+            )?;
+            let mask_opt = match grammar.as_mut() {
+                Some((g, trie)) => g.compute_mask(trie)?,
+                None => None,
+            };
+            if !compute_draft_probs(
+                &draft.logits_draft,
+                &weights.d2t,
+                mask_opt,
+                sampler_draft,
+                &mut self.draft_probs[j],
+            ) {
+                break;
+            }
+            let d_idx = sampler_draft.sample_from_probs(&self.draft_probs[j]) as usize;
+            let tok = weights.d2t[d_idx];
+            draft_toks.push(tok);
+            if let Some((g, _)) = grammar.as_mut() {
+                g.advance_token(bpe, tok)?;
+            }
+            cur_draft_feat.copy_from_slice(draft.hidden_state());
+            cur_draft_tok = tok;
+            if self.stop_ids.contains(&tok) {
+                break;
+            }
+        }
+
+        if let (Some((g, _)), Some(ref snap)) = (grammar.as_mut(), &g_snap) {
+            g.restore(snap);
+        }
+
+        let drafted_count = draft_toks.len();
+        if drafted_count == 0 {
+            draft.truncate(draft_base)?;
+            let (t_logits, t_feats) =
+                target.forward_all_batched_with_features(&[state.cur_tok], weights.tap_layers)?;
+            let mask_opt = match grammar.as_mut() {
+                Some((g, trie)) => g.compute_mask(trie)?,
+                None => None,
+            };
+            sampler_target.distribution(
+                &t_logits[0],
+                &state.recent,
+                mask_opt,
+                &mut self.target_prob,
+            )?;
+            let next = sampler_target.sample_from_probs(&self.target_prob);
+            out_tokens.push(next);
+            state.recent.push(next);
+            state.generated_count += 1;
+            if let Some((g, _)) = grammar.as_mut() {
+                g.advance_token(bpe, next)?;
+            }
+            let t_model = target.model();
+            draft.step(
+                weights,
+                t_model,
+                cur_feat,
+                state.cur_tok,
+                rope_layout,
+                false,
+            )?;
+            draft.fuse_features(weights, &t_feats[0], cur_feat)?;
+            state.cur_tok = next;
+            state.done = self.stop_ids.contains(&next) || state.generated_count >= max_new_tokens;
+            return Ok(state.done);
+        }
+
+        self.stats.drafted += drafted_count;
+        self.stats.steps += 1;
+
+        let mut verify_in = Vec::with_capacity(drafted_count + 1);
+        verify_in.push(state.cur_tok);
+        verify_in.extend_from_slice(&draft_toks);
+        let (target_logits, target_feats) =
+            target.forward_all_batched_with_features(&verify_in, weights.tap_layers)?;
+
+        let mut round_accepted = 0usize;
+        let mut rejected_tok: Option<u32> = None;
+        let mut hit_stop = false;
+
+        for (i, row_logits) in target_logits.iter().enumerate().take(drafted_count) {
+            let mask_opt = match grammar.as_mut() {
+                Some((g, trie)) => g.compute_mask(trie)?,
+                None => None,
+            };
+            sampler_target.distribution(
+                row_logits,
+                &state.recent,
+                mask_opt,
+                &mut self.target_prob,
+            )?;
+            let t = draft_toks[i];
+            let ok = if sampler_target.is_greedy() {
+                t as usize == argmax_slice(&self.target_prob)
+            } else {
+                for (idx, &tid) in weights.d2t.iter().enumerate() {
+                    self.full_q[tid as usize] = self.draft_probs[i][idx];
+                }
+                let p_t = self.target_prob[t as usize];
+                let q_t = self.full_q[t as usize].max(1e-12);
+                let ratio = (p_t / q_t).min(1.0);
+                let acc = sampler_target.next_f32() < ratio;
+                if acc {
+                    for &tid in &weights.d2t {
+                        self.full_q[tid as usize] = 0.0;
                     }
+                }
+                acc
+            };
+
+            if ok {
+                round_accepted += 1;
+                out_tokens.push(t);
+                state.recent.push(t);
+                state.generated_count += 1;
+                if let Some((g, _)) = grammar.as_mut() {
+                    g.advance_token(bpe, t)?;
+                }
+                if self.stop_ids.contains(&t) || state.generated_count >= max_new_tokens {
+                    hit_stop = self.stop_ids.contains(&t);
+                    break;
+                }
+            } else {
+                let corrected = if sampler_target.is_greedy() {
+                    argmax_slice(&self.target_prob) as u32
+                } else {
+                    let c = sampler_target.sample_residual(&self.target_prob, &self.full_q);
+                    for &tid in &weights.d2t {
+                        self.full_q[tid as usize] = 0.0;
+                    }
+                    c
+                };
+                rejected_tok = Some(corrected);
+                break;
+            }
+        }
+
+        self.stats.accepted += round_accepted;
+        update_eagle_adaptive_k(
+            self.cfg.adaptive,
+            self.cfg.k_draft,
+            &mut self.stats,
+            &mut state.bypass_remaining,
+            &mut state.low_accept_streak,
+            &mut state.bypass_window,
+            round_accepted,
+            drafted_count,
+        );
+
+        if hit_stop || state.generated_count >= max_new_tokens {
+            let keep_target = target_base + 1 + round_accepted;
+            if target.pos() > keep_target {
+                target.truncate(keep_target)?;
+            }
+            state.done = true;
+            return Ok(true);
+        }
+
+        if let Some(corrected) = rejected_tok {
+            let keep_target = target_base + 1 + round_accepted;
+            let keep_draft = draft_base + 1 + round_accepted;
+            if target.pos() > keep_target {
+                target.truncate(keep_target)?;
+            }
+            if draft.pos() > keep_draft {
+                draft.truncate(keep_draft)?;
+            }
+            out_tokens.push(corrected);
+            state.recent.push(corrected);
+            state.generated_count += 1;
+            if let Some((g, _)) = grammar.as_mut() {
+                g.advance_token(bpe, corrected)?;
+            }
+            if self.stop_ids.contains(&corrected) || state.generated_count >= max_new_tokens {
+                state.done = true;
+                return Ok(true);
+            }
+            draft.fuse_features(weights, &target_feats[round_accepted], cur_feat)?;
+            state.cur_tok = corrected;
+        } else {
+            let m = drafted_count;
+            draft.fuse_features(weights, &target_feats[m - 1], fused_feat)?;
+            let t_model = target.model();
+            draft.step(
+                weights,
+                t_model,
+                fused_feat,
+                draft_toks[m - 1],
+                rope_layout,
+                false,
+            )?;
+            if let Some(bonus_logits) = target_logits.get(m) {
+                let mask_opt = match grammar.as_mut() {
+                    Some((g, trie)) => g.compute_mask(trie)?,
+                    None => None,
+                };
+                sampler_target.distribution(
+                    bonus_logits,
+                    &state.recent,
+                    mask_opt,
+                    &mut self.target_prob,
+                )?;
+                let bonus = sampler_target.sample_from_probs(&self.target_prob);
+                out_tokens.push(bonus);
+                state.recent.push(bonus);
+                state.generated_count += 1;
+                if let Some((g, _)) = grammar.as_mut() {
+                    g.advance_token(bpe, bonus)?;
+                }
+                if self.stop_ids.contains(&bonus) || state.generated_count >= max_new_tokens {
+                    state.done = true;
+                    return Ok(true);
+                }
+                draft.fuse_features(weights, &target_feats[m], cur_feat)?;
+                state.cur_tok = bonus;
+            }
+        }
+
+        Ok(false)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_eagle_adaptive_k(
+    adaptive: bool,
+    k_draft: usize,
+    stats: &mut SpeculativeStats,
+    bypass_remaining: &mut usize,
+    low_accept_streak: &mut usize,
+    bypass_window: &mut usize,
+    accepted: usize,
+    drafted: usize,
+) {
+    if drafted == 0 {
+        return;
+    }
+    let alpha = accepted as f32 / drafted as f32;
+    stats.ema_alpha = stats.ema_alpha * 0.7 + alpha * 0.3;
+    if adaptive {
+        if stats.ema_alpha > 0.75 {
+            stats.current_k = (stats.current_k + 1).min(MAX_DRAFT_TOKENS);
+        } else if stats.ema_alpha < 0.35 {
+            let min_k = k_draft.clamp(1, 2);
+            stats.current_k = (stats.current_k - 1).max(min_k);
+        }
+        // Cầu chì Auto-Bypass (`K = 0`): tạm tắt nháp khi tỷ lệ trúng thấp kéo dài.
+        if stats.steps >= 4 {
+            if (accepted == 0 || alpha < 0.25) && stats.ema_alpha < 0.28 {
+                *low_accept_streak += 1;
+                if *low_accept_streak >= 2 {
+                    *bypass_remaining = *bypass_window;
+                    *bypass_window = (*bypass_window * 2).min(128);
+                    *low_accept_streak = 0;
+                }
+            } else {
+                *low_accept_streak = 0;
+                if alpha >= 0.35 {
+                    *bypass_window = 32;
                 }
             }
         }

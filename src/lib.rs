@@ -33,8 +33,9 @@ pub mod tokenizer;
 
 pub use bench::{run_bench, BenchConfig, BenchResult};
 pub use eagle3::{
-    Eagle3Config, Eagle3Runner, Eagle3State, Eagle3Weights, EagleGpuFeatSource, EagleGpuQuant,
-    EagleGpuStepOut, EagleMatrix, MMEG_DTYPE_F16, MMEG_HEADER_BYTES, MMEG_MAGIC, MMEG_VERSION,
+    Eagle3Config, Eagle3Runner, Eagle3SessionState, Eagle3State, Eagle3Weights, EagleGpuFeatSource,
+    EagleGpuQuant, EagleGpuStepOut, EagleMatrix, MMEG_DTYPE_F16, MMEG_HEADER_BYTES, MMEG_MAGIC,
+    MMEG_VERSION,
 };
 pub use error::{AppError, Result};
 pub use gguf::{GgmlType, GgufFile, TensorInfo, TensorView};
@@ -68,8 +69,9 @@ pub use quantize::{
 pub use sampler::{Sampler, SamplerConfig};
 pub use speculative::{
     check_vocab_compatibility, lookup_ngram_draft, PromptLookupConfig, PromptLookupRunner,
-    SpeculativeConfig, SpeculativeRunner, SpeculativeStats, DEFAULT_DRAFT_TOKENS, DEFAULT_NGRAM_N,
-    MAX_DRAFT_TOKENS, MAX_NGRAM_N, MIN_NGRAM_N,
+    PromptLookupSessionState, SpeculativeConfig, SpeculativeRunner, SpeculativeSessionState,
+    SpeculativeStats, DEFAULT_DRAFT_TOKENS, DEFAULT_NGRAM_N, MAX_DRAFT_TOKENS, MAX_NGRAM_N,
+    MIN_NGRAM_N,
 };
 pub use thread_pool::{default_threads, ThreadPool};
 

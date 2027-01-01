@@ -137,6 +137,20 @@ pub fn check_vocab_compatibility(draft: &Bpe, target: &Bpe) -> Result<()> {
     Ok(())
 }
 
+/// Trạng thái từng slot khi chạy `SpeculativeRunner` theo từng vòng không chặn.
+pub struct SpeculativeSessionState {
+    pub last_tok: u32,
+    pub recent: Vec<u32>,
+    pub generated_count: usize,
+}
+
+/// Trạng thái từng slot khi chạy `PromptLookupRunner` theo từng vòng không chặn.
+pub struct PromptLookupSessionState {
+    pub last_tok: u32,
+    pub recent: Vec<u32>,
+    pub generated_count: usize,
+}
+
 /// Bộ điều phối Draft-Verify-Truncate (0 `unsafe`).
 pub struct SpeculativeRunner {
     pub cfg: SpeculativeConfig,
@@ -144,7 +158,6 @@ pub struct SpeculativeRunner {
     stop_ids: Vec<u32>,
     draft_probs: Vec<Vec<f32>>,
     target_prob: Vec<f32>,
-    recent_scratch: Vec<u32>,
 }
 
 impl SpeculativeRunner {
@@ -157,8 +170,246 @@ impl SpeculativeRunner {
             stop_ids,
             draft_probs,
             target_prob: vec![0.0; vocab],
-            recent_scratch: Vec::with_capacity(256),
         })
+    }
+
+    /// Khởi tạo phiên speculative cho 1 prompt trên cặp `draft` + `target` đã reset.
+    pub fn start_session(
+        draft: &mut Session<'_, '_>,
+        target: &mut Session<'_, '_>,
+        prompt: &[u32],
+    ) -> Result<SpeculativeSessionState> {
+        if prompt.is_empty() {
+            return Err(AppError::InvalidInput(
+                "speculative generate cần ít nhất 1 prompt token".into(),
+            ));
+        }
+        if prompt.len() > 1 {
+            let prefix = &prompt[..prompt.len() - 1];
+            draft.prefill(prefix)?;
+            target.prefill(prefix)?;
+        }
+        Ok(SpeculativeSessionState {
+            last_tok: prompt[prompt.len() - 1],
+            recent: prompt.to_vec(),
+            generated_count: 0,
+        })
+    }
+
+    /// Thực thi đúng 1 vòng Draft-Verify-Truncate, ghi token mới vào `out_tokens`.
+    /// Trả về `Ok(true)` khi đã gặp stop token hoặc đạt `max_new_tokens`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_round(
+        &mut self,
+        state: &mut SpeculativeSessionState,
+        draft: &mut Session<'_, '_>,
+        target: &mut Session<'_, '_>,
+        bpe: &Bpe,
+        max_new_tokens: usize,
+        sampler_draft: &mut Sampler,
+        sampler_target: &mut Sampler,
+        mut grammar: Option<(&mut GrammarMatcher, &VocabTrie)>,
+        out_tokens: &mut Vec<u32>,
+    ) -> Result<bool> {
+        out_tokens.clear();
+        if state.generated_count >= max_new_tokens {
+            return Ok(true);
+        }
+
+        let rem = max_new_tokens - state.generated_count;
+        let k_cur = self.stats.current_k.min(rem);
+        let base_pos = target.pos();
+        let g_snap = grammar.as_ref().map(|(g, _)| g.snapshot());
+
+        // 1) Pha Draft: chạy draft qua [last_tok, t_0 .. t_{k-2}]
+        let mut draft_toks = Vec::with_capacity(k_cur);
+        let mut cur_tok = state.last_tok;
+        let mut cur_recent = state.recent.clone();
+
+        for i in 0..k_cur {
+            let d_logits = draft.step(cur_tok)?;
+            let mask_opt = match grammar.as_mut() {
+                Some((g, trie)) => g.compute_mask(trie)?,
+                None => None,
+            };
+            sampler_draft.distribution(
+                d_logits,
+                &cur_recent,
+                mask_opt,
+                &mut self.draft_probs[i],
+            )?;
+            let tok = sampler_draft.sample_from_probs(&self.draft_probs[i]);
+            draft_toks.push(tok);
+            cur_recent.push(tok);
+            if let Some((g, _)) = grammar.as_mut() {
+                g.advance_token(bpe, tok)?;
+            }
+            cur_tok = tok;
+            if self.stop_ids.contains(&tok) {
+                break;
+            }
+        }
+
+        let drafted_count = draft_toks.len();
+        if drafted_count == 0 {
+            return Ok(true);
+        }
+        self.stats.drafted += drafted_count;
+        self.stats.steps += 1;
+
+        // 2) Pha Verify: khôi phục grammar, gọi target 1 lần trên [last_tok, t_0 .. t_{k-1}]
+        if let (Some((g, _)), Some(ref snap)) = (grammar.as_mut(), &g_snap) {
+            g.restore(snap);
+        }
+        let mut verify_in = Vec::with_capacity(drafted_count + 1);
+        verify_in.push(state.last_tok);
+        verify_in.extend_from_slice(&draft_toks);
+
+        let use_gpu_argmax =
+            sampler_target.is_greedy() && grammar.is_none() && target.supports_gpu_batch_argmax();
+
+        let mut round_accepted = 0usize;
+        let mut rejected_tok: Option<u32> = None;
+        let mut hit_stop = false;
+        let mut bonus_argmax: Option<u32> = None;
+        let target_logits = if use_gpu_argmax {
+            let (target_argmax, _) =
+                target.forward_all_batched_argmax_with_features(&verify_in, [0, 0, 0], false)?;
+            for (i, &best) in target_argmax.iter().enumerate().take(drafted_count) {
+                let t = draft_toks[i];
+                if t == best {
+                    round_accepted += 1;
+                    out_tokens.push(t);
+                    state.recent.push(t);
+                    state.generated_count += 1;
+                    if self.stop_ids.contains(&t) || state.generated_count >= max_new_tokens {
+                        hit_stop = self.stop_ids.contains(&t);
+                        break;
+                    }
+                } else {
+                    rejected_tok = Some(best);
+                    break;
+                }
+            }
+            bonus_argmax = target_argmax.get(drafted_count).copied();
+            Vec::new()
+        } else {
+            let logits = target.forward_all_batched(&verify_in)?;
+            for (i, row_logits) in logits.iter().enumerate().take(drafted_count) {
+                let mask_opt = match grammar.as_mut() {
+                    Some((g, trie)) => g.compute_mask(trie)?,
+                    None => None,
+                };
+                sampler_target.distribution(
+                    row_logits,
+                    &state.recent,
+                    mask_opt,
+                    &mut self.target_prob,
+                )?;
+                let t = draft_toks[i];
+                let ok = if sampler_target.is_greedy() {
+                    let best = argmax_slice(&self.target_prob);
+                    t as usize == best
+                } else {
+                    let p_t = self.target_prob[t as usize];
+                    let q_t = self.draft_probs[i][t as usize].max(1e-12);
+                    let ratio = (p_t / q_t).min(1.0);
+                    sampler_target.next_f32() < ratio
+                };
+
+                if ok {
+                    round_accepted += 1;
+                    out_tokens.push(t);
+                    state.recent.push(t);
+                    state.generated_count += 1;
+                    if let Some((g, _)) = grammar.as_mut() {
+                        g.advance_token(bpe, t)?;
+                    }
+                    if self.stop_ids.contains(&t) || state.generated_count >= max_new_tokens {
+                        hit_stop = self.stop_ids.contains(&t);
+                        break;
+                    }
+                } else {
+                    let corrected = if sampler_target.is_greedy() {
+                        argmax_slice(&self.target_prob) as u32
+                    } else {
+                        sampler_target.sample_residual(&self.target_prob, &self.draft_probs[i])
+                    };
+                    rejected_tok = Some(corrected);
+                    break;
+                }
+            }
+            logits
+        };
+
+        self.stats.accepted += round_accepted;
+        self.update_adaptive_k(round_accepted, drafted_count);
+
+        if hit_stop || state.generated_count >= max_new_tokens {
+            let keep_len = base_pos + 1 + round_accepted;
+            if draft.pos() > keep_len {
+                draft.truncate(keep_len)?;
+            }
+            if target.pos() > keep_len {
+                target.truncate(keep_len)?;
+            }
+            return Ok(true);
+        }
+
+        if let Some(corrected) = rejected_tok {
+            let keep_len = base_pos + 1 + round_accepted;
+            if draft.pos() > keep_len {
+                draft.truncate(keep_len)?;
+            }
+            target.truncate(keep_len)?;
+            out_tokens.push(corrected);
+            state.recent.push(corrected);
+            state.generated_count += 1;
+            if let Some((g, _)) = grammar.as_mut() {
+                g.advance_token(bpe, corrected)?;
+            }
+            if self.stop_ids.contains(&corrected) || state.generated_count >= max_new_tokens {
+                return Ok(true);
+            }
+            state.last_tok = corrected;
+        } else {
+            // Toàn bộ k token được chấp nhận: đưa t_{k-1} vào draft để khớp vị trí với target, rồi rút bonus từ p_k.
+            let last_draft = draft_toks[drafted_count - 1];
+            draft.step(last_draft)?;
+            if let Some(bonus) = bonus_argmax {
+                out_tokens.push(bonus);
+                state.recent.push(bonus);
+                state.generated_count += 1;
+                if self.stop_ids.contains(&bonus) || state.generated_count >= max_new_tokens {
+                    return Ok(true);
+                }
+                state.last_tok = bonus;
+            } else if let Some(bonus_logits) = target_logits.get(drafted_count) {
+                let mask_opt = match grammar.as_mut() {
+                    Some((g, trie)) => g.compute_mask(trie)?,
+                    None => None,
+                };
+                sampler_target.distribution(
+                    bonus_logits,
+                    &state.recent,
+                    mask_opt,
+                    &mut self.target_prob,
+                )?;
+                let bonus = sampler_target.sample_from_probs(&self.target_prob);
+                out_tokens.push(bonus);
+                state.recent.push(bonus);
+                state.generated_count += 1;
+                if let Some((g, _)) = grammar.as_mut() {
+                    g.advance_token(bpe, bonus)?;
+                }
+                if self.stop_ids.contains(&bonus) || state.generated_count >= max_new_tokens {
+                    return Ok(true);
+                }
+                state.last_tok = bonus;
+            }
+        }
+
+        Ok(false)
     }
 
     /// Sinh tối đa `max_new_tokens` từ `prompt` với cặp `draft` + `target` đã tạo mới/reset.
@@ -182,211 +433,27 @@ impl SpeculativeRunner {
         if max_new_tokens == 0 {
             return Ok(Vec::new());
         }
-
-        if prompt.len() > 1 {
-            let prefix = &prompt[..prompt.len() - 1];
-            draft.prefill(prefix)?;
-            target.prefill(prefix)?;
-        }
-        let mut last_tok = prompt[prompt.len() - 1];
+        let mut state = Self::start_session(draft, target, prompt)?;
         let mut generated = Vec::with_capacity(max_new_tokens);
-        self.recent_scratch.clear();
-        self.recent_scratch.extend_from_slice(prompt);
-
-        while generated.len() < max_new_tokens {
-            let rem = max_new_tokens - generated.len();
-            let k_cur = self.stats.current_k.min(rem);
-            let base_pos = target.pos();
-            let g_snap = grammar.as_ref().map(|(g, _)| g.snapshot());
-
-            // 1) Pha Draft: chạy draft qua [last_tok, t_0 .. t_{k-2}]
-            let mut draft_toks = Vec::with_capacity(k_cur);
-            let mut cur_tok = last_tok;
-            let mut cur_recent = self.recent_scratch.clone();
-
-            for i in 0..k_cur {
-                let d_logits = draft.step(cur_tok)?;
-                let mask_opt = match grammar.as_mut() {
-                    Some((g, trie)) => g.compute_mask(trie)?,
-                    None => None,
-                };
-                sampler_draft.distribution(
-                    d_logits,
-                    &cur_recent,
-                    mask_opt,
-                    &mut self.draft_probs[i],
-                )?;
-                let tok = sampler_draft.sample_from_probs(&self.draft_probs[i]);
-                draft_toks.push(tok);
-                cur_recent.push(tok);
-                if let Some((g, _)) = grammar.as_mut() {
-                    g.advance_token(bpe, tok)?;
-                }
-                cur_tok = tok;
-                if self.stop_ids.contains(&tok) {
-                    break;
-                }
-            }
-
-            let drafted_count = draft_toks.len();
-            if drafted_count == 0 {
+        let mut round_out = Vec::with_capacity(MAX_DRAFT_TOKENS + 1);
+        loop {
+            let g_opt = grammar.as_mut().map(|(g, trie)| (&mut **g, *trie));
+            let done = self.step_round(
+                &mut state,
+                draft,
+                target,
+                bpe,
+                max_new_tokens,
+                sampler_draft,
+                sampler_target,
+                g_opt,
+                &mut round_out,
+            )?;
+            generated.extend_from_slice(&round_out);
+            if done {
                 break;
-            }
-            self.stats.drafted += drafted_count;
-            self.stats.steps += 1;
-
-            // 2) Pha Verify: khôi phục grammar, gọi target 1 lần trên [last_tok, t_0 .. t_{k-1}]
-            if let (Some((g, _)), Some(ref snap)) = (grammar.as_mut(), &g_snap) {
-                g.restore(snap);
-            }
-            let mut verify_in = Vec::with_capacity(drafted_count + 1);
-            verify_in.push(last_tok);
-            verify_in.extend_from_slice(&draft_toks);
-
-            let use_gpu_argmax = sampler_target.is_greedy()
-                && grammar.is_none()
-                && target.supports_gpu_batch_argmax();
-
-            let mut round_accepted = 0usize;
-            let mut rejected_tok: Option<u32> = None;
-            let mut hit_stop = false;
-            let mut bonus_argmax: Option<u32> = None;
-            let target_logits = if use_gpu_argmax {
-                let (target_argmax, _) = target.forward_all_batched_argmax_with_features(
-                    &verify_in,
-                    [0, 0, 0],
-                    false,
-                )?;
-                for (i, &best) in target_argmax.iter().enumerate().take(drafted_count) {
-                    let t = draft_toks[i];
-                    if t == best {
-                        round_accepted += 1;
-                        generated.push(t);
-                        self.recent_scratch.push(t);
-                        if self.stop_ids.contains(&t) || generated.len() >= max_new_tokens {
-                            hit_stop = self.stop_ids.contains(&t);
-                            break;
-                        }
-                    } else {
-                        rejected_tok = Some(best);
-                        break;
-                    }
-                }
-                bonus_argmax = target_argmax.get(drafted_count).copied();
-                Vec::new()
-            } else {
-                let logits = target.forward_all_batched(&verify_in)?;
-                for (i, row_logits) in logits.iter().enumerate().take(drafted_count) {
-                    let mask_opt = match grammar.as_mut() {
-                        Some((g, trie)) => g.compute_mask(trie)?,
-                        None => None,
-                    };
-                    sampler_target.distribution(
-                        row_logits,
-                        &self.recent_scratch,
-                        mask_opt,
-                        &mut self.target_prob,
-                    )?;
-                    let t = draft_toks[i];
-                    let ok = if sampler_target.is_greedy() {
-                        let best = argmax_slice(&self.target_prob);
-                        t as usize == best
-                    } else {
-                        let p_t = self.target_prob[t as usize];
-                        let q_t = self.draft_probs[i][t as usize].max(1e-12);
-                        let ratio = (p_t / q_t).min(1.0);
-                        sampler_target.next_f32() < ratio
-                    };
-
-                    if ok {
-                        round_accepted += 1;
-                        generated.push(t);
-                        self.recent_scratch.push(t);
-                        if let Some((g, _)) = grammar.as_mut() {
-                            g.advance_token(bpe, t)?;
-                        }
-                        if self.stop_ids.contains(&t) || generated.len() >= max_new_tokens {
-                            hit_stop = self.stop_ids.contains(&t);
-                            break;
-                        }
-                    } else {
-                        let corrected = if sampler_target.is_greedy() {
-                            argmax_slice(&self.target_prob) as u32
-                        } else {
-                            sampler_target.sample_residual(&self.target_prob, &self.draft_probs[i])
-                        };
-                        rejected_tok = Some(corrected);
-                        break;
-                    }
-                }
-                logits
-            };
-
-            self.stats.accepted += round_accepted;
-            self.update_adaptive_k(round_accepted, drafted_count);
-
-            if hit_stop || generated.len() >= max_new_tokens {
-                let keep_len = base_pos + 1 + round_accepted;
-                if draft.pos() > keep_len {
-                    draft.truncate(keep_len)?;
-                }
-                if target.pos() > keep_len {
-                    target.truncate(keep_len)?;
-                }
-                break;
-            }
-
-            if let Some(corrected) = rejected_tok {
-                let keep_len = base_pos + 1 + round_accepted;
-                if draft.pos() > keep_len {
-                    draft.truncate(keep_len)?;
-                }
-                target.truncate(keep_len)?;
-                generated.push(corrected);
-                self.recent_scratch.push(corrected);
-                if let Some((g, _)) = grammar.as_mut() {
-                    g.advance_token(bpe, corrected)?;
-                }
-                if self.stop_ids.contains(&corrected) {
-                    break;
-                }
-                last_tok = corrected;
-            } else {
-                // Toàn bộ k token được chấp nhận: đưa t_{k-1} vào draft để khớp vị trí với target, rồi rút bonus từ p_k.
-                let last_draft = draft_toks[drafted_count - 1];
-                draft.step(last_draft)?;
-                if let Some(bonus) = bonus_argmax {
-                    generated.push(bonus);
-                    self.recent_scratch.push(bonus);
-                    if self.stop_ids.contains(&bonus) {
-                        break;
-                    }
-                    last_tok = bonus;
-                } else if let Some(bonus_logits) = target_logits.get(drafted_count) {
-                    let mask_opt = match grammar.as_mut() {
-                        Some((g, trie)) => g.compute_mask(trie)?,
-                        None => None,
-                    };
-                    sampler_target.distribution(
-                        bonus_logits,
-                        &self.recent_scratch,
-                        mask_opt,
-                        &mut self.target_prob,
-                    )?;
-                    let bonus = sampler_target.sample_from_probs(&self.target_prob);
-                    generated.push(bonus);
-                    self.recent_scratch.push(bonus);
-                    if let Some((g, _)) = grammar.as_mut() {
-                        g.advance_token(bpe, bonus)?;
-                    }
-                    if self.stop_ids.contains(&bonus) {
-                        break;
-                    }
-                    last_tok = bonus;
-                }
             }
         }
-
         Ok(generated)
     }
 
@@ -475,7 +542,6 @@ pub struct PromptLookupRunner {
     pub stats: SpeculativeStats,
     stop_ids: Vec<u32>,
     target_prob: Vec<f32>,
-    recent_scratch: Vec<u32>,
     draft_buf: Vec<u32>,
 }
 
@@ -487,9 +553,264 @@ impl PromptLookupRunner {
             cfg,
             stop_ids,
             target_prob: vec![0.0; vocab],
-            recent_scratch: Vec::with_capacity(512),
             draft_buf: Vec::with_capacity(MAX_DRAFT_TOKENS),
         })
+    }
+
+    /// Khởi tạo phiên Prompt Lookup cho 1 prompt trên `target` đã reset.
+    pub fn start_session(
+        target: &mut Session<'_, '_>,
+        prompt: &[u32],
+    ) -> Result<PromptLookupSessionState> {
+        if prompt.is_empty() {
+            return Err(AppError::InvalidInput(
+                "prompt lookup speculative generate cần ít nhất 1 prompt token".into(),
+            ));
+        }
+        if prompt.len() > 1 {
+            target.prefill(&prompt[..prompt.len() - 1])?;
+        }
+        Ok(PromptLookupSessionState {
+            last_tok: prompt[prompt.len() - 1],
+            recent: prompt.to_vec(),
+            generated_count: 0,
+        })
+    }
+
+    /// Thực thi đúng 1 vòng lookup/verify (hoặc `step_sample` khi miss), ghi token mới vào `out_tokens`.
+    /// Trả về `Ok(true)` khi đã gặp stop token hoặc đạt `max_new_tokens`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_round(
+        &mut self,
+        state: &mut PromptLookupSessionState,
+        target: &mut Session<'_, '_>,
+        bpe: &Bpe,
+        max_new_tokens: usize,
+        sampler_target: &mut Sampler,
+        mut grammar: Option<(&mut GrammarMatcher, &VocabTrie)>,
+        out_tokens: &mut Vec<u32>,
+    ) -> Result<bool> {
+        out_tokens.clear();
+        if state.generated_count >= max_new_tokens {
+            return Ok(true);
+        }
+
+        let rem = max_new_tokens - state.generated_count;
+        let k_cur = self.stats.current_k.min(rem);
+        lookup_ngram_draft(
+            &state.recent,
+            self.cfg.min_ngram,
+            self.cfg.max_ngram,
+            k_cur,
+            &mut self.draft_buf,
+        );
+
+        // Cắt nháp ngay sau stop token đầu tiên (giống SpeculativeRunner).
+        if let Some(pos) = self
+            .draft_buf
+            .iter()
+            .position(|t| self.stop_ids.contains(t))
+        {
+            self.draft_buf.truncate(pos + 1);
+        }
+
+        // Lọc tiền tố nháp hợp lệ với GrammarMatcher nếu đang ràng buộc schema/GBNF.
+        if !self.draft_buf.is_empty() {
+            if let Some((g, trie)) = grammar.as_mut() {
+                let snap = g.snapshot();
+                let mut keep = 0usize;
+                for &tok in &self.draft_buf {
+                    let allowed = match g.compute_mask(trie)? {
+                        Some(mask) => is_mask_allowed(mask, tok),
+                        None => true,
+                    };
+                    if !allowed {
+                        break;
+                    }
+                    g.advance_token(bpe, tok)?;
+                    keep += 1;
+                }
+                g.restore(&snap);
+                self.draft_buf.truncate(keep);
+            }
+        }
+
+        // Nhánh miss: dùng `step_sample` (GPU Top-K / Masked Top-K) với overhead gần bằng 0.
+        if self.draft_buf.is_empty() {
+            self.stats.lookup_misses += 1;
+            let mask_opt = match grammar.as_mut() {
+                Some((g, trie)) => g.compute_mask(trie)?,
+                None => None,
+            };
+            let next = target.step_sample(
+                state.last_tok,
+                sampler_target,
+                &state.recent,
+                mask_opt,
+                false,
+            )?;
+            out_tokens.push(next);
+            state.recent.push(next);
+            state.generated_count += 1;
+            if let Some((g, _)) = grammar.as_mut() {
+                g.advance_token(bpe, next)?;
+            }
+            state.last_tok = next;
+            return Ok(self.stop_ids.contains(&next) || state.generated_count >= max_new_tokens);
+        }
+
+        // Nhánh hit: kiểm chứng 1 lượt batched cho [last_tok, d_0 .. d_{k-1}].
+        self.stats.lookup_hits += 1;
+        let base_pos = target.pos();
+        let drafted_count = self.draft_buf.len();
+        self.stats.drafted += drafted_count;
+        self.stats.steps += 1;
+
+        let mut verify_in = Vec::with_capacity(drafted_count + 1);
+        verify_in.push(state.last_tok);
+        verify_in.extend_from_slice(&self.draft_buf);
+
+        let use_gpu_argmax =
+            sampler_target.is_greedy() && grammar.is_none() && target.supports_gpu_batch_argmax();
+
+        let mut round_accepted = 0usize;
+        let mut rejected_tok: Option<u32> = None;
+        let mut hit_stop = false;
+        let mut bonus_argmax: Option<u32> = None;
+        let target_logits = if use_gpu_argmax {
+            let (target_argmax, _) =
+                target.forward_all_batched_argmax_with_features(&verify_in, [0, 0, 0], false)?;
+            for (i, &best) in target_argmax.iter().enumerate().take(drafted_count) {
+                let t = self.draft_buf[i];
+                if t == best {
+                    round_accepted += 1;
+                    out_tokens.push(t);
+                    state.recent.push(t);
+                    state.generated_count += 1;
+                    if self.stop_ids.contains(&t) || state.generated_count >= max_new_tokens {
+                        hit_stop = self.stop_ids.contains(&t);
+                        break;
+                    }
+                } else {
+                    rejected_tok = Some(best);
+                    break;
+                }
+            }
+            bonus_argmax = target_argmax.get(drafted_count).copied();
+            Vec::new()
+        } else {
+            let logits = target.forward_all_batched(&verify_in)?;
+            for (i, row_logits) in logits.iter().enumerate().take(drafted_count) {
+                let mask_opt = match grammar.as_mut() {
+                    Some((g, trie)) => g.compute_mask(trie)?,
+                    None => None,
+                };
+                sampler_target.distribution(
+                    row_logits,
+                    &state.recent,
+                    mask_opt,
+                    &mut self.target_prob,
+                )?;
+                let t = self.draft_buf[i];
+                let ok = if sampler_target.is_greedy() {
+                    t as usize == argmax_slice(&self.target_prob)
+                } else {
+                    let p_t = self.target_prob[t as usize];
+                    p_t >= 1.0 - 1e-7 || sampler_target.next_f32() < p_t
+                };
+
+                if ok {
+                    round_accepted += 1;
+                    out_tokens.push(t);
+                    state.recent.push(t);
+                    state.generated_count += 1;
+                    if let Some((g, _)) = grammar.as_mut() {
+                        g.advance_token(bpe, t)?;
+                    }
+                    if self.stop_ids.contains(&t) || state.generated_count >= max_new_tokens {
+                        hit_stop = self.stop_ids.contains(&t);
+                        break;
+                    }
+                } else {
+                    let corrected = if sampler_target.is_greedy() {
+                        argmax_slice(&self.target_prob) as u32
+                    } else {
+                        self.target_prob[t as usize] = 0.0;
+                        let sum: f32 = self.target_prob.iter().sum();
+                        if sum > 1e-12 {
+                            let inv = 1.0 / sum;
+                            for x in &mut self.target_prob {
+                                *x *= inv;
+                            }
+                            sampler_target.sample_from_probs(&self.target_prob)
+                        } else {
+                            argmax_slice(&self.target_prob) as u32
+                        }
+                    };
+                    rejected_tok = Some(corrected);
+                    break;
+                }
+            }
+            logits
+        };
+
+        self.stats.accepted += round_accepted;
+        self.update_adaptive_k(round_accepted, drafted_count);
+
+        if hit_stop || state.generated_count >= max_new_tokens {
+            let keep_len = base_pos + 1 + round_accepted;
+            if target.pos() > keep_len {
+                target.truncate(keep_len)?;
+            }
+            return Ok(true);
+        }
+
+        if let Some(corrected) = rejected_tok {
+            let keep_len = base_pos + 1 + round_accepted;
+            target.truncate(keep_len)?;
+            out_tokens.push(corrected);
+            state.recent.push(corrected);
+            state.generated_count += 1;
+            if let Some((g, _)) = grammar.as_mut() {
+                g.advance_token(bpe, corrected)?;
+            }
+            if self.stop_ids.contains(&corrected) || state.generated_count >= max_new_tokens {
+                return Ok(true);
+            }
+            state.last_tok = corrected;
+        } else if let Some(bonus) = bonus_argmax {
+            out_tokens.push(bonus);
+            state.recent.push(bonus);
+            state.generated_count += 1;
+            if self.stop_ids.contains(&bonus) || state.generated_count >= max_new_tokens {
+                return Ok(true);
+            }
+            state.last_tok = bonus;
+        } else if let Some(bonus_logits) = target_logits.get(drafted_count) {
+            let mask_opt = match grammar.as_mut() {
+                Some((g, trie)) => g.compute_mask(trie)?,
+                None => None,
+            };
+            sampler_target.distribution(
+                bonus_logits,
+                &state.recent,
+                mask_opt,
+                &mut self.target_prob,
+            )?;
+            let bonus = sampler_target.sample_from_probs(&self.target_prob);
+            out_tokens.push(bonus);
+            state.recent.push(bonus);
+            state.generated_count += 1;
+            if let Some((g, _)) = grammar.as_mut() {
+                g.advance_token(bpe, bonus)?;
+            }
+            if self.stop_ids.contains(&bonus) || state.generated_count >= max_new_tokens {
+                return Ok(true);
+            }
+            state.last_tok = bonus;
+        }
+
+        Ok(false)
     }
 
     pub fn generate(
@@ -509,233 +830,25 @@ impl PromptLookupRunner {
         if max_new_tokens == 0 {
             return Ok(Vec::new());
         }
-
-        if prompt.len() > 1 {
-            target.prefill(&prompt[..prompt.len() - 1])?;
-        }
-        let mut last_tok = prompt[prompt.len() - 1];
+        let mut state = Self::start_session(target, prompt)?;
         let mut generated = Vec::with_capacity(max_new_tokens);
-        self.recent_scratch.clear();
-        self.recent_scratch.extend_from_slice(prompt);
-
-        while generated.len() < max_new_tokens {
-            let rem = max_new_tokens - generated.len();
-            let k_cur = self.stats.current_k.min(rem);
-            lookup_ngram_draft(
-                &self.recent_scratch,
-                self.cfg.min_ngram,
-                self.cfg.max_ngram,
-                k_cur,
-                &mut self.draft_buf,
-            );
-
-            // Cắt nháp ngay sau stop token đầu tiên (giống SpeculativeRunner).
-            if let Some(pos) = self
-                .draft_buf
-                .iter()
-                .position(|t| self.stop_ids.contains(t))
-            {
-                self.draft_buf.truncate(pos + 1);
-            }
-
-            // Lọc tiền tố nháp hợp lệ với GrammarMatcher nếu đang ràng buộc schema/GBNF.
-            if !self.draft_buf.is_empty() {
-                if let Some((g, trie)) = grammar.as_mut() {
-                    let snap = g.snapshot();
-                    let mut keep = 0usize;
-                    for &tok in &self.draft_buf {
-                        let allowed = match g.compute_mask(trie)? {
-                            Some(mask) => is_mask_allowed(mask, tok),
-                            None => true,
-                        };
-                        if !allowed {
-                            break;
-                        }
-                        g.advance_token(bpe, tok)?;
-                        keep += 1;
-                    }
-                    g.restore(&snap);
-                    self.draft_buf.truncate(keep);
-                }
-            }
-
-            // Nhánh miss: dùng `step_sample` (GPU Top-K / Masked Top-K) với overhead gần bằng 0.
-            if self.draft_buf.is_empty() {
-                self.stats.lookup_misses += 1;
-                let mask_opt = match grammar.as_mut() {
-                    Some((g, trie)) => g.compute_mask(trie)?,
-                    None => None,
-                };
-                let next = target.step_sample(
-                    last_tok,
-                    sampler_target,
-                    &self.recent_scratch,
-                    mask_opt,
-                    false,
-                )?;
-                generated.push(next);
-                self.recent_scratch.push(next);
-                if let Some((g, _)) = grammar.as_mut() {
-                    g.advance_token(bpe, next)?;
-                }
-                if self.stop_ids.contains(&next) {
-                    break;
-                }
-                last_tok = next;
-                continue;
-            }
-
-            // Nhánh hit: kiểm chứng 1 lượt batched cho [last_tok, d_0 .. d_{k-1}].
-            self.stats.lookup_hits += 1;
-            let base_pos = target.pos();
-            let drafted_count = self.draft_buf.len();
-            self.stats.drafted += drafted_count;
-            self.stats.steps += 1;
-
-            let mut verify_in = Vec::with_capacity(drafted_count + 1);
-            verify_in.push(last_tok);
-            verify_in.extend_from_slice(&self.draft_buf);
-
-            let use_gpu_argmax = sampler_target.is_greedy()
-                && grammar.is_none()
-                && target.supports_gpu_batch_argmax();
-
-            let mut round_accepted = 0usize;
-            let mut rejected_tok: Option<u32> = None;
-            let mut hit_stop = false;
-            let mut bonus_argmax: Option<u32> = None;
-            let target_logits = if use_gpu_argmax {
-                let (target_argmax, _) = target.forward_all_batched_argmax_with_features(
-                    &verify_in,
-                    [0, 0, 0],
-                    false,
-                )?;
-                for (i, &best) in target_argmax.iter().enumerate().take(drafted_count) {
-                    let t = self.draft_buf[i];
-                    if t == best {
-                        round_accepted += 1;
-                        generated.push(t);
-                        self.recent_scratch.push(t);
-                        if self.stop_ids.contains(&t) || generated.len() >= max_new_tokens {
-                            hit_stop = self.stop_ids.contains(&t);
-                            break;
-                        }
-                    } else {
-                        rejected_tok = Some(best);
-                        break;
-                    }
-                }
-                bonus_argmax = target_argmax.get(drafted_count).copied();
-                Vec::new()
-            } else {
-                let logits = target.forward_all_batched(&verify_in)?;
-                for (i, row_logits) in logits.iter().enumerate().take(drafted_count) {
-                    let mask_opt = match grammar.as_mut() {
-                        Some((g, trie)) => g.compute_mask(trie)?,
-                        None => None,
-                    };
-                    sampler_target.distribution(
-                        row_logits,
-                        &self.recent_scratch,
-                        mask_opt,
-                        &mut self.target_prob,
-                    )?;
-                    let t = self.draft_buf[i];
-                    let ok = if sampler_target.is_greedy() {
-                        t as usize == argmax_slice(&self.target_prob)
-                    } else {
-                        let p_t = self.target_prob[t as usize];
-                        p_t >= 1.0 - 1e-7 || sampler_target.next_f32() < p_t
-                    };
-
-                    if ok {
-                        round_accepted += 1;
-                        generated.push(t);
-                        self.recent_scratch.push(t);
-                        if let Some((g, _)) = grammar.as_mut() {
-                            g.advance_token(bpe, t)?;
-                        }
-                        if self.stop_ids.contains(&t) || generated.len() >= max_new_tokens {
-                            hit_stop = self.stop_ids.contains(&t);
-                            break;
-                        }
-                    } else {
-                        let corrected = if sampler_target.is_greedy() {
-                            argmax_slice(&self.target_prob) as u32
-                        } else {
-                            self.target_prob[t as usize] = 0.0;
-                            let sum: f32 = self.target_prob.iter().sum();
-                            if sum > 1e-12 {
-                                let inv = 1.0 / sum;
-                                for x in &mut self.target_prob {
-                                    *x *= inv;
-                                }
-                                sampler_target.sample_from_probs(&self.target_prob)
-                            } else {
-                                argmax_slice(&self.target_prob) as u32
-                            }
-                        };
-                        rejected_tok = Some(corrected);
-                        break;
-                    }
-                }
-                logits
-            };
-
-            self.stats.accepted += round_accepted;
-            self.update_adaptive_k(round_accepted, drafted_count);
-
-            if hit_stop || generated.len() >= max_new_tokens {
-                let keep_len = base_pos + 1 + round_accepted;
-                if target.pos() > keep_len {
-                    target.truncate(keep_len)?;
-                }
+        let mut round_out = Vec::with_capacity(MAX_DRAFT_TOKENS + 1);
+        loop {
+            let g_opt = grammar.as_mut().map(|(g, trie)| (&mut **g, *trie));
+            let done = self.step_round(
+                &mut state,
+                target,
+                bpe,
+                max_new_tokens,
+                sampler_target,
+                g_opt,
+                &mut round_out,
+            )?;
+            generated.extend_from_slice(&round_out);
+            if done {
                 break;
             }
-
-            if let Some(corrected) = rejected_tok {
-                let keep_len = base_pos + 1 + round_accepted;
-                target.truncate(keep_len)?;
-                generated.push(corrected);
-                self.recent_scratch.push(corrected);
-                if let Some((g, _)) = grammar.as_mut() {
-                    g.advance_token(bpe, corrected)?;
-                }
-                if self.stop_ids.contains(&corrected) {
-                    break;
-                }
-                last_tok = corrected;
-            } else if let Some(bonus) = bonus_argmax {
-                generated.push(bonus);
-                self.recent_scratch.push(bonus);
-                if self.stop_ids.contains(&bonus) {
-                    break;
-                }
-                last_tok = bonus;
-            } else if let Some(bonus_logits) = target_logits.get(drafted_count) {
-                let mask_opt = match grammar.as_mut() {
-                    Some((g, trie)) => g.compute_mask(trie)?,
-                    None => None,
-                };
-                sampler_target.distribution(
-                    bonus_logits,
-                    &self.recent_scratch,
-                    mask_opt,
-                    &mut self.target_prob,
-                )?;
-                let bonus = sampler_target.sample_from_probs(&self.target_prob);
-                generated.push(bonus);
-                self.recent_scratch.push(bonus);
-                if let Some((g, _)) = grammar.as_mut() {
-                    g.advance_token(bpe, bonus)?;
-                }
-                if self.stop_ids.contains(&bonus) {
-                    break;
-                }
-                last_tok = bonus;
-            }
         }
-
         Ok(generated)
     }
 

@@ -456,3 +456,211 @@ fn serve_defaults_start_cleanly_on_small_ctx_model() {
     srv.stop();
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn speculative_ngram_streams_incrementally_and_honors_cancel() {
+    use acme_engine::sampler::SamplerConfig;
+    use acme_engine::server::scheduler::{
+        GenerationRequest, RequestGrammar, SchedulerConfig, SchedulerHandle, StreamEvent,
+    };
+    use acme_engine::speculative::SpeculativeConfig;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+
+    let tmp = temp_gguf("spec_cancel");
+    let sched = SchedulerHandle::start(SchedulerConfig {
+        model_path: tmp.clone(),
+        model_name: "selftest-spec".into(),
+        draft_model_path: None,
+        draft_ngram: Some(3),
+        eagle3_path: None,
+        draft_cfg: SpeculativeConfig {
+            k_draft: 1,
+            adaptive: false,
+        },
+        parallel: 2,
+        total_ctx: 512,
+        prefill_chunk: 32,
+        max_queue: 8,
+        session_opts: SessionOptions {
+            device: DeviceMode::Cpu,
+            ..Default::default()
+        },
+    })
+    .expect("start speculative scheduler");
+
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    sched
+        .submit(GenerationRequest {
+            prompt_text: None,
+            prompt_tokens: Some(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+            max_tokens: 32,
+            sampler: SamplerConfig::greedy(),
+            stop_sequences: Vec::new(),
+            grammar: RequestGrammar::None,
+            cancel_flag: Arc::clone(&cancel),
+            event_tx: tx,
+        })
+        .unwrap();
+
+    // Nhận Delta đầu tiên rồi huỷ ngay để chứng minh stream theo từng vòng và huỷ sớm.
+    let mut deltas = 0usize;
+    let mut saw_done = false;
+    let mut saw_error = None;
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("expected first speculative event");
+    match first {
+        StreamEvent::Delta(d) => {
+            assert!(!d.is_empty());
+            deltas += 1;
+            cancel.store(true, Ordering::Relaxed);
+        }
+        StreamEvent::Done { .. } => panic!("received Done before any Delta"),
+        StreamEvent::Error(e) => panic!("unexpected error: {e}"),
+    }
+
+    // Chờ luồng scheduler dừng slot đã huỷ; không được phát Done sau khi đã huỷ giữa chừng.
+    while let Ok(ev) = rx.recv_timeout(Duration::from_millis(150)) {
+        match ev {
+            StreamEvent::Delta(_) => deltas += 1,
+            StreamEvent::Done { .. } => saw_done = true,
+            StreamEvent::Error(e) => saw_error = Some(e),
+        }
+    }
+
+    assert!(deltas >= 1, "expected at least 1 streamed delta");
+    assert!(saw_error.is_none(), "unexpected error: {saw_error:?}");
+    assert!(
+        !saw_done,
+        "expected cancelled speculative request to abort before Done (deltas={deltas})"
+    );
+    assert_eq!(
+        sched.metrics.slots_busy.load(Ordering::Relaxed),
+        0,
+        "cancelled slot must return to Idle"
+    );
+
+    sched.shutdown();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn speculative_ngram_interleaves_concurrent_slots_without_blocking() {
+    use acme_engine::sampler::SamplerConfig;
+    use acme_engine::server::scheduler::{
+        GenerationRequest, RequestGrammar, SchedulerConfig, SchedulerHandle, StreamEvent,
+    };
+    use acme_engine::speculative::SpeculativeConfig;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{mpsc, Arc};
+
+    let tmp = temp_gguf("spec_interleave");
+    let sched = SchedulerHandle::start(SchedulerConfig {
+        model_path: tmp.clone(),
+        model_name: "selftest-spec-par".into(),
+        draft_model_path: None,
+        draft_ngram: Some(3),
+        eagle3_path: None,
+        draft_cfg: SpeculativeConfig {
+            k_draft: 1,
+            adaptive: false,
+        },
+        parallel: 2,
+        total_ctx: 512,
+        prefill_chunk: 32,
+        max_queue: 8,
+        session_opts: SessionOptions {
+            device: DeviceMode::Cpu,
+            ..Default::default()
+        },
+    })
+    .expect("start speculative parallel scheduler");
+
+    let (tx_a, rx_a) = mpsc::channel();
+    let (tx_b, rx_b) = mpsc::channel();
+    for (tx, prompt) in [
+        (tx_a, vec![1, 2, 3, 4, 5, 6, 7, 8]),
+        (tx_b, vec![2, 3, 4, 5, 6, 7, 8, 9]),
+    ] {
+        sched
+            .submit(GenerationRequest {
+                prompt_text: None,
+                prompt_tokens: Some(prompt),
+                max_tokens: 20,
+                sampler: SamplerConfig::greedy(),
+                stop_sequences: Vec::new(),
+                grammar: RequestGrammar::None,
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                event_tx: tx,
+            })
+            .unwrap();
+    }
+
+    let mut a_deltas = 0usize;
+    let mut b_deltas = 0usize;
+    let mut a_done = false;
+    let mut b_done = false;
+    let mut b_delta_before_a_done = false;
+    let mut a_delta_before_b_done = false;
+    let mut a_completion = 0usize;
+    let mut b_completion = 0usize;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (!a_done || !b_done) && Instant::now() < deadline {
+        while let Ok(ev) = rx_a.try_recv() {
+            match ev {
+                StreamEvent::Delta(_) => {
+                    a_deltas += 1;
+                    if !b_done {
+                        a_delta_before_b_done = true;
+                    }
+                }
+                StreamEvent::Done {
+                    completion_tokens, ..
+                } => {
+                    a_done = true;
+                    a_completion = completion_tokens;
+                }
+                StreamEvent::Error(e) => panic!("slot A error: {e}"),
+            }
+        }
+        while let Ok(ev) = rx_b.try_recv() {
+            match ev {
+                StreamEvent::Delta(_) => {
+                    b_deltas += 1;
+                    if !a_done {
+                        b_delta_before_a_done = true;
+                    }
+                }
+                StreamEvent::Done {
+                    completion_tokens, ..
+                } => {
+                    b_done = true;
+                    b_completion = completion_tokens;
+                }
+                StreamEvent::Error(e) => panic!("slot B error: {e}"),
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    assert!(
+        a_done && b_done,
+        "both slots must finish (a={a_done}, b={b_done})"
+    );
+    assert_eq!(a_completion, 20, "slot A completion_tokens={a_completion}");
+    assert_eq!(b_completion, 20, "slot B completion_tokens={b_completion}");
+    assert!(
+        a_deltas >= 2 && b_deltas >= 2,
+        "expected multi-round deltas: a={a_deltas}, b={b_deltas}"
+    );
+    assert!(
+        b_delta_before_a_done && a_delta_before_b_done,
+        "expected concurrent speculative slots to interleave (a_before_b={a_delta_before_b_done}, b_before_a={b_delta_before_a_done})"
+    );
+
+    sched.shutdown();
+    let _ = std::fs::remove_file(&tmp);
+}
