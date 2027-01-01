@@ -1359,6 +1359,183 @@ __device__ __forceinline__ void q6k_small_row2_dot(
     }
 }
 
+// Paired-Quadrant SWAR Q6_K 4-row dot product for a single token (strictly 4-byte aligned uint32_t).
+__device__ __forceinline__ void q6k_swar_lane_dot_row4_tok(
+    int u4a0, int u4b0, float d_sca0, float d_scb0,
+    int u4a1, int u4b1, float d_sca1, float d_scb1,
+    int u4a2, int u4b2, float d_sca2, float d_scb2,
+    int u4a3, int u4b3, float d_sca3, float d_scb3,
+    const uint32_t* x_sb,
+    uint32_t n_half,
+    uint32_t q_odd,
+    uint32_t k,
+    uint32_t bs_sh,
+    bool do_bsum,
+    float* acc0,
+    float* acc1,
+    float* acc2,
+    float* acc3
+) {
+    const uint32_t* xq_a = x_sb + (n_half * 4u + q_odd) * ACME_Q8_1_WORDS;
+    const uint32_t* xq_b = xq_a + 2u * ACME_Q8_1_WORDS;
+    const float dxa = __uint_as_float(__ldg(&xq_a[0]));
+    const float dxb = __uint_as_float(__ldg(&xq_b[0]));
+    const int xqa = static_cast<int>(__ldg(&xq_a[2u + k]));
+    const int xqb = static_cast<int>(__ldg(&xq_b[2u + k]));
+    int bsa_off = 0;
+    int bsb_off = 0;
+    if (do_bsum) {
+        bsa_off = -32 * static_cast<int>(static_cast<int16_t>((__ldg(&xq_a[1]) >> bs_sh) & 0xFFFFu));
+        bsb_off = -32 * static_cast<int>(static_cast<int16_t>((__ldg(&xq_b[1]) >> bs_sh) & 0xFFFFu));
+    }
+    const int i0a = acme_dp4a(u4a0, xqa, bsa_off);
+    const int i0b = acme_dp4a(u4b0, xqb, bsb_off);
+    *acc0 += dxa * d_sca0 * static_cast<float>(i0a)
+           + dxb * d_scb0 * static_cast<float>(i0b);
+
+    const int i1a = acme_dp4a(u4a1, xqa, bsa_off);
+    const int i1b = acme_dp4a(u4b1, xqb, bsb_off);
+    *acc1 += dxa * d_sca1 * static_cast<float>(i1a)
+           + dxb * d_scb1 * static_cast<float>(i1b);
+
+    const int i2a = acme_dp4a(u4a2, xqa, bsa_off);
+    const int i2b = acme_dp4a(u4b2, xqb, bsb_off);
+    *acc2 += dxa * d_sca2 * static_cast<float>(i2a)
+           + dxb * d_scb2 * static_cast<float>(i2b);
+
+    const int i3a = acme_dp4a(u4a3, xqa, bsa_off);
+    const int i3b = acme_dp4a(u4b3, xqb, bsb_off);
+    *acc3 += dxa * d_sca3 * static_cast<float>(i3a)
+           + dxb * d_scb3 * static_cast<float>(i3b);
+}
+
+// 4-row/warp Q6_K SWAR small-batch dot product (strictly 4-byte aligned uint32_t loads only; 212 % 8 == 4).
+// Uses flat scalar accumulators a0..a8, b0..b8, c0..c8, d0..d8 to avoid local-memory stack frames.
+__device__ __forceinline__ void q6k_small_row4_dot(
+    const uint8_t* wr0,
+    const uint8_t* wr1,
+    const uint8_t* wr2,
+    const uint8_t* wr3,
+    const uint32_t* x_q8,
+    float* y_out,
+    uint32_t nb,
+    uint32_t out_dim,
+    uint32_t local_row0,
+    uint32_t batch,
+    uint32_t accum_y,
+    uint32_t lane
+) {
+    const uint32_t n_half = lane >> 4u;
+    const uint32_t q_odd = (lane >> 3u) & 1u;
+    const uint32_t k = lane & 7u;
+    const uint32_t is = k >> 2u;
+    const uint32_t sc_sh = (q_odd * 2u + is) * 8u;
+    const uint32_t bs_sh = is * 16u;
+    const bool do_bsum = ((k & 3u) == 0u);
+    const size_t x_row_stride = static_cast<size_t>(nb) * 80u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+    float a5 = 0.0f, a6 = 0.0f, a7 = 0.0f, a8 = 0.0f;
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f, b4 = 0.0f;
+    float b5 = 0.0f, b6 = 0.0f, b7 = 0.0f, b8 = 0.0f;
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f, c4 = 0.0f;
+    float c5 = 0.0f, c6 = 0.0f, c7 = 0.0f, c8 = 0.0f;
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, d4 = 0.0f;
+    float d5 = 0.0f, d6 = 0.0f, d7 = 0.0f, d8 = 0.0f;
+    for (uint32_t sb = 0u; sb < nb; ++sb) {
+        const size_t w_off = static_cast<size_t>(sb) * 212u;
+
+        const uint32_t* bp0 = reinterpret_cast<const uint32_t*>(wr0 + w_off);
+        const uint32_t ql0 = __ldg(&bp0[lane]);
+        const uint32_t qh0 = __ldg(&bp0[32u + n_half * 8u + k]) >> (q_odd * 2u);
+        const int u4a0 = static_cast<int>((ql0 & 0x0F0F0F0Fu) | ((qh0 & 0x03030303u) << 4u));
+        const int u4b0 = static_cast<int>(((ql0 >> 4u) & 0x0F0F0F0Fu) | (qh0 & 0x30303030u));
+        const int sca0 = static_cast<int>(static_cast<int8_t>((__ldg(&bp0[48u + n_half * 2u]) >> sc_sh) & 0xFFu));
+        const int scb0 = static_cast<int>(static_cast<int8_t>((__ldg(&bp0[49u + n_half * 2u]) >> sc_sh) & 0xFFu));
+        const float dd0 = acme_f16_bits_to_f32(static_cast<uint16_t>(__ldg(&bp0[52]) & 0xFFFFu));
+        const float d_sca0 = dd0 * static_cast<float>(sca0);
+        const float d_scb0 = dd0 * static_cast<float>(scb0);
+
+        const uint32_t* bp1 = reinterpret_cast<const uint32_t*>(wr1 + w_off);
+        const uint32_t ql1 = __ldg(&bp1[lane]);
+        const uint32_t qh1 = __ldg(&bp1[32u + n_half * 8u + k]) >> (q_odd * 2u);
+        const int u4a1 = static_cast<int>((ql1 & 0x0F0F0F0Fu) | ((qh1 & 0x03030303u) << 4u));
+        const int u4b1 = static_cast<int>(((ql1 >> 4u) & 0x0F0F0F0Fu) | (qh1 & 0x30303030u));
+        const int sca1 = static_cast<int>(static_cast<int8_t>((__ldg(&bp1[48u + n_half * 2u]) >> sc_sh) & 0xFFu));
+        const int scb1 = static_cast<int>(static_cast<int8_t>((__ldg(&bp1[49u + n_half * 2u]) >> sc_sh) & 0xFFu));
+        const float dd1 = acme_f16_bits_to_f32(static_cast<uint16_t>(__ldg(&bp1[52]) & 0xFFFFu));
+        const float d_sca1 = dd1 * static_cast<float>(sca1);
+        const float d_scb1 = dd1 * static_cast<float>(scb1);
+
+        const uint32_t* bp2 = reinterpret_cast<const uint32_t*>(wr2 + w_off);
+        const uint32_t ql2 = __ldg(&bp2[lane]);
+        const uint32_t qh2 = __ldg(&bp2[32u + n_half * 8u + k]) >> (q_odd * 2u);
+        const int u4a2 = static_cast<int>((ql2 & 0x0F0F0F0Fu) | ((qh2 & 0x03030303u) << 4u));
+        const int u4b2 = static_cast<int>(((ql2 >> 4u) & 0x0F0F0F0Fu) | (qh2 & 0x30303030u));
+        const int sca2 = static_cast<int>(static_cast<int8_t>((__ldg(&bp2[48u + n_half * 2u]) >> sc_sh) & 0xFFu));
+        const int scb2 = static_cast<int>(static_cast<int8_t>((__ldg(&bp2[49u + n_half * 2u]) >> sc_sh) & 0xFFu));
+        const float dd2 = acme_f16_bits_to_f32(static_cast<uint16_t>(__ldg(&bp2[52]) & 0xFFFFu));
+        const float d_sca2 = dd2 * static_cast<float>(sca2);
+        const float d_scb2 = dd2 * static_cast<float>(scb2);
+
+        const uint32_t* bp3 = reinterpret_cast<const uint32_t*>(wr3 + w_off);
+        const uint32_t ql3 = __ldg(&bp3[lane]);
+        const uint32_t qh3 = __ldg(&bp3[32u + n_half * 8u + k]) >> (q_odd * 2u);
+        const int u4a3 = static_cast<int>((ql3 & 0x0F0F0F0Fu) | ((qh3 & 0x03030303u) << 4u));
+        const int u4b3 = static_cast<int>(((ql3 >> 4u) & 0x0F0F0F0Fu) | (qh3 & 0x30303030u));
+        const int sca3 = static_cast<int>(static_cast<int8_t>((__ldg(&bp3[48u + n_half * 2u]) >> sc_sh) & 0xFFu));
+        const int scb3 = static_cast<int>(static_cast<int8_t>((__ldg(&bp3[49u + n_half * 2u]) >> sc_sh) & 0xFFu));
+        const float dd3 = acme_f16_bits_to_f32(static_cast<uint16_t>(__ldg(&bp3[52]) & 0xFFFFu));
+        const float d_sca3 = dd3 * static_cast<float>(sca3);
+        const float d_scb3 = dd3 * static_cast<float>(scb3);
+
+        const uint32_t* xb = x_q8 + static_cast<size_t>(sb) * 80u;
+        if (batch > 0u) q6k_swar_lane_dot_row4_tok(u4a0, u4b0, d_sca0, d_scb0, u4a1, u4b1, d_sca1, d_scb1, u4a2, u4b2, d_sca2, d_scb2, u4a3, u4b3, d_sca3, d_scb3, xb + 0u * x_row_stride, n_half, q_odd, k, bs_sh, do_bsum, &a0, &b0, &c0, &d0);
+        if (batch > 1u) q6k_swar_lane_dot_row4_tok(u4a0, u4b0, d_sca0, d_scb0, u4a1, u4b1, d_sca1, d_scb1, u4a2, u4b2, d_sca2, d_scb2, u4a3, u4b3, d_sca3, d_scb3, xb + 1u * x_row_stride, n_half, q_odd, k, bs_sh, do_bsum, &a1, &b1, &c1, &d1);
+        if (batch > 2u) q6k_swar_lane_dot_row4_tok(u4a0, u4b0, d_sca0, d_scb0, u4a1, u4b1, d_sca1, d_scb1, u4a2, u4b2, d_sca2, d_scb2, u4a3, u4b3, d_sca3, d_scb3, xb + 2u * x_row_stride, n_half, q_odd, k, bs_sh, do_bsum, &a2, &b2, &c2, &d2);
+        if (batch > 3u) q6k_swar_lane_dot_row4_tok(u4a0, u4b0, d_sca0, d_scb0, u4a1, u4b1, d_sca1, d_scb1, u4a2, u4b2, d_sca2, d_scb2, u4a3, u4b3, d_sca3, d_scb3, xb + 3u * x_row_stride, n_half, q_odd, k, bs_sh, do_bsum, &a3, &b3, &c3, &d3);
+        if (batch > 4u) q6k_swar_lane_dot_row4_tok(u4a0, u4b0, d_sca0, d_scb0, u4a1, u4b1, d_sca1, d_scb1, u4a2, u4b2, d_sca2, d_scb2, u4a3, u4b3, d_sca3, d_scb3, xb + 4u * x_row_stride, n_half, q_odd, k, bs_sh, do_bsum, &a4, &b4, &c4, &d4);
+        if (batch > 5u) q6k_swar_lane_dot_row4_tok(u4a0, u4b0, d_sca0, d_scb0, u4a1, u4b1, d_sca1, d_scb1, u4a2, u4b2, d_sca2, d_scb2, u4a3, u4b3, d_sca3, d_scb3, xb + 5u * x_row_stride, n_half, q_odd, k, bs_sh, do_bsum, &a5, &b5, &c5, &d5);
+        if (batch > 6u) q6k_swar_lane_dot_row4_tok(u4a0, u4b0, d_sca0, d_scb0, u4a1, u4b1, d_sca1, d_scb1, u4a2, u4b2, d_sca2, d_scb2, u4a3, u4b3, d_sca3, d_scb3, xb + 6u * x_row_stride, n_half, q_odd, k, bs_sh, do_bsum, &a6, &b6, &c6, &d6);
+        if (batch > 7u) q6k_swar_lane_dot_row4_tok(u4a0, u4b0, d_sca0, d_scb0, u4a1, u4b1, d_sca1, d_scb1, u4a2, u4b2, d_sca2, d_scb2, u4a3, u4b3, d_sca3, d_scb3, xb + 7u * x_row_stride, n_half, q_odd, k, bs_sh, do_bsum, &a7, &b7, &c7, &d7);
+        if (batch > 8u) q6k_swar_lane_dot_row4_tok(u4a0, u4b0, d_sca0, d_scb0, u4a1, u4b1, d_sca1, d_scb1, u4a2, u4b2, d_sca2, d_scb2, u4a3, u4b3, d_sca3, d_scb3, xb + 8u * x_row_stride, n_half, q_odd, k, bs_sh, do_bsum, &a8, &b8, &c8, &d8);
+    }
+    a0 = acme_warp_sum(a0); a1 = acme_warp_sum(a1); a2 = acme_warp_sum(a2);
+    a3 = acme_warp_sum(a3); a4 = acme_warp_sum(a4); a5 = acme_warp_sum(a5);
+    a6 = acme_warp_sum(a6); a7 = acme_warp_sum(a7); a8 = acme_warp_sum(a8);
+    b0 = acme_warp_sum(b0); b1 = acme_warp_sum(b1); b2 = acme_warp_sum(b2);
+    b3 = acme_warp_sum(b3); b4 = acme_warp_sum(b4); b5 = acme_warp_sum(b5);
+    b6 = acme_warp_sum(b6); b7 = acme_warp_sum(b7); b8 = acme_warp_sum(b8);
+    c0 = acme_warp_sum(c0); c1 = acme_warp_sum(c1); c2 = acme_warp_sum(c2);
+    c3 = acme_warp_sum(c3); c4 = acme_warp_sum(c4); c5 = acme_warp_sum(c5);
+    c6 = acme_warp_sum(c6); c7 = acme_warp_sum(c7); c8 = acme_warp_sum(c8);
+    d0 = acme_warp_sum(d0); d1 = acme_warp_sum(d1); d2 = acme_warp_sum(d2);
+    d3 = acme_warp_sum(d3); d4 = acme_warp_sum(d4); d5 = acme_warp_sum(d5);
+    d6 = acme_warp_sum(d6); d7 = acme_warp_sum(d7); d8 = acme_warp_sum(d8);
+    if (lane == 0u) {
+        if (accum_y != 0u) {
+            if (batch > 0u) { float* p = y_out + 0u * out_dim + local_row0; p[0] += a0; p[1] += b0; p[2] += c0; p[3] += d0; }
+            if (batch > 1u) { float* p = y_out + 1u * out_dim + local_row0; p[0] += a1; p[1] += b1; p[2] += c1; p[3] += d1; }
+            if (batch > 2u) { float* p = y_out + 2u * out_dim + local_row0; p[0] += a2; p[1] += b2; p[2] += c2; p[3] += d2; }
+            if (batch > 3u) { float* p = y_out + 3u * out_dim + local_row0; p[0] += a3; p[1] += b3; p[2] += c3; p[3] += d3; }
+            if (batch > 4u) { float* p = y_out + 4u * out_dim + local_row0; p[0] += a4; p[1] += b4; p[2] += c4; p[3] += d4; }
+            if (batch > 5u) { float* p = y_out + 5u * out_dim + local_row0; p[0] += a5; p[1] += b5; p[2] += c5; p[3] += d5; }
+            if (batch > 6u) { float* p = y_out + 6u * out_dim + local_row0; p[0] += a6; p[1] += b6; p[2] += c6; p[3] += d6; }
+            if (batch > 7u) { float* p = y_out + 7u * out_dim + local_row0; p[0] += a7; p[1] += b7; p[2] += c7; p[3] += d7; }
+            if (batch > 8u) { float* p = y_out + 8u * out_dim + local_row0; p[0] += a8; p[1] += b8; p[2] += c8; p[3] += d8; }
+        } else {
+            if (batch > 0u) { float* p = y_out + 0u * out_dim + local_row0; p[0] = a0; p[1] = b0; p[2] = c0; p[3] = d0; }
+            if (batch > 1u) { float* p = y_out + 1u * out_dim + local_row0; p[0] = a1; p[1] = b1; p[2] = c1; p[3] = d1; }
+            if (batch > 2u) { float* p = y_out + 2u * out_dim + local_row0; p[0] = a2; p[1] = b2; p[2] = c2; p[3] = d2; }
+            if (batch > 3u) { float* p = y_out + 3u * out_dim + local_row0; p[0] = a3; p[1] = b3; p[2] = c3; p[3] = d3; }
+            if (batch > 4u) { float* p = y_out + 4u * out_dim + local_row0; p[0] = a4; p[1] = b4; p[2] = c4; p[3] = d4; }
+            if (batch > 5u) { float* p = y_out + 5u * out_dim + local_row0; p[0] = a5; p[1] = b5; p[2] = c5; p[3] = d5; }
+            if (batch > 6u) { float* p = y_out + 6u * out_dim + local_row0; p[0] = a6; p[1] = b6; p[2] = c6; p[3] = d6; }
+            if (batch > 7u) { float* p = y_out + 7u * out_dim + local_row0; p[0] = a7; p[1] = b7; p[2] = c7; p[3] = d7; }
+            if (batch > 8u) { float* p = y_out + 8u * out_dim + local_row0; p[0] = a8; p[1] = b8; p[2] = c8; p[3] = d8; }
+        }
+    }
+}
+
 // 2-row/warp (8 rows/block) uint4 (LDG.E.128) vectorized Q4_K Small-Batch MMQ (2 <= B <= 9).
 extern "C" __global__ __launch_bounds__(128, 4) void acme_mmq_small_q4_k_dp4a(
     const uint8_t* w,
@@ -1389,7 +1566,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void acme_mmq_small_q4_k_dp4a(
     }
 }
 
-// 2-row/warp (8 rows/block) Paired-Quadrant SWAR Q6_K Small-Batch MMQ (2 <= B <= 9).
+// 4-row/warp (16 rows/block) Paired-Quadrant SWAR Q6_K Small-Batch MMQ (2 <= B <= 9).
 extern "C" __global__ __launch_bounds__(128, 4) void acme_mmq_small_q6_k_dp4a(
     const uint8_t* w,
     const uint32_t* x_q8,
@@ -1401,16 +1578,30 @@ extern "C" __global__ __launch_bounds__(128, 4) void acme_mmq_small_q6_k_dp4a(
 ) {
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t row0 = (blockIdx.x * (blockDim.x >> 5u) + warp) * 2u;
+    const uint32_t row0 = (blockIdx.x * (blockDim.x >> 5u) + warp) * 4u;
     if (row0 >= out_dim) return;
     const uint32_t nb = in_dim >> 8u;
     const size_t rb = static_cast<size_t>(nb) * 212u;
-    if (row0 + 1u < out_dim) {
+    if (row0 + 3u < out_dim) {
+        q6k_small_row4_dot(
+            w + static_cast<size_t>(row0) * rb,
+            w + static_cast<size_t>(row0 + 1u) * rb,
+            w + static_cast<size_t>(row0 + 2u) * rb,
+            w + static_cast<size_t>(row0 + 3u) * rb,
+            x_q8, y_out, nb, out_dim, row0, batch, accum_y, lane
+        );
+    } else if (row0 + 1u < out_dim) {
         q6k_small_row2_dot(
             w + static_cast<size_t>(row0) * rb,
             w + static_cast<size_t>(row0 + 1u) * rb,
             x_q8, y_out, nb, out_dim, row0, batch, accum_y, lane
         );
+        if (row0 + 2u < out_dim) {
+            q6k_small_row_dot(
+                w + static_cast<size_t>(row0 + 2u) * rb,
+                x_q8, y_out, nb, out_dim, row0 + 2u, batch, accum_y, lane
+            );
+        }
     } else {
         q6k_small_row_dot(
             w + static_cast<size_t>(row0) * rb,

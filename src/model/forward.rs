@@ -2609,6 +2609,26 @@ pub fn batched_decode_step_argmax(
     Ok(false)
 }
 
+/// Captures và instantiate trước Batched CUDA Graphs (`B = 2..=sessions.len().min(9)`)
+/// khi khởi động server để loại bỏ spike độ trễ ở Wave 1.
+/// Không chạy kernel nào trên GPU nên KV cache của từng slot vẫn nguyên vẹn (`kv_len == 0`).
+pub fn warm_batched_cuda_graphs(sessions: &mut [&mut Session<'_, '_>]) -> Result<usize> {
+    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
+    if sessions.len() >= 2 && sessions.iter().all(|s| s.is_cuda_full_gpu()) {
+        let mut backends: Vec<&mut BackendSession> = Vec::with_capacity(sessions.len());
+        for sess in sessions.iter_mut() {
+            if let Some(gpu) = sess.gpu.as_mut() {
+                backends.push(&mut gpu.session);
+            }
+        }
+        if backends.len() >= 2 {
+            return BackendSession::warm_batched_cuda_graphs(&mut backends);
+        }
+    }
+    let _ = sessions;
+    Ok(0)
+}
+
 #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
 fn init_gpu_runtime(
     model: &Model<'_>,

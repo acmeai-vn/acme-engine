@@ -52,7 +52,8 @@ pub use kv_cache::{
 };
 pub use kvbits::{KvBitsLayer, KvBitsWeights};
 pub use model::{
-    batched_decode_step, batched_decode_step_argmax, Model, ModelConfig, Session, SessionOptions,
+    batched_decode_step, batched_decode_step_argmax, warm_batched_cuda_graphs, Model, ModelConfig,
+    Session, SessionOptions,
 };
 pub use parity::{
     classify_stage, compare_traces, compute_logits_metrics, compute_stage_metrics,

@@ -1046,7 +1046,8 @@ impl CudaModules {
 
     pub fn mmq_small_rows_per_block(ty: GgmlType) -> u32 {
         match ty {
-            GgmlType::Q4_K | GgmlType::Q6_K => 8,
+            GgmlType::Q6_K => 16,
+            GgmlType::Q4_K => 8,
             _ => 4,
         }
     }

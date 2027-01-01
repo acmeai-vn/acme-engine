@@ -1259,4 +1259,25 @@ impl BackendSession {
         let _ = (backends, tokens, positions, out_argmax);
         Ok(false)
     }
+
+    /// Pre-captures and instantiates Batched CUDA Graphs for `B = 2..=backends.len().min(9)`
+    /// without executing any kernel on GPU. Returns the number of newly captured graphs.
+    pub fn warm_batched_cuda_graphs(backends: &mut [&mut Self]) -> Result<usize> {
+        #[cfg(feature = "gpu-cuda")]
+        {
+            if backends.iter().all(|b| matches!(b, Self::Cuda(_))) {
+                let mut cuda_sessions: Vec<&mut crate::gpu_cuda::CudaSession> =
+                    Vec::with_capacity(backends.len());
+                for b in backends.iter_mut() {
+                    #[allow(irrefutable_let_patterns)]
+                    if let Self::Cuda(s) = b {
+                        cuda_sessions.push(s.as_mut());
+                    }
+                }
+                return crate::gpu_cuda::CudaSession::warm_batched_graphs(&mut cuda_sessions);
+            }
+        }
+        let _ = backends;
+        Ok(0)
+    }
 }

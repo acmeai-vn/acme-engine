@@ -4395,4 +4395,96 @@ impl CudaSession {
         }
         Ok(true)
     }
+
+    /// Pre-captures and instantiates Batched CUDA Graphs for `B = 2..=sessions.len().min(9)`
+    /// (both greedy `with_argmax = true` and logits `with_argmax = false`) without executing
+    /// any kernel on GPU, leaving every slot's KV cache and `kv_len == 0` untouched.
+    pub fn warm_batched_graphs(sessions: &mut [&mut CudaSession]) -> Result<usize> {
+        let max_b = sessions.len().min(9);
+        if max_b < 2 {
+            return Ok(0);
+        }
+        let kv_type = sessions[0].kv.kv_type;
+        let n_gpu_layers = sessions[0].n_gpu_layers;
+        let cfg = sessions[0].cfg.clone();
+        if !sessions[0].graphs_enabled
+            || !sessions[0].splitk_enabled
+            || !sessions[0].has_output_head
+            || n_gpu_layers != cfg.n_layers
+            || kv_type == KvType::KvBits
+        {
+            return Ok(0);
+        }
+        for s in sessions.iter().skip(1) {
+            if !Arc::ptr_eq(&s.shared, &sessions[0].shared)
+                || !s.has_output_head
+                || s.n_gpu_layers != n_gpu_layers
+                || s.kv.kv_type != kv_type
+            {
+                return Ok(0);
+            }
+        }
+        let kv_ty = kv_type_code(kv_type)?;
+        let ilv_flag = u32::from(sessions[0].rope_layout == RopeLayout::Interleaved);
+        let shared = Arc::clone(&sessions[0].shared);
+        let _guard = shared.exec_mu.lock().unwrap_or_else(|e| e.into_inner());
+
+        let dummy_tokens = vec![0u32; max_b];
+        let dummy_pos = vec![0usize; max_b];
+        u32_slice_to_bytes(&dummy_tokens, &mut sessions[0].tok_bytes);
+        shared
+            .tokens_dev
+            .upload_bytes(&shared.stream, 0, &sessions[0].tok_bytes)?;
+        let mut meta = std::mem::take(&mut sessions[0].slot_meta_bytes);
+        meta.clear();
+        for (slot_i, sess) in sessions.iter().take(max_b).enumerate() {
+            meta.extend_from_slice(&sess.kv.k_buf.ptr().to_le_bytes());
+            meta.extend_from_slice(&sess.kv.v_buf.ptr().to_le_bytes());
+            meta.extend_from_slice(&sess.kv.k_scales.ptr().to_le_bytes());
+            meta.extend_from_slice(&sess.kv.v_scales.ptr().to_le_bytes());
+            meta.extend_from_slice(&(dummy_pos[slot_i] as u32).to_le_bytes());
+            meta.extend_from_slice(&(sess.kv.n_ctx as u32).to_le_bytes());
+            meta.extend_from_slice(&(sess.kv.q8_group_size as u32).to_le_bytes());
+            meta.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let upload_res = shared
+            .batch_slot_meta
+            .upload_bytes(&shared.stream, 0, &meta);
+        sessions[0].slot_meta_bytes = meta;
+        upload_res?;
+
+        let mut warmed = 0usize;
+        let mut graphs = shared
+            .batched_graphs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for b in 2..=max_b {
+            for with_argmax in [true, false] {
+                let key = (b, kv_ty, with_argmax);
+                if let std::collections::hash_map::Entry::Vacant(e) = graphs.entry(key) {
+                    shared.stream.begin_capture()?;
+                    let cap_res = Self::launch_batched_decode_kernels(
+                        &sessions[..b],
+                        &shared,
+                        &dummy_pos[..b],
+                        kv_ty,
+                        false,
+                        true,
+                        ilv_flag,
+                        n_gpu_layers,
+                        &cfg,
+                        with_argmax,
+                    );
+                    if let Err(err) = cap_res {
+                        shared.stream.abort_capture();
+                        return Err(err);
+                    }
+                    let exec = shared.stream.end_capture_instantiate()?;
+                    e.insert(exec);
+                    warmed += 1;
+                }
+            }
+        }
+        Ok(warmed)
+    }
 }

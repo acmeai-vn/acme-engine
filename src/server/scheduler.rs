@@ -30,7 +30,7 @@ use crate::tokenizer::Bpe;
 pub const DEFAULT_PARALLEL_SLOTS: usize = 4;
 pub const MAX_PARALLEL_SLOTS: usize = 16;
 pub const DEFAULT_SERVER_CTX: usize = 8192;
-pub const DEFAULT_PREFILL_CHUNK: usize = 128;
+pub const DEFAULT_PREFILL_CHUNK: usize = 512;
 pub const DEFAULT_MAX_QUEUE: usize = 32;
 const GRAMMAR_CACHE_CAP: usize = 64;
 
@@ -418,6 +418,12 @@ fn run_worker(
                 return;
             }
         }
+    }
+
+    if slots.len() >= 2 && slots[0].session.is_full_gpu() {
+        let mut s_refs: Vec<&mut Session<'_, '_>> =
+            slots.iter_mut().map(|s| &mut s.session).collect();
+        let _ = crate::model::warm_batched_cuda_graphs(&mut s_refs);
     }
 
     let mut draft_session = match &draft_model {
