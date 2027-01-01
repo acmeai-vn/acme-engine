@@ -52,7 +52,7 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **ACME Engine 
 | **`v0.11.1`** *(Patch: RFC 7230 HTTP + CI)* | `5565845` | — *(bản vá serving & CI xanh 100%)* | Gộp header + body `write_all` 1 syscall & `finish_error_response` (`Shutdown::Write` + drain `64 KiB`/`50 ms`, chống Linux `TCP RST` trên lỗi sớm `c678457`), cài `aarch64-unknown-linux-gnu` trên toolchain CI (`660be15`) — CI Linux (`Run release tests`) & Windows xanh 100% (`52958825292`) |
 | **`v0.11.2`** *(Reproducible & Concurrent Bench)* | `93c68e9` | **`kv=q8`**: **`19,299.6 / 264.7`** · **`kv=f16`**: **`18,260.5 / 266.6`** · **`pp2048`**: **`16,372.5 / 229.9`** · **`ngram K=8`**: **`448.6`** | **Thắng trọn 7/7 mốc fair-depth trên Colab T4** (`kv=f16 -d 512`: `266.6` vs `266.4`, **`KVBits 1,775.1 / 131.7`**, 5-run `Qwen3-0.6B`: **`18,241.8 ± 758.1 / 266.5 ± 2.7`**); phát hiện nút thắt `49×` prefill `Qwen3-4B` (`40.3 / 47.2` vs `1,983.5 / 54.98`) |
 | **`v0.11.3`** *(4B+ CUDA Prefill & `Q6_K r4`)* | `33ecda1` | **`Qwen3-4B`**: **`2,636.7 ± 29.9 / 47.1 ± 0.5`** *(`kv=q8`, 3 runs)* | **Strided `cuBLASLt` `ld_d`**, **dynamic `w_f16_scratch` (`32..=128 MiB`, `4B = 95 MiB`)**, tổng quát **`Q6_K r4`** — **`Qwen3-4B` prefill tăng `65.4×` (`40.3 → 2,636.7`, `+28.7%` vs `llama.cpp` `2,048.15`)**, `TTFT 12,765 → 194.5 ms` |
-| **`v0.11.4`** *(Vectorized `uint4` 2-row `Q4_K`)* | đang phát hành | — *(chờ đo lại Colab T4 `Qwen3-4B` & `0.6B`)* | **`8`-lane `uint4` (`LDG.E.128`) + `2`-row/warp (`8` rows/block)** cho `acme_matvec_q4_k_dp4a` & `multi` (tái dùng `x_q8` `uint2` + `q6k_row2_dot`), hướng tới kéo `Qwen3-4B` decode vượt `llama.cpp -d 512` (`58.49 tok/s`) |
+| **`v0.11.4`** *(Vectorized `uint4` 2-row `Q4_K`)* | `34b3866` | **`Qwen3-4B`**: **`2,412.6 / 60.0`** · **`0.6B` peak**: **`280.6`** | **`8`-lane `uint4` (`LDG.E.128`) + `2`-row/warp `Q4_K`** — **thắng trọn `Qwen3-4B`** (`+24.4%` pp, **`+22.8%` `-d 512` / `+14.9%` `-d 0` tg** vs `llama.cpp`, `+27.4%` vs `v0.11.3`), **`0.6B` `tpot p50 = 3.53 ms`**, `6/6` `cuda_parity` (`2.32s`) |
 
 ### Tiến trình benchmark Native CUDA vs. `llama.cpp`
 
@@ -838,4 +838,15 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   1. **`8`-lane `uint4` (`LDG.E.128`) + `2`-row/warp `Q4_K` ([`cuda/mmq_dp4a.cu`](../cuda/mmq_dp4a.cu)):** Thêm `q4k_sb_vec4_dot`, `q4k_row1_dot_vec4`, `q4k_row2_dot_vec4` — mỗi nhóm `8` lane xử lý trọn 1 super-block `144 B` (`4` super-block song song/warp/lượt), nạp `x_q8` **1 lần** bằng `uint2` (`LDG.E.64`) và tái dùng trong thanh ghi trên cả 2 hàng.
   2. **Nâng cấp `acme_matvec_q4_k_multi_dp4a` & `q6k_row2_dot`:** Cả `Q+K+V` (kể cả `V` `Q6_K`, chỉ dùng `uint32_t` căn lề 4 byte) và `Gate+Up` đều chạy `2` hàng/warp (`8` rows/block), giữ nhánh fallback an toàn khi độ dài phân đoạn lẻ.
   3. **Cập nhật kích thước grid `8` rows/block ([`src/gpu_cuda/device.rs`](../src/gpu_cuda/device.rs), [`src/gpu_cuda/session.rs`](../src/gpu_cuda/session.rs)):** `CudaModules::matvec_rows_per_block(GgmlType::Q4_K)` trả `8` (các kiểu khác giữ `4`), `launch_matvec_q4_k_multi` dùng `total_out.div_ceil(8)`.
-- **Mục tiêu đo lại trên Colab T4 (`Qwen3-4B-Q4_K_M` & `Qwen3-0.6B-Q4_K_M`):** Tăng băng thông hiệu dụng `Q4_K` từ `118.3 → 150+ GB/s`, kéo decode `Qwen3-4B` từ `47.1 tok/s` lên **vượt `llama.cpp -d 512` (`58.49 tok/s`)**.
+- **Kết quả đo thật trên Google Colab NVIDIA Tesla T4 (`34b3866`, `ptxas -v`: `0 B stack frame / 0 B spill`, `17,920 B` smem, `6/6` `cuda_parity` PASS trong `2.32s`):**
+  - **`Qwen3-4B-Q4_K_M`** (`2.32 GiB`, `4.02 B`, `kv=q8`, `--runs 3 --warmup 1`, `load=2168.0 ms`, `rss=5451 MB`, `kv=162.0 MB`):
+
+| Engine (`Qwen3-4B-Q4_K_M`, `kv=q8`, Colab T4) | `pp512` (`tok/s`) | `tg128` (`tok/s`) | `TTFT` / `TPOT (p50/p95/p99 ms)` | So sánh / Ghi chú |
+|---|---:|---:|---|---|
+| ACME Engine `v0.11.2` (`93c68e9`) | `40.3 ± 3.0` | `47.2 ± 2.7` | `12765.1` / `21.23 (20.95/22.90/23.26)` | Trước bản vá `w_f16_scratch` `32 MiB` |
+| ACME Engine `v0.11.3` (`33ecda1`) | **`2,636.7 ± 29.9`** | `47.1 ± 0.5` | `194.5` / `21.24 (21.27/21.86/21.97)` | `65.4×` pp vs `v0.11.2` (`Q4_K` `1`-row/warp) |
+| **ACME Engine `v0.11.4` (`34b3866`)** | **`2,412.6 ± 48.0`** | **`60.0 ± 0.3`** | `212.5` / **`16.67 (16.65/17.00/17.73)`** | **`+24.4%` (`1.24×`) pp**, **`+22.8%` (`1.23×`) `-d 512`**, **`+14.9%` `-d 0`** (`+27.4%` vs `v0.11.3`, `~150.7 GB/s`) |
+| `llama.cpp` CUDA *(phiên `v0.11.4`, `-ngl 99 -fa 1`)* | `1,939.74 ± 12.02` | `52.20 ± 0.81` *(`-d 0`)* · **`48.85 ± 0.43`** *(`-d 512`)* | — | Cùng file `Qwen3-4B-Q4_K_M.gguf` |
+
+  - **`Qwen3-0.6B-Q4_K_M` (`kv=q8`, `pp512/tg128`, `--runs 5 --warmup 1`, `load=417.9 ms`):** prefill **`18,230.0 ± 386.0 tok/s`** (`p50=18,273.0`, `max=18,558.7`), decode **`265.4 ± 14.1 tok/s`** (`p50=262.0`, **`max=280.6`** — kỷ lục đỉnh mới), `TTFT 28.7 ± 0.9 ms` (`p99=29.8`), `TPOT 3.78 ± 0.71 ms` (**`p50=3.53 ms`**).
+  - **`acme-engine serve --parallel 4` (`Qwen3-0.6B`, `kv=q8`, `0` lỗi / `0` `503`):** `c=1`: **`241.2 tok/s`** (`3.77 req/s`, `TTFT p50 15.2 ms`, `TPOT p50 3.93 ms`); `c=4`: **`221.3 tok/s`** (`TPOT p50 16.08 ms`); `c=8`: **`246.4 tok/s`** (`TTFT p50 541.7 ms`, `TPOT p50 16.05 ms`).

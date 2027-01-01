@@ -508,7 +508,7 @@ Bổ sung 4 shader `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a` (`B_TILE=9`, Wave32 `2
 | EAGLE-3 GPU (`Q8_0`, `K=4`) — `"def fibonacci(n):"` | `57.43` | **`87.92`** | **`1.04×` baseline** |
 | EAGLE-3 GPU (`Q8_0`, adaptive) — ChatML `<think>` | `69.05` | **`78.03`** | `+55.4%` vs `v0.9.1` |
 
-### 6.16 Native CUDA (`v0.10.0`–`v0.11.3` vs. `llama.cpp`, Google Colab NVIDIA Tesla T4)
+### 6.16 Native CUDA (`v0.10.0`–`v0.11.4` vs. `llama.cpp`, Google Colab NVIDIA Tesla T4)
 
 Model: `Qwen3-0.6B-Q4_K_M.gguf` (đơn vị: `tok/s`, `pp / tg`). Số đo chi tiết từng bản xem tại [`changelog.vi.md`](changelog.vi.md).
 
@@ -545,8 +545,11 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` (đơn vị: `tok/s`, `pp / tg`). Số đo chi t
 | Engine (`Qwen3-4B-Q4_K_M`, `kv=q8`, Colab T4) | `pp512` (`tok/s`) | `tg128` (`tok/s`) | `TTFT` / `TPOT (p50/p95/p99 ms)` | So sánh / Ghi chú |
 |---|---:|---:|---|---|
 | ACME Engine `v0.11.2` (`93c68e9`) | `40.3 ± 3.0` | `47.2 ± 2.7` | `12765.1` / `21.23 (20.95/22.90/23.26)` | Trước bản vá `w_f16_scratch` `32 MiB` |
-| **ACME Engine `v0.11.3` (`33ecda1`)** | **`2,636.7 ± 29.9`** | **`47.1 ± 0.5`** | **`194.5`** / `21.24 (21.27/21.86/21.97)` | **`65.4×` vs `v0.11.2`**, **`+28.7%` pp vs `llama.cpp`** (`80.5%` decode `-d 512`) |
-| `llama.cpp` CUDA (`-ngl 99 -fa 1`) | `2,048.15 ± 7.06` | `62.42 ± 1.11` *(`-d 0`)* · **`58.49 ± 0.63`** *(`-d 512`)* | — | Cùng file `Qwen3-4B-Q4_K_M.gguf` |
+| ACME Engine `v0.11.3` (`33ecda1`) | **`2,636.7 ± 29.9`** | `47.1 ± 0.5` | `194.5` / `21.24 (21.27/21.86/21.97)` | `65.4×` vs `v0.11.2`, `+28.7%` pp vs `llama.cpp` |
+| **ACME Engine `v0.11.4` (`34b3866`)** | **`2,412.6 ± 48.0`** | **`60.0 ± 0.3`** | `212.5` / **`16.67 (16.65/17.00/17.73)`** | **`+24.4%` pp, `+22.8%` `-d 512`, `+14.9%` `-d 0`** (`+27.4%` vs `v0.11.3`) |
+| `llama.cpp` CUDA *(phiên `v0.11.4`, `-ngl 99 -fa 1`)* | `1,939.74 ± 12.02` | `52.20 ± 0.81` *(`-d 0`)* · **`48.85 ± 0.43`** *(`-d 512`)* | — | Cùng file `Qwen3-4B-Q4_K_M.gguf` |
+
+*(`v0.11.4` `Qwen3-0.6B` 5-run: `18,230.0 ± 386.0 / 265.4 ± 14.1 tok/s`, peak **`280.6`**, `tpot p50 = 3.53 ms`; `serve 1/4/8`: **`241.2 / 221.3 / 246.4 tok/s`**, `0` `503`; `6/6` `cuda_parity` PASS trong `2.32s`.)*
 
 ```bash
 # Build & chạy thử trên máy NVIDIA sm_75+ (hoặc mở notebooks/acme_engine_cuda_colab.ipynb trên Colab)
