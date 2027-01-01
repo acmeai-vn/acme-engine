@@ -358,10 +358,8 @@ __device__ __forceinline__ void apply_rope_pair(
     }
 }
 
-// Fused QK-norm + RoPE + KV cache append (`F32`, `F16`, `Q8_G`).
-// Supports multi-warp blocks (`blockDim = (32, 4, 1)` or `(32, 1, 1)`).
-// `meta_dev` holds `[token_id, pos]` on device; when `use_pos_dev != 0`, `start_pos = meta_dev[1]`.
-extern "C" __global__ void acme_qk_norm_rope_kv_append(
+__device__ __forceinline__ void qk_norm_rope_kv_append_impl(
+    float s_h[4][256],
     float* q,
     float* k,
     const float* v,
@@ -371,9 +369,8 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
     uint8_t* v_cache,
     float* k_scales,
     float* v_scales,
-    const uint32_t* meta_dev,
-    uint32_t start_pos_imm,
-    uint32_t use_pos_dev,
+    uint32_t t,
+    uint32_t pos,
     uint32_t layer,
     uint32_t n_ctx,
     uint32_t n_heads,
@@ -384,21 +381,13 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
     uint32_t has_qk_norm,
     uint32_t kv_type,
     uint32_t q8_group_size,
-    uint32_t batch,
     float rope_theta,
     float eps,
-    const double* rope_inv_freq
+    const double* rope_inv_freq,
+    uint32_t h_idx,
+    uint32_t sg,
+    uint32_t lane
 ) {
-    __shared__ __align__(16) float s_h[4][256];
-    const uint32_t sg = threadIdx.y;
-    const uint32_t t = blockIdx.y;
-    const uint32_t h_idx = blockIdx.x * blockDim.y + sg;
-    if (sg >= 4u || t >= batch || h_idx >= (n_heads + n_kv_heads)) {
-        return;
-    }
-    const uint32_t start_pos = (use_pos_dev != 0u) ? meta_dev[1] : start_pos_imm;
-    const uint32_t pos = start_pos + t;
-    const uint32_t lane = threadIdx.x;
     const uint32_t kv_width = n_kv_heads * head_dim;
     const uint32_t q_width = n_heads * head_dim;
     const uint32_t half_rope = rope_dim >> 1u;
@@ -597,6 +586,97 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
             }
         }
     }
+}
+
+// Fused QK-norm + RoPE + KV cache append (`F32`, `F16`, `Q8_G`).
+// Supports multi-warp blocks (`blockDim = (32, 4, 1)` or `(32, 1, 1)`).
+// `meta_dev` holds `[token_id, pos]` on device; when `use_pos_dev != 0`, `start_pos = meta_dev[1]`.
+extern "C" __global__ void acme_qk_norm_rope_kv_append(
+    float* q,
+    float* k,
+    const float* v,
+    const float* q_norm,
+    const float* k_norm,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    float* k_scales,
+    float* v_scales,
+    const uint32_t* meta_dev,
+    uint32_t start_pos_imm,
+    uint32_t use_pos_dev,
+    uint32_t layer,
+    uint32_t n_ctx,
+    uint32_t n_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t interleaved,
+    uint32_t has_qk_norm,
+    uint32_t kv_type,
+    uint32_t q8_group_size,
+    uint32_t batch,
+    float rope_theta,
+    float eps,
+    const double* rope_inv_freq
+) {
+    __shared__ __align__(16) float s_h[4][256];
+    const uint32_t sg = threadIdx.y;
+    const uint32_t t = blockIdx.y;
+    const uint32_t h_idx = blockIdx.x * blockDim.y + sg;
+    if (sg >= 4u || t >= batch || h_idx >= (n_heads + n_kv_heads)) {
+        return;
+    }
+    const uint32_t start_pos = (use_pos_dev != 0u) ? meta_dev[1] : start_pos_imm;
+    const uint32_t pos = start_pos + t;
+    qk_norm_rope_kv_append_impl(
+        s_h, q, k, v, q_norm, k_norm,
+        k_cache, v_cache, k_scales, v_scales,
+        t, pos, layer, n_ctx, n_heads, n_kv_heads, head_dim,
+        rope_dim, interleaved, has_qk_norm, kv_type, q8_group_size,
+        rope_theta, eps, rope_inv_freq, h_idx, sg, threadIdx.x
+    );
+}
+
+// Batched multi-slot QK-norm + RoPE + KV cache append (`1` launch for all `B` slots).
+// Grid: `(ceil((n_heads + n_kv_heads) / 4), batch, 1)`, Block: `(32, 4, 1)`.
+extern "C" __global__ void acme_qk_norm_rope_kv_append_batched(
+    float* q,
+    float* k,
+    const float* v,
+    const float* q_norm,
+    const float* k_norm,
+    const AcmeSlotKvDesc* slot_descs,
+    uint32_t layer,
+    uint32_t n_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t interleaved,
+    uint32_t has_qk_norm,
+    uint32_t kv_type,
+    uint32_t batch,
+    float rope_theta,
+    float eps,
+    const double* rope_inv_freq
+) {
+    __shared__ __align__(16) float s_h[4][256];
+    const uint32_t sg = threadIdx.y;
+    const uint32_t t = blockIdx.y;
+    const uint32_t h_idx = blockIdx.x * blockDim.y + sg;
+    if (sg >= 4u || t >= batch || h_idx >= (n_heads + n_kv_heads)) {
+        return;
+    }
+    const AcmeSlotKvDesc desc = slot_descs[t];
+    qk_norm_rope_kv_append_impl(
+        s_h, q, k, v, q_norm, k_norm,
+        reinterpret_cast<uint8_t*>(desc.k_buf),
+        reinterpret_cast<uint8_t*>(desc.v_buf),
+        reinterpret_cast<float*>(desc.k_scales),
+        reinterpret_cast<float*>(desc.v_scales),
+        t, desc.pos, layer, desc.n_ctx, n_heads, n_kv_heads, head_dim,
+        rope_dim, interleaved, has_qk_norm, kv_type, desc.q8_group_size,
+        rope_theta, eps, rope_inv_freq, h_idx, sg, threadIdx.x
+    );
 }
 
 // Fused QK-norm + RoPE + KV cache append reading from a single packed `[batch, q_width + 2*kv_width]`
@@ -825,6 +905,97 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append_packed(
             }
         }
     }
+}
+
+// Fused QK-norm + RoPE + KV cache append (`F32`, `F16`, `Q8_G`).
+// Supports multi-warp blocks (`blockDim = (32, 4, 1)` or `(32, 1, 1)`).
+// `meta_dev` holds `[token_id, pos]` on device; when `use_pos_dev != 0`, `start_pos = meta_dev[1]`.
+extern "C" __global__ void acme_qk_norm_rope_kv_append(
+    float* q,
+    float* k,
+    const float* v,
+    const float* q_norm,
+    const float* k_norm,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    float* k_scales,
+    float* v_scales,
+    const uint32_t* meta_dev,
+    uint32_t start_pos_imm,
+    uint32_t use_pos_dev,
+    uint32_t layer,
+    uint32_t n_ctx,
+    uint32_t n_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t interleaved,
+    uint32_t has_qk_norm,
+    uint32_t kv_type,
+    uint32_t q8_group_size,
+    uint32_t batch,
+    float rope_theta,
+    float eps,
+    const double* rope_inv_freq
+) {
+    __shared__ __align__(16) float s_h[4][256];
+    const uint32_t sg = threadIdx.y;
+    const uint32_t t = blockIdx.y;
+    const uint32_t h_idx = blockIdx.x * blockDim.y + sg;
+    if (sg >= 4u || t >= batch || h_idx >= (n_heads + n_kv_heads)) {
+        return;
+    }
+    const uint32_t start_pos = (use_pos_dev != 0u) ? meta_dev[1] : start_pos_imm;
+    const uint32_t pos = start_pos + t;
+    qk_norm_rope_kv_append_impl(
+        s_h, q, k, v, q_norm, k_norm,
+        k_cache, v_cache, k_scales, v_scales,
+        t, pos, layer, n_ctx, n_heads, n_kv_heads, head_dim,
+        rope_dim, interleaved, has_qk_norm, kv_type, q8_group_size,
+        rope_theta, eps, rope_inv_freq, h_idx, sg, threadIdx.x
+    );
+}
+
+// Batched multi-slot QK-norm + RoPE + KV cache append (`1` launch for all `B` slots).
+// Grid: `(ceil((n_heads + n_kv_heads) / 4), batch, 1)`, Block: `(32, 4, 1)`.
+extern "C" __global__ void acme_qk_norm_rope_kv_append_batched(
+    float* q,
+    float* k,
+    const float* v,
+    const float* q_norm,
+    const float* k_norm,
+    const AcmeSlotKvDesc* slot_descs,
+    uint32_t layer,
+    uint32_t n_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t interleaved,
+    uint32_t has_qk_norm,
+    uint32_t kv_type,
+    uint32_t batch,
+    float rope_theta,
+    float eps,
+    const double* rope_inv_freq
+) {
+    __shared__ __align__(16) float s_h[4][256];
+    const uint32_t sg = threadIdx.y;
+    const uint32_t t = blockIdx.y;
+    const uint32_t h_idx = blockIdx.x * blockDim.y + sg;
+    if (sg >= 4u || t >= batch || h_idx >= (n_heads + n_kv_heads)) {
+        return;
+    }
+    const AcmeSlotKvDesc desc = slot_descs[t];
+    qk_norm_rope_kv_append_impl(
+        s_h, q, k, v, q_norm, k_norm,
+        reinterpret_cast<uint8_t*>(desc.k_buf),
+        reinterpret_cast<uint8_t*>(desc.v_buf),
+        reinterpret_cast<float*>(desc.k_scales),
+        reinterpret_cast<float*>(desc.v_scales),
+        t, desc.pos, layer, desc.n_ctx, n_heads, n_kv_heads, head_dim,
+        rope_dim, interleaved, has_qk_norm, kv_type, desc.q8_group_size,
+        rope_theta, eps, rope_inv_freq, h_idx, sg, threadIdx.x
+    );
 }
 
 // Fused QK-norm + RoPE + KV cache append reading from a single packed FP16 `[batch, q_width + 2*kv_width]`
@@ -1077,6 +1248,97 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append_packed_f16(
             }
         }
     }
+}
+
+// Fused QK-norm + RoPE + KV cache append (`F32`, `F16`, `Q8_G`).
+// Supports multi-warp blocks (`blockDim = (32, 4, 1)` or `(32, 1, 1)`).
+// `meta_dev` holds `[token_id, pos]` on device; when `use_pos_dev != 0`, `start_pos = meta_dev[1]`.
+extern "C" __global__ void acme_qk_norm_rope_kv_append(
+    float* q,
+    float* k,
+    const float* v,
+    const float* q_norm,
+    const float* k_norm,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    float* k_scales,
+    float* v_scales,
+    const uint32_t* meta_dev,
+    uint32_t start_pos_imm,
+    uint32_t use_pos_dev,
+    uint32_t layer,
+    uint32_t n_ctx,
+    uint32_t n_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t interleaved,
+    uint32_t has_qk_norm,
+    uint32_t kv_type,
+    uint32_t q8_group_size,
+    uint32_t batch,
+    float rope_theta,
+    float eps,
+    const double* rope_inv_freq
+) {
+    __shared__ __align__(16) float s_h[4][256];
+    const uint32_t sg = threadIdx.y;
+    const uint32_t t = blockIdx.y;
+    const uint32_t h_idx = blockIdx.x * blockDim.y + sg;
+    if (sg >= 4u || t >= batch || h_idx >= (n_heads + n_kv_heads)) {
+        return;
+    }
+    const uint32_t start_pos = (use_pos_dev != 0u) ? meta_dev[1] : start_pos_imm;
+    const uint32_t pos = start_pos + t;
+    qk_norm_rope_kv_append_impl(
+        s_h, q, k, v, q_norm, k_norm,
+        k_cache, v_cache, k_scales, v_scales,
+        t, pos, layer, n_ctx, n_heads, n_kv_heads, head_dim,
+        rope_dim, interleaved, has_qk_norm, kv_type, q8_group_size,
+        rope_theta, eps, rope_inv_freq, h_idx, sg, threadIdx.x
+    );
+}
+
+// Batched multi-slot QK-norm + RoPE + KV cache append (`1` launch for all `B` slots).
+// Grid: `(ceil((n_heads + n_kv_heads) / 4), batch, 1)`, Block: `(32, 4, 1)`.
+extern "C" __global__ void acme_qk_norm_rope_kv_append_batched(
+    float* q,
+    float* k,
+    const float* v,
+    const float* q_norm,
+    const float* k_norm,
+    const AcmeSlotKvDesc* slot_descs,
+    uint32_t layer,
+    uint32_t n_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t interleaved,
+    uint32_t has_qk_norm,
+    uint32_t kv_type,
+    uint32_t batch,
+    float rope_theta,
+    float eps,
+    const double* rope_inv_freq
+) {
+    __shared__ __align__(16) float s_h[4][256];
+    const uint32_t sg = threadIdx.y;
+    const uint32_t t = blockIdx.y;
+    const uint32_t h_idx = blockIdx.x * blockDim.y + sg;
+    if (sg >= 4u || t >= batch || h_idx >= (n_heads + n_kv_heads)) {
+        return;
+    }
+    const AcmeSlotKvDesc desc = slot_descs[t];
+    qk_norm_rope_kv_append_impl(
+        s_h, q, k, v, q_norm, k_norm,
+        reinterpret_cast<uint8_t*>(desc.k_buf),
+        reinterpret_cast<uint8_t*>(desc.v_buf),
+        reinterpret_cast<float*>(desc.k_scales),
+        reinterpret_cast<float*>(desc.v_scales),
+        t, desc.pos, layer, desc.n_ctx, n_heads, n_kv_heads, head_dim,
+        rope_dim, interleaved, has_qk_norm, kv_type, desc.q8_group_size,
+        rope_theta, eps, rope_inv_freq, h_idx, sg, threadIdx.x
+    );
 }
 
 // Re-rotates keys in `[dst_start .. dst_start + count)` by `-shift_delta` positions into `tmp`,

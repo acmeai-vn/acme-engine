@@ -595,6 +595,50 @@ mod cuda_hw_tests {
                 allocs_before,
                 "Q4_K_M CUDA batched decode + argmax must perform 0 GPU allocs"
             );
+
+            // Also verify single-slot B=4 prefill/verify path (exercises launch_layer mmq_small_q4_k_multi_dp4a).
+            let mut v_gpu = Session::with_options(&model, 128, opts).unwrap();
+            let mut v_cpu = Session::with_options(
+                &model,
+                128,
+                SessionOptions {
+                    device: DeviceMode::Cpu,
+                    kv_type: KvType::Q8,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let _ = v_gpu.prefill(&[1, 2, 3, 4]).unwrap();
+            let _ = v_cpu.prefill(&[1, 2, 3, 4]).unwrap();
+            let draft = [5u32, 6, 7, 8];
+            let got = v_gpu.prefill(&draft).unwrap();
+            let mut exp_last = &mut [0.0f32][..];
+            for &tok in &draft {
+                exp_last = v_cpu.step(tok).unwrap();
+            }
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut top_a = (0usize, f32::NEG_INFINITY);
+            let mut top_b = (0usize, f32::NEG_INFINITY);
+            for (v, (&a, &b)) in got.iter().zip(exp_last.iter()).enumerate() {
+                dot += (a as f64) * (b as f64);
+                na += (a as f64) * (a as f64);
+                nb += (b as f64) * (b as f64);
+                if a > top_a.1 {
+                    top_a = (v, a);
+                }
+                if b > top_b.1 {
+                    top_b = (v, b);
+                }
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+            assert!(
+                cos >= 0.99 && top_a.0 == top_b.0,
+                "Q4_K_M single-slot B=4 prefill parity failed: cos={cos:.6} top1={} vs {}",
+                top_a.0,
+                top_b.0
+            );
         }
 
         let _ = std::fs::remove_file(&f32_path);

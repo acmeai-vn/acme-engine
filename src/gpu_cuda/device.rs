@@ -822,6 +822,7 @@ pub struct CudaModules {
     pub rmsnorm_q8_1: CUfunction,
     pub quantize_q8_1: CUfunction,
     pub qk_norm_rope_kv_append: CUfunction,
+    pub qk_norm_rope_kv_append_batched: CUfunction,
     pub qk_norm_rope_kv_append_packed: CUfunction,
     pub qk_norm_rope_kv_append_packed_f16: CUfunction,
     pub kv_shift_rope: CUfunction,
@@ -849,6 +850,7 @@ pub struct CudaModules {
     pub matvec_f32: CUfunction,
 
     pub mmq_small_q4_k: CUfunction,
+    pub mmq_small_q4_k_multi: CUfunction,
     pub mmq_small_q6_k: CUfunction,
     pub mmq_small_q4_0: CUfunction,
     pub mmq_small_q8_0: CUfunction,
@@ -880,7 +882,9 @@ pub struct CudaModules {
     pub flash_attn_prefill_f16: CUfunction,
     pub flash_attn_decode: CUfunction,
     pub flash_attn_decode_splitk_part: CUfunction,
+    pub flash_attn_decode_splitk_part_batched: CUfunction,
     pub flash_attn_decode_splitk_reduce: CUfunction,
+    pub flash_attn_decode_splitk_reduce_batched: CUfunction,
 
     // eagle_cuda.cu
     pub eagle_gather_tap3: CUfunction,
@@ -942,6 +946,7 @@ impl CudaModules {
             rmsnorm_q8_1: get_fn(m_ops, "acme_rmsnorm_q8_1")?,
             quantize_q8_1: get_fn(m_ops, "acme_quantize_q8_1")?,
             qk_norm_rope_kv_append: get_fn(m_ops, "acme_qk_norm_rope_kv_append")?,
+            qk_norm_rope_kv_append_batched: get_fn(m_ops, "acme_qk_norm_rope_kv_append_batched")?,
             qk_norm_rope_kv_append_packed: get_fn(m_ops, "acme_qk_norm_rope_kv_append_packed")?,
             qk_norm_rope_kv_append_packed_f16: get_fn(
                 m_ops,
@@ -971,6 +976,7 @@ impl CudaModules {
             matvec_f32: get_fn(m_mmq, "acme_matvec_f32")?,
 
             mmq_small_q4_k: get_fn(m_mmq, "acme_mmq_small_q4_k_dp4a")?,
+            mmq_small_q4_k_multi: get_fn(m_mmq, "acme_mmq_small_q4_k_multi_dp4a")?,
             mmq_small_q6_k: get_fn(m_mmq, "acme_mmq_small_q6_k_dp4a")?,
             mmq_small_q4_0: get_fn(m_mmq, "acme_mmq_small_q4_0_dp4a")?,
             mmq_small_q8_0: get_fn(m_mmq, "acme_mmq_small_q8_0_dp4a")?,
@@ -1000,7 +1006,15 @@ impl CudaModules {
             flash_attn_prefill_f16: get_fn(m_fa, "acme_flash_attn_prefill_f16")?,
             flash_attn_decode: get_fn(m_fa, "acme_flash_attn_decode")?,
             flash_attn_decode_splitk_part: get_fn(m_fa, "acme_flash_attn_decode_splitk_part")?,
+            flash_attn_decode_splitk_part_batched: get_fn(
+                m_fa,
+                "acme_flash_attn_decode_splitk_part_batched",
+            )?,
             flash_attn_decode_splitk_reduce: get_fn(m_fa, "acme_flash_attn_decode_splitk_reduce")?,
+            flash_attn_decode_splitk_reduce_batched: get_fn(
+                m_fa,
+                "acme_flash_attn_decode_splitk_reduce_batched",
+            )?,
 
             eagle_gather_tap3: get_fn(m_eag, "acme_eagle_gather_tap3")?,
             eagle_concat_norm: get_fn(m_eag, "acme_eagle_concat_norm")?,

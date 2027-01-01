@@ -1084,10 +1084,10 @@ __device__ __forceinline__ void splitk_merge_4warps(
     __syncthreads();
 }
 
-// Split-K Flash-Decoding Pass 1 (GQA-grouped, 4 warps/block, vectorized Q8 dp4a & F16 uint2).
-// Reads `pos` from `meta_dev[1]` when `use_pos_dev != 0` so CUDA Graphs replay cleanly.
-// Grid: `(n_kv_heads, split_count, 1)`, Block: `(32, 4, 1)`.
-extern "C" __global__ void acme_flash_attn_decode_splitk_part(
+__device__ __forceinline__ void flash_attn_decode_splitk_part_impl(
+    float* s_m,
+    float* s_l,
+    float s_o[4][256],
     const float* q,
     const uint8_t* k_cache,
     const uint8_t* v_cache,
@@ -1095,9 +1095,7 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_part(
     const float* v_scales,
     float* split_meta,
     float* split_out,
-    const uint32_t* meta_dev,
-    uint32_t pos_imm,
-    uint32_t use_pos_dev,
+    uint32_t pos,
     uint32_t layer,
     uint32_t n_ctx,
     uint32_t n_heads,
@@ -1115,13 +1113,8 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_part(
         return;
     }
 
-    __shared__ float s_m[4];
-    __shared__ float s_l[4];
-    __shared__ float s_o[4][256];
-
     const uint32_t lx = threadIdx.x;
     const uint32_t sg = threadIdx.y;
-    const uint32_t pos = (use_pos_dev != 0u) ? meta_dev[1] : pos_imm;
     const uint32_t n_kv = pos + 1u;
     const uint32_t group_sz = n_heads / n_kv_heads;
     const uint32_t qh_base = hkv * group_sz;
@@ -1451,10 +1444,81 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_part(
     }
 }
 
-// Split-K Flash-Decoding Pass 2: online-softmax merge across `0..split_count`.
-// Supports multi-warp blocks (`blockDim = (32, 4, 1)` or `(32, 1, 1)`).
-// When `write_q8 != 0 && (head_dim & 31) == 0`, fuses `Q8_1` quantization directly into `q8_out`.
-extern "C" __global__ void acme_flash_attn_decode_splitk_reduce(
+// Split-K Flash-Decoding Pass 1 (GQA-grouped, 4 warps/block, vectorized Q8 dp4a & F16 uint2).
+// Reads `pos` from `meta_dev[1]` when `use_pos_dev != 0` so CUDA Graphs replay cleanly.
+// Grid: `(n_kv_heads, split_count, 1)`, Block: `(32, 4, 1)`.
+extern "C" __global__ void acme_flash_attn_decode_splitk_part(
+    const float* q,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const float* k_scales,
+    const float* v_scales,
+    float* split_meta,
+    float* split_out,
+    const uint32_t* meta_dev,
+    uint32_t pos_imm,
+    uint32_t use_pos_dev,
+    uint32_t layer,
+    uint32_t n_ctx,
+    uint32_t n_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t kv_type,
+    uint32_t q8_group_size,
+    uint32_t split_count,
+    float scale
+) {
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ float s_o[4][256];
+    const uint32_t pos = (use_pos_dev != 0u) ? meta_dev[1] : pos_imm;
+    flash_attn_decode_splitk_part_impl(
+        s_m, s_l, s_o, q, k_cache, v_cache, k_scales, v_scales,
+        split_meta, split_out, pos, layer, n_ctx, n_heads, n_kv_heads,
+        head_dim, kv_type, q8_group_size, split_count, scale
+    );
+}
+
+// Batched multi-slot Split-K Flash-Decoding Pass 1 (`1` launch for all `B` slots).
+// Grid: `(n_kv_heads, split_count, batch)`, Block: `(32, 4, 1)`.
+extern "C" __global__ void acme_flash_attn_decode_splitk_part_batched(
+    const float* q,
+    const AcmeSlotKvDesc* slot_descs,
+    float* split_meta,
+    float* split_out,
+    uint32_t layer,
+    uint32_t n_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t kv_type,
+    uint32_t split_count,
+    uint32_t batch,
+    float scale
+) {
+    const uint32_t slot_i = blockIdx.z;
+    if (slot_i >= batch) {
+        return;
+    }
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ float s_o[4][256];
+    const AcmeSlotKvDesc desc = slot_descs[slot_i];
+    const float* q_slot = q + static_cast<size_t>(slot_i) * n_heads * head_dim;
+    float* meta_slot = split_meta + static_cast<size_t>(slot_i) * n_heads * ACME_FA_MAX_SPLITS * 2u;
+    float* out_slot = split_out + static_cast<size_t>(slot_i) * n_heads * ACME_FA_MAX_SPLITS * head_dim;
+    flash_attn_decode_splitk_part_impl(
+        s_m, s_l, s_o, q_slot,
+        reinterpret_cast<const uint8_t*>(desc.k_buf),
+        reinterpret_cast<const uint8_t*>(desc.v_buf),
+        reinterpret_cast<const float*>(desc.k_scales),
+        reinterpret_cast<const float*>(desc.v_scales),
+        meta_slot, out_slot, desc.pos, layer, desc.n_ctx, n_heads, n_kv_heads,
+        head_dim, kv_type, desc.q8_group_size, split_count, scale
+    );
+}
+
+__device__ __forceinline__ void flash_attn_decode_splitk_reduce_impl(
+    int s_q[4][32],
     const float* split_meta,
     const float* split_out,
     float* out,
@@ -1472,7 +1536,6 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_reduce(
     }
     const uint32_t lane = threadIdx.x & 31u;
     const bool emit_q8 = (write_q8 != 0u) && ((head_dim & 31u) == 0u);
-    __shared__ int s_q[4][32];
 
     float m_s[ACME_FA_MAX_SPLITS];
     float l_s[ACME_FA_MAX_SPLITS];
@@ -1549,4 +1612,51 @@ extern "C" __global__ void acme_flash_attn_decode_splitk_reduce(
             oh[d] = val;
         }
     }
+}
+
+// Split-K Flash-Decoding Pass 2: online-softmax merge across `0..split_count`.
+// Supports multi-warp blocks (`blockDim = (32, 4, 1)` or `(32, 1, 1)`).
+// When `write_q8 != 0 && (head_dim & 31) == 0`, fuses `Q8_1` quantization directly into `q8_out`.
+extern "C" __global__ void acme_flash_attn_decode_splitk_reduce(
+    const float* split_meta,
+    const float* split_out,
+    float* out,
+    uint32_t n_heads,
+    uint32_t head_dim,
+    uint32_t split_count,
+    uint32_t* q8_out,
+    uint32_t write_q8
+) {
+    __shared__ int s_q[4][32];
+    flash_attn_decode_splitk_reduce_impl(
+        s_q, split_meta, split_out, out, n_heads, head_dim, split_count, q8_out, write_q8
+    );
+}
+
+// Batched multi-slot Split-K Flash-Decoding Pass 2 (`1` launch for all `B` slots).
+// Grid: `(ceil(n_heads / 4), batch, 1)`, Block: `(32, 4, 1)`.
+extern "C" __global__ void acme_flash_attn_decode_splitk_reduce_batched(
+    const float* split_meta,
+    const float* split_out,
+    float* out,
+    uint32_t n_heads,
+    uint32_t head_dim,
+    uint32_t split_count,
+    uint32_t* q8_out,
+    uint32_t write_q8,
+    uint32_t batch
+) {
+    const uint32_t slot_i = blockIdx.y;
+    if (slot_i >= batch) {
+        return;
+    }
+    __shared__ int s_q[4][32];
+    const float* meta_slot = split_meta + static_cast<size_t>(slot_i) * n_heads * ACME_FA_MAX_SPLITS * 2u;
+    const float* out_split_slot = split_out + static_cast<size_t>(slot_i) * n_heads * ACME_FA_MAX_SPLITS * head_dim;
+    float* out_slot = out + static_cast<size_t>(slot_i) * n_heads * head_dim;
+    uint32_t* q8_slot = q8_out
+        + static_cast<size_t>(slot_i) * (static_cast<size_t>(n_heads) * (head_dim >> 5u)) * ACME_Q8_1_WORDS;
+    flash_attn_decode_splitk_reduce_impl(
+        s_q, meta_slot, out_split_slot, out_slot, n_heads, head_dim, split_count, q8_slot, write_q8
+    );
 }

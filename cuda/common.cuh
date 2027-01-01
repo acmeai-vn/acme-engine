@@ -26,6 +26,19 @@
 #define ACME_TY_Q6_K   14u
 #define ACME_TY_IQ4_NL 20u
 
+// Per-slot KV cache descriptor for batched multi-slot decode kernels (48 bytes).
+struct AcmeSlotKvDesc {
+    uint64_t k_buf;
+    uint64_t v_buf;
+    uint64_t k_scales;
+    uint64_t v_scales;
+    uint32_t pos;
+    uint32_t n_ctx;
+    uint32_t q8_group_size;
+    uint32_t pad;
+};
+static_assert(sizeof(AcmeSlotKvDesc) == 48, "AcmeSlotKvDesc must be 48 bytes");
+
 // IQ4_NL non-linear 16-centroid lookup table (matches `src/ops/quant.rs` & Vulkan shader).
 __device__ __constant__ int8_t ACME_IQ4_LUT[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,

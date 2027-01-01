@@ -55,6 +55,7 @@ This document tracks every release of **ACME Engine (`acme-engine`)**. Each mile
 | **`v0.11.4`** *(Vectorized `uint4` 2-row `Q4_K`)* | `34b3866` | **`Qwen3-4B`**: **`2,412.6 / 60.0`** · **`0.6B` peak**: **`280.6`** | **`8`-lane `uint4` (`LDG.E.128`) + `2`-row/warp `Q4_K`** — **full `Qwen3-4B` sweep** (`+24.4%` pp, **`+22.8%` `-d 512` / `+14.9%` `-d 0` tg** vs `llama.cpp`, `+27.4%` vs `v0.11.3`), **`0.6B` `tpot p50 = 3.53 ms`**, `6/6` `cuda_parity` (`2.32s`) |
 | **`v0.12.0`** *(Shared-Weight CUDA + Batched Decode)* | `863a6e2` | **`kv=f16`**: **`20,061.4 / 292.7`** · **`serve c=8`**: **`306.5`** | **`Arc<CudaShared>` + `clone_slot` + GPU batched decode `B=2..16`** — **`8/8` `cuda_parity` (`5.22s`)**, **`pp512 q8 +102.0%` (`2.02×`)**, **`f16 >20k / 292.7`**, **beats `llama.cpp` at both `-d 0` & `-d 512`**, **`serve c=8 +24.4%`** vs `v0.11.4` |
 | **`v0.12.1`** *(GPU Batched Argmax + `uint4` `mmq_small`)* | `76520ff` | **`ngram K=8`**: **`467.6`** · **`serve c=8`**: **`426.0`** | **GPU batched Argmax `B×4 B`**, **`float4` `acme_batch_argmax`**, **`uint4` `mmq_small_q4_k`**, **SWAR `mmq_small_q6_k`** — **`8/8` `cuda_parity` (`6.51s`, incl. `Q4_K_M` 4-slot)**, **`serve c=1/4/8: 282.5 / 349.9 / 426.0`** (**`+72.9%` vs `v0.11.4`**), **`ngram K=8 +4.8%` (`1.83×`)** |
+| **`v0.12.2`** *(Batched Attention/RoPE/KV + Fused `mmq_small`)* | *pending T4 run* | *pending Colab T4* | **`67/67` CUDA kernels**: `AcmeSlotKvDesc` (`48 B`, 1 upload/step), **batched QK-norm/RoPE/KV-append**, **batched Split-K Flash-Decoding**, **fused `mmq_small_q4_k_multi_dp4a`** (`Q+K+V`/`Gate+Up`) — launches/step `B=4`: **`620 → 284` (`-54.2%`)**, `B=8`: **`956 → 284` (`-70.3%`)** |
 
 ### Native CUDA Benchmark Progression vs. `llama.cpp`
 
@@ -894,4 +895,22 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
 | **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`19,383.8 / 467.6`** | `256.0` *(`-d 512`)* | **All-time record (`1.83×`)**, **`+4.8%` vs `v0.12.0` (`446.3`)**, `89.7%` accept |
 | **5-run `--runs 5` (`kv=q8`)** | **`19,284.6 ± 497.8 / 268.1 ± 11.7`** | — | `max=19,871.7 / 287.3`, `TTFT 26.9 ± 0.7 ms`, `TPOT p50=3.46 ms` |
 
-  - **Next bottleneck (`v0.12.2`):** Even though `TPOT p50` at `c=4/8` dropped sharply from **`13.15 → 9.25 ms`**, each `B=4` decode step still issues **`~532` kernel launches** (per-slot `for slot_i in 0..B` loops for `qk_norm_rope_kv_append`, `splitk_part`, `splitk_reduce`, plus separate `Q/K/V` and `gate/up` projections), causing `~4.8 ms` of CPU launch overhead. Fusing **Batched Split-K Attention** + **Fused `mmq_small` `QKV`/`Gate+Up`** is the clearest path to push `c=4/8` past **`600–800+ tok/s`**.
+  - **Next bottleneck (`v0.12.2`):** Even though `TPOT p50` at `c=4/8` dropped sharply from **`13.15 → 9.25 ms`**, each `B=4` decode step still issues **`620` kernel launches** (`956` at `B=8`), consisting of per-slot `for slot_i in 0..B` loops for `qk_norm_rope_kv_append`, `splitk_part`, `splitk_reduce`, plus separate `Q/K/V` and `gate/up` projections, causing `~3–4.8 ms` of CPU launch overhead. Fusing **Batched Split-K Attention** + **Fused `mmq_small` `QKV`/`Gate+Up`** is the clearest path to push `c=4/8` past **`600–800+ tok/s`**.
+
+---
+
+### `v0.12.2` — Batched Attention/RoPE/KV-Append & Fused `mmq_small_q4_k_multi_dp4a`
+- **Changes implemented (`0` proc-macro crates, `0` new dependencies, `67/67` CUDA kernels, `0` decode allocs):**
+  1. **Shared per-slot KV descriptor `AcmeSlotKvDesc` (`48 B`, [`cuda/common.cuh`](../cuda/common.cuh), [`src/gpu_cuda/session.rs`](../src/gpu_cuda/session.rs)):** Packs `(k_buf, v_buf, k_scales, v_scales, pos, n_ctx, q8_group_size)` into `batch_slot_meta` (`MAX_VERIFY_BATCH × 48 = 768 B`) uploaded **once per decode step** before the layer loop (zero per-layer HtoD transfers); scales `fa_split_meta` & `fa_split_out` by `MAX_VERIFY_BATCH`.
+  2. **Batched QK-norm/RoPE/KV-append (`acme_qk_norm_rope_kv_append_batched`, 18 params, [`cuda/ops.cu`](../cuda/ops.cu)):** Factored `qk_norm_rope_kv_append_impl`, replacing `B` per-slot launches per layer with **`1` launch** (`grid = (ceil((n_heads + n_kv_heads) / 4), B, 1)`).
+  3. **Batched Split-K Flash-Decoding (`acme_flash_attn_decode_splitk_part_batched` 12 params & `acme_flash_attn_decode_splitk_reduce_batched` 9 params, [`cuda/flash_attn.cu`](../cuda/flash_attn.cu)):** Factored `flash_attn_decode_splitk_part_impl` & `flash_attn_decode_splitk_reduce_impl`, replacing `2 × B` launches per layer with **`2` launches** covering all `B` slots (`grid.z = B` for `part`, `grid.y = B` for `reduce`). Preserves `is_kvbits` and `ACME_CUDA_SPLITK=0` fallback paths.
+  4. **Fused Multi-Projection Small-Batch MMQ (`acme_mmq_small_q4_k_multi_dp4a`, 13 params, [`cuda/mmq_dp4a.cu`](../cuda/mmq_dp4a.cu)):** Factored `q4k_small_row_dot` (`8`-lane `uint4`) and `q6k_small_row_dot` (Paired-Quadrant SWAR, strictly 4-byte aligned `uint32_t` loads for `Q6_K`). Fuses `Q+K+V` (with optional `Q6_K` `V`) and `Gate+Up` into **`1` launch** in both **`run_batched_decode_core`** (`serve c=2..9`) and **`launch_layer`** (`B=2..9`, also accelerating **N-gram / EAGLE-3 verification**!).
+  5. **Audit & Parity ([`src/gpu_cuda/device.rs`](../src/gpu_cuda/device.rs), [`tests/cuda_parity.rs`](../tests/cuda_parity.rs)):** Loads `67/67` CUDA kernels (`audit_v0106.py`: `AUDIT_OVERALL=PASS`, `ABI_FAIL=0`, `Q6_K_ALIGN_CHECK=OK`, `BOM_FAIL=0`), and adds a single-slot `B=4` `Q4_K_M` `prefill` parity check exercising `launch_layer` `mmq_small_q4_k_multi_dp4a`.
+- **Kernel launch reduction per decode step (`Qwen3-0.6B`, 28 layers):**
+
+| Batch (`B`) | `v0.12.1` (launches/step) | **`v0.12.2`** (launches/step) | Reduction |
+|---:|---:|---:|---:|
+| **`B=4`** | `620` (`1 + 28×22 + 3`) | **`284`** (`1 + 28×10 + 3`) | **`-54.2%` (`-336` launches/step)** |
+| **`B=8`** | `956` (`1 + 28×34 + 3`) | **`284`** (`1 + 28×10 + 3`) | **`-70.3%` (`-672` launches/step)** |
+
+- **Colab NVIDIA Tesla T4 Hardware Benchmarks:** *Pending Colab T4 run (`Cell 3` + `Cell 4` `8/8` `cuda_parity` + `Cell 7` `ngram` + `Cell 10` `RUN_MULTI_CONC_BENCH=True` to measure `c=4/8` and `ngram` gains).*

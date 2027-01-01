@@ -55,6 +55,7 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **ACME Engine 
 | **`v0.11.4`** *(Vectorized `uint4` 2-row `Q4_K`)* | `34b3866` | **`Qwen3-4B`**: **`2,412.6 / 60.0`** · **`0.6B` peak**: **`280.6`** | **`8`-lane `uint4` (`LDG.E.128`) + `2`-row/warp `Q4_K`** — **thắng trọn `Qwen3-4B`** (`+24.4%` pp, **`+22.8%` `-d 512` / `+14.9%` `-d 0` tg** vs `llama.cpp`, `+27.4%` vs `v0.11.3`), **`0.6B` `tpot p50 = 3.53 ms`**, `6/6` `cuda_parity` (`2.32s`) |
 | **`v0.12.0`** *(Shared-Weight CUDA + Batched Decode)* | `863a6e2` | **`kv=f16`**: **`20,061.4 / 292.7`** · **`serve c=8`**: **`306.5`** | **`Arc<CudaShared>` + `clone_slot` + GPU batched decode `B=2..16`** — **`8/8` `cuda_parity` (`5.22s`)**, **`pp512 q8 +102.0%` (`2.02×`)**, **`f16 >20k / 292.7`**, **thắng `llama.cpp` cả `-d 0` lẫn `-d 512`**, **`serve c=8 +24.4%`** vs `v0.11.4` |
 | **`v0.12.1`** *(GPU Batched Argmax + `uint4` `mmq_small`)* | `76520ff` | **`ngram K=8`**: **`467.6`** · **`serve c=8`**: **`426.0`** | **GPU batched Argmax `B×4 B`**, **`float4` `acme_batch_argmax`**, **`uint4` `mmq_small_q4_k`**, **SWAR `mmq_small_q6_k`** — **`8/8` `cuda_parity` (`6.51s`, gồm `Q4_K_M` 4-slot)**, **`serve c=1/4/8: 282.5 / 349.9 / 426.0`** (**`+72.9%` vs `v0.11.4`**), **`ngram K=8 +4.8%` (`1.83×`)** |
+| **`v0.12.2`** *(Batched Attention/RoPE/KV + Fused `mmq_small`)* | *chờ đo T4* | *chờ đo Colab T4* | **`67/67` kernel CUDA**: `AcmeSlotKvDesc` (`48 B`, upload 1 lần/bước), **batched QK-norm/RoPE/KV-append**, **batched Split-K Flash-Decoding**, **fused `mmq_small_q4_k_multi_dp4a`** (`Q+K+V`/`Gate+Up`) — cắt launch/bước `B=4`: **`620 → 284` (`-54.2%`)**, `B=8`: **`956 → 284` (`-70.3%`)** |
 
 ### Tiến trình benchmark Native CUDA vs. `llama.cpp`
 
@@ -915,4 +916,22 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
 | **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`19,383.8 / 467.6`** | `256.0` *(`-d 512`)* | **Kỷ lục mới (`1.83×`)**, **`+4.8%` vs `v0.12.0` (`446.3`)**, `89.7%` accept |
 | **5-run `--runs 5` (`kv=q8`)** | **`19,284.6 ± 497.8 / 268.1 ± 11.7`** | — | `max=19,871.7 / 287.3`, `TTFT 26.9 ± 0.7 ms`, `TPOT p50=3.46 ms` |
 
-  - **Chẩn đoán nút thắt kế tiếp (`v0.12.2`):** Dù `TPOT p50` ở `c=4/8` đã giảm mạnh **`13.15 → 9.25 ms`**, ở `B=4` mỗi bước decode hiện vẫn phát sinh **`~532` lần launch kernel** (gồm vòng lặp `for slot_i in 0..B` cho `qk_norm_rope_kv_append` + `splitk_part` + `splitk_reduce` và `Q/K/V`, `gate/up` riêng lẻ) gây `~4.8 ms` overhead CPU dispatch. Gộp **Batched Split-K Attention** + **Fused `mmq_small` `QKV`/`Gate+Up`** là bước đi rõ ràng nhất để đẩy `c=4/8` vượt **`600–800+ tok/s`**.
+  - **Chẩn đoán nút thắt kế tiếp (`v0.12.2`):** Dù `TPOT p50` ở `c=4/8` đã giảm mạnh **`13.15 → 9.25 ms`**, ở `B=4` mỗi bước decode hiện vẫn phát sinh **`620` lần launch kernel** (`956` ở `B=8`) gồm vòng lặp `for slot_i in 0..B` cho `qk_norm_rope_kv_append` + `splitk_part` + `splitk_reduce` và `Q/K/V`, `gate/up` riêng lẻ gây `~3–4.8 ms` overhead CPU dispatch. Gộp **Batched Split-K Attention** + **Fused `mmq_small` `QKV`/`Gate+Up`** là bước đi rõ ràng nhất để đẩy `c=4/8` vượt **`600–800+ tok/s`**.
+
+---
+
+### `v0.12.2` — Batched Attention/RoPE/KV-Append & Fused `mmq_small_q4_k_multi_dp4a`
+- **Các thay đổi đã triển khai (`0` crate proc-macro, `0` dependency mới, `67/67` kernel CUDA, `0` alloc decode):**
+  1. **Descriptor KV đa slot dùng chung `AcmeSlotKvDesc` (`48 B`, [`cuda/common.cuh`](../cuda/common.cuh), [`src/gpu_cuda/session.rs`](../src/gpu_cuda/session.rs)):** Đóng gói `(k_buf, v_buf, k_scales, v_scales, pos, n_ctx, q8_group_size)` vào buffer `batch_slot_meta` (`MAX_VERIFY_BATCH × 48 = 768 B`) upload **1 lần duy nhất mỗi bước decode** trước vòng lặp layer (không phát sinh HtoD theo tầng); mở rộng `fa_split_meta` & `fa_split_out` theo `MAX_VERIFY_BATCH`.
+  2. **Batched QK-norm/RoPE/KV-append (`acme_qk_norm_rope_kv_append_batched`, 18 tham số, [`cuda/ops.cu`](../cuda/ops.cu)):** Tách helper `qk_norm_rope_kv_append_impl`, thay vòng lặp `B` launch mỗi tầng bằng **`1` launch** (`grid = (ceil((n_heads + n_kv_heads) / 4), B, 1)`).
+  3. **Batched Split-K Flash-Decoding (`acme_flash_attn_decode_splitk_part_batched` 12 tham số & `acme_flash_attn_decode_splitk_reduce_batched` 9 tham số, [`cuda/flash_attn.cu`](../cuda/flash_attn.cu)):** Tách helper `flash_attn_decode_splitk_part_impl` & `flash_attn_decode_splitk_reduce_impl`, thay `2 × B` launch mỗi tầng bằng **`2` launch** cho toàn bộ `B` slot (`grid.z = B` cho `part`, `grid.y = B` cho `reduce`). Giữ nguyên nhánh `is_kvbits` và fallback `ACME_CUDA_SPLITK=0`.
+  4. **Fused Multi-Projection Small-Batch MMQ (`acme_mmq_small_q4_k_multi_dp4a`, 13 tham số, [`cuda/mmq_dp4a.cu`](../cuda/mmq_dp4a.cu)):** Tách helper `q4k_small_row_dot` (`8`-lane `uint4`) và `q6k_small_row_dot` (Paired-Quadrant SWAR, chỉ nạp `uint32_t` căn lề 4 byte an toàn cho `Q6_K`). Gộp `Q+K+V` (kèm `Q6_K` `V`) và `Gate+Up` thành **`1` launch** cho cả **`run_batched_decode_core`** (`serve c=2..9`) lẫn **`launch_layer`** (`B=2..9`, tăng tốc luôn **N-gram / EAGLE-3 verify**!).
+  5. **Audit & Parity ([`src/gpu_cuda/device.rs`](../src/gpu_cuda/device.rs), [`tests/cuda_parity.rs`](../tests/cuda_parity.rs)):** Nạp `67/67` kernel CUDA (`audit_v0106.py`: `AUDIT_OVERALL=PASS`, `ABI_FAIL=0`, `Q6_K_ALIGN_CHECK=OK`, `BOM_FAIL=0`), bổ sung kiểm chứng single-slot `B=4` `Q4_K_M` `prefill` đi qua `launch_layer` `mmq_small_q4_k_multi_dp4a`.
+- **Giảm số kernel launch mỗi bước decode (`Qwen3-0.6B`, 28 tầng):**
+
+| Batch (`B`) | `v0.12.1` (launches/step) | **`v0.12.2`** (launches/step) | Mức giảm |
+|---:|---:|---:|---:|
+| **`B=4`** | `620` (`1 + 28×22 + 3`) | **`284`** (`1 + 28×10 + 3`) | **`-54.2%` (`-336` launch/bước)** |
+| **`B=8`** | `956` (`1 + 28×34 + 3`) | **`284`** (`1 + 28×10 + 3`) | **`-70.3%` (`-672` launch/bước)** |
+
+- **Benchmark phần cứng Colab NVIDIA Tesla T4:** *Chờ chạy thực tế trên Colab (`Cell 3` + `Cell 4` `8/8` `cuda_parity` + `Cell 7` `ngram` + `Cell 10` `RUN_MULTI_CONC_BENCH=True` để đo mức tăng `c=4/8` và `ngram`).*

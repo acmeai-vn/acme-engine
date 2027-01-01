@@ -916,27 +916,23 @@ __device__ __forceinline__ float q6k_swar_lane_dot_tok(
 // Reuses unpacked weights & scales across all `batch` tokens in flat scalars.
 // ---------------------------------------------------------------------------
 
-extern "C" __global__ __launch_bounds__(128, 8) void acme_mmq_small_q4_k_dp4a(
-    const uint8_t* w,
+__device__ __forceinline__ void q4k_small_row_dot(
+    const uint8_t* wr,
     const uint32_t* x_q8,
     float* y_out,
-    uint32_t in_dim,
+    uint32_t nb,
     uint32_t out_dim,
+    uint32_t local_row,
     uint32_t batch,
-    uint32_t accum_y
+    uint32_t accum_y,
+    uint32_t lane
 ) {
-    const uint32_t warp = threadIdx.x >> 5u;
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp;
-    if (row >= out_dim) return;
-    const uint32_t nb = in_dim >> 8u;
     const uint32_t sb_lane = lane >> 3u;
     const uint32_t sub_lane = lane & 7u;
     const uint32_t pair = sub_lane >> 1u;
     const uint32_t half = sub_lane & 1u;
     const uint32_t k0 = half * 4u;
     const size_t x_row_stride = static_cast<size_t>(nb) * 80u;
-    const uint8_t* wr = w + static_cast<size_t>(row) * nb * 144u;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
     float a5 = 0.0f, a6 = 0.0f, a7 = 0.0f, a8 = 0.0f;
     for (uint32_t sb = sb_lane; sb < nb; sb += 4u) {
@@ -975,43 +971,40 @@ extern "C" __global__ __launch_bounds__(128, 8) void acme_mmq_small_q4_k_dp4a(
     a6 = acme_warp_sum(a6); a7 = acme_warp_sum(a7); a8 = acme_warp_sum(a8);
     if (lane == 0u) {
         if (accum_y != 0u) {
-            if (batch > 0u) y_out[0u * out_dim + row] += a0;
-            if (batch > 1u) y_out[1u * out_dim + row] += a1;
-            if (batch > 2u) y_out[2u * out_dim + row] += a2;
-            if (batch > 3u) y_out[3u * out_dim + row] += a3;
-            if (batch > 4u) y_out[4u * out_dim + row] += a4;
-            if (batch > 5u) y_out[5u * out_dim + row] += a5;
-            if (batch > 6u) y_out[6u * out_dim + row] += a6;
-            if (batch > 7u) y_out[7u * out_dim + row] += a7;
-            if (batch > 8u) y_out[8u * out_dim + row] += a8;
+            if (batch > 0u) y_out[0u * out_dim + local_row] += a0;
+            if (batch > 1u) y_out[1u * out_dim + local_row] += a1;
+            if (batch > 2u) y_out[2u * out_dim + local_row] += a2;
+            if (batch > 3u) y_out[3u * out_dim + local_row] += a3;
+            if (batch > 4u) y_out[4u * out_dim + local_row] += a4;
+            if (batch > 5u) y_out[5u * out_dim + local_row] += a5;
+            if (batch > 6u) y_out[6u * out_dim + local_row] += a6;
+            if (batch > 7u) y_out[7u * out_dim + local_row] += a7;
+            if (batch > 8u) y_out[8u * out_dim + local_row] += a8;
         } else {
-            if (batch > 0u) y_out[0u * out_dim + row] = a0;
-            if (batch > 1u) y_out[1u * out_dim + row] = a1;
-            if (batch > 2u) y_out[2u * out_dim + row] = a2;
-            if (batch > 3u) y_out[3u * out_dim + row] = a3;
-            if (batch > 4u) y_out[4u * out_dim + row] = a4;
-            if (batch > 5u) y_out[5u * out_dim + row] = a5;
-            if (batch > 6u) y_out[6u * out_dim + row] = a6;
-            if (batch > 7u) y_out[7u * out_dim + row] = a7;
-            if (batch > 8u) y_out[8u * out_dim + row] = a8;
+            if (batch > 0u) y_out[0u * out_dim + local_row] = a0;
+            if (batch > 1u) y_out[1u * out_dim + local_row] = a1;
+            if (batch > 2u) y_out[2u * out_dim + local_row] = a2;
+            if (batch > 3u) y_out[3u * out_dim + local_row] = a3;
+            if (batch > 4u) y_out[4u * out_dim + local_row] = a4;
+            if (batch > 5u) y_out[5u * out_dim + local_row] = a5;
+            if (batch > 6u) y_out[6u * out_dim + local_row] = a6;
+            if (batch > 7u) y_out[7u * out_dim + local_row] = a7;
+            if (batch > 8u) y_out[8u * out_dim + local_row] = a8;
         }
     }
 }
 
-extern "C" __global__ __launch_bounds__(128, 8) void acme_mmq_small_q6_k_dp4a(
-    const uint8_t* w,
+__device__ __forceinline__ void q6k_small_row_dot(
+    const uint8_t* wr,
     const uint32_t* x_q8,
     float* y_out,
-    uint32_t in_dim,
+    uint32_t nb,
     uint32_t out_dim,
+    uint32_t local_row,
     uint32_t batch,
-    uint32_t accum_y
+    uint32_t accum_y,
+    uint32_t lane
 ) {
-    const uint32_t warp = threadIdx.x >> 5u;
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp;
-    if (row >= out_dim) return;
-    const uint32_t nb = in_dim >> 8u;
     const uint32_t n_half = lane >> 4u;
     const uint32_t q_odd = (lane >> 3u) & 1u;
     const uint32_t k = lane & 7u;
@@ -1020,7 +1013,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void acme_mmq_small_q6_k_dp4a(
     const uint32_t bs_sh = is * 16u;
     const bool do_bsum = ((k & 3u) == 0u);
     const size_t x_row_stride = static_cast<size_t>(nb) * 80u;
-    const uint8_t* wr = w + static_cast<size_t>(row) * nb * 212u;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
     float a5 = 0.0f, a6 = 0.0f, a7 = 0.0f, a8 = 0.0f;
     for (uint32_t sb = 0u; sb < nb; ++sb) {
@@ -1050,25 +1042,114 @@ extern "C" __global__ __launch_bounds__(128, 8) void acme_mmq_small_q6_k_dp4a(
     a6 = acme_warp_sum(a6); a7 = acme_warp_sum(a7); a8 = acme_warp_sum(a8);
     if (lane == 0u) {
         if (accum_y != 0u) {
-            if (batch > 0u) y_out[0u * out_dim + row] += a0;
-            if (batch > 1u) y_out[1u * out_dim + row] += a1;
-            if (batch > 2u) y_out[2u * out_dim + row] += a2;
-            if (batch > 3u) y_out[3u * out_dim + row] += a3;
-            if (batch > 4u) y_out[4u * out_dim + row] += a4;
-            if (batch > 5u) y_out[5u * out_dim + row] += a5;
-            if (batch > 6u) y_out[6u * out_dim + row] += a6;
-            if (batch > 7u) y_out[7u * out_dim + row] += a7;
-            if (batch > 8u) y_out[8u * out_dim + row] += a8;
+            if (batch > 0u) y_out[0u * out_dim + local_row] += a0;
+            if (batch > 1u) y_out[1u * out_dim + local_row] += a1;
+            if (batch > 2u) y_out[2u * out_dim + local_row] += a2;
+            if (batch > 3u) y_out[3u * out_dim + local_row] += a3;
+            if (batch > 4u) y_out[4u * out_dim + local_row] += a4;
+            if (batch > 5u) y_out[5u * out_dim + local_row] += a5;
+            if (batch > 6u) y_out[6u * out_dim + local_row] += a6;
+            if (batch > 7u) y_out[7u * out_dim + local_row] += a7;
+            if (batch > 8u) y_out[8u * out_dim + local_row] += a8;
         } else {
-            if (batch > 0u) y_out[0u * out_dim + row] = a0;
-            if (batch > 1u) y_out[1u * out_dim + row] = a1;
-            if (batch > 2u) y_out[2u * out_dim + row] = a2;
-            if (batch > 3u) y_out[3u * out_dim + row] = a3;
-            if (batch > 4u) y_out[4u * out_dim + row] = a4;
-            if (batch > 5u) y_out[5u * out_dim + row] = a5;
-            if (batch > 6u) y_out[6u * out_dim + row] = a6;
-            if (batch > 7u) y_out[7u * out_dim + row] = a7;
-            if (batch > 8u) y_out[8u * out_dim + row] = a8;
+            if (batch > 0u) y_out[0u * out_dim + local_row] = a0;
+            if (batch > 1u) y_out[1u * out_dim + local_row] = a1;
+            if (batch > 2u) y_out[2u * out_dim + local_row] = a2;
+            if (batch > 3u) y_out[3u * out_dim + local_row] = a3;
+            if (batch > 4u) y_out[4u * out_dim + local_row] = a4;
+            if (batch > 5u) y_out[5u * out_dim + local_row] = a5;
+            if (batch > 6u) y_out[6u * out_dim + local_row] = a6;
+            if (batch > 7u) y_out[7u * out_dim + local_row] = a7;
+            if (batch > 8u) y_out[8u * out_dim + local_row] = a8;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 8) void acme_mmq_small_q4_k_dp4a(
+    const uint8_t* w,
+    const uint32_t* x_q8,
+    float* y_out,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    uint32_t batch,
+    uint32_t accum_y
+) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp;
+    if (row >= out_dim) return;
+    const uint32_t nb = in_dim >> 8u;
+    q4k_small_row_dot(
+        w + static_cast<size_t>(row) * nb * 144u,
+        x_q8, y_out, nb, out_dim, row, batch, accum_y, lane
+    );
+}
+
+extern "C" __global__ __launch_bounds__(128, 8) void acme_mmq_small_q6_k_dp4a(
+    const uint8_t* w,
+    const uint32_t* x_q8,
+    float* y_out,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    uint32_t batch,
+    uint32_t accum_y
+) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp;
+    if (row >= out_dim) return;
+    const uint32_t nb = in_dim >> 8u;
+    q6k_small_row_dot(
+        w + static_cast<size_t>(row) * nb * 212u,
+        x_q8, y_out, nb, out_dim, row, batch, accum_y, lane
+    );
+}
+
+// Fused multi-projection Small-Batch MMQ (`2 <= B <= 9`): Q+K+V (optional Q6_K V) or Gate+Up in 1 launch.
+// Grid: `(ceil((out0 + out1 + out2) / 4), 1, 1)`, Block: `(128, 1, 1)` (4 rows/block, 1 row/warp).
+extern "C" __global__ __launch_bounds__(128, 8) void acme_mmq_small_q4_k_multi_dp4a(
+    const uint8_t* w0,
+    float* y0,
+    uint32_t out0,
+    const uint8_t* w1,
+    float* y1,
+    uint32_t out1,
+    const uint8_t* w2,
+    float* y2,
+    uint32_t out2,
+    const uint32_t* x_q8,
+    uint32_t in_dim,
+    uint32_t batch,
+    uint32_t ty2
+) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp;
+    if (row >= out0 + out1 + out2) return;
+    const uint32_t nb = in_dim >> 8u;
+    if (row < out0) {
+        q4k_small_row_dot(
+            w0 + static_cast<size_t>(row) * nb * 144u,
+            x_q8, y0, nb, out0, row, batch, 0u, lane
+        );
+    } else if (row < out0 + out1) {
+        const uint32_t lr = row - out0;
+        q4k_small_row_dot(
+            w1 + static_cast<size_t>(lr) * nb * 144u,
+            x_q8, y1, nb, out1, lr, batch, 0u, lane
+        );
+    } else {
+        const uint32_t lr = row - out0 - out1;
+        if (ty2 == ACME_TY_Q6_K) {
+            q6k_small_row_dot(
+                w2 + static_cast<size_t>(lr) * nb * 212u,
+                x_q8, y2, nb, out2, lr, batch, 0u, lane
+            );
+        } else {
+            q4k_small_row_dot(
+                w2 + static_cast<size_t>(lr) * nb * 144u,
+                x_q8, y2, nb, out2, lr, batch, 0u, lane
+            );
         }
     }
 }

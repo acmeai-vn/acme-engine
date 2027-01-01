@@ -25,6 +25,7 @@ use crate::ops::RopeLayout;
 use crate::parity::{ForwardTrace, LayerTrace};
 
 const MAX_VERIFY_BATCH: usize = 16;
+const SLOT_KV_DESC_BYTES: usize = 48;
 const FA_MAX_SPLITS: usize = 16;
 const CUDA_DEFAULT_PREFILL_BATCH_CAP: usize = 2048;
 
@@ -177,6 +178,7 @@ struct CudaShared {
     out_idx: CudaBuffer,
     out_val: CudaBuffer,
     batch_argmax_buf: CudaBuffer,
+    batch_slot_meta: CudaBuffer,
     grammar_mask_buf: CudaBuffer,
 }
 
@@ -210,6 +212,7 @@ pub struct CudaSession {
     cand_idx_bytes: Vec<u8>,
     cand_val_bytes: Vec<u8>,
     batch_argmax_bytes: Vec<u8>,
+    slot_meta_bytes: Vec<u8>,
     tok_bytes: Vec<u8>,
 }
 
@@ -386,9 +389,10 @@ impl CudaSession {
         let x_f16_bytes = batch_cap * max_in * 2;
         let logits_rows = if upload_output { MAX_VERIFY_BATCH } else { 1 };
         let mask_words = cfg.vocab.div_ceil(64).max(1);
-        let split_meta_bytes = (cfg.n_heads * FA_MAX_SPLITS * 2 * 4).max(64);
+        let split_meta_bytes = (MAX_VERIFY_BATCH * cfg.n_heads * FA_MAX_SPLITS * 2 * 4).max(64);
         let split_out_bytes =
-            (cfg.n_heads * FA_MAX_SPLITS * cfg.head_dim.max(kvbits_rank) * 4).max(64);
+            (MAX_VERIFY_BATCH * cfg.n_heads * FA_MAX_SPLITS * cfg.head_dim.max(kvbits_rank) * 4)
+                .max(64);
 
         let x_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * d * 4)?;
         let h_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, batch_cap * d * 4)?;
@@ -439,6 +443,11 @@ impl CudaSession {
         let out_idx = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, GPU_TOPK_MAX * 4)?;
         let out_val = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, GPU_TOPK_MAX * 4)?;
         let batch_argmax_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, MAX_VERIFY_BATCH * 4)?;
+        let batch_slot_meta = CudaBuffer::zeroed(
+            Arc::clone(&ctx),
+            &stream,
+            MAX_VERIFY_BATCH * SLOT_KV_DESC_BYTES,
+        )?;
         let grammar_mask_buf = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, mask_words * 8)?;
 
         // Pre-warm `cuBLASLt` heuristic cache & cubin loading for unique layer shapes
@@ -599,6 +608,7 @@ impl CudaSession {
             out_idx,
             out_val,
             batch_argmax_buf,
+            batch_slot_meta,
             grammar_mask_buf,
         });
 
@@ -626,6 +636,7 @@ impl CudaSession {
             cand_idx_bytes: vec![0u8; GPU_TOPK_MAX * 4],
             cand_val_bytes: vec![0u8; GPU_TOPK_MAX * 4],
             batch_argmax_bytes: vec![0u8; MAX_VERIFY_BATCH * 4],
+            slot_meta_bytes: Vec::with_capacity(MAX_VERIFY_BATCH * SLOT_KV_DESC_BYTES),
             tok_bytes: Vec::with_capacity(batch_cap * 4),
         })
     }
@@ -932,6 +943,59 @@ impl CudaSession {
                 (128, 1, 1),
                 &mut params,
                 "acme_matvec_q4_k_multi_dp4a",
+            )
+        }
+    }
+
+    fn launch_mmq_small_q4_k_multi(
+        &self,
+        m0: &CudaMatrix,
+        y0: &CudaBuffer,
+        m1: &CudaMatrix,
+        y1: &CudaBuffer,
+        m2: Option<(&CudaMatrix, &CudaBuffer)>,
+        batch: usize,
+    ) -> Result<()> {
+        let mut w0_p = m0.buf.ptr();
+        let mut y0_p = y0.ptr();
+        let mut o0_u = m0.out_dim as u32;
+        let mut w1_p = m1.buf.ptr();
+        let mut y1_p = y1.ptr();
+        let mut o1_u = m1.out_dim as u32;
+        let (mut w2_p, mut y2_p, mut o2_u) = match m2 {
+            Some((mat, buf)) => (mat.buf.ptr(), buf.ptr(), mat.out_dim as u32),
+            None => (m0.buf.ptr(), y0.ptr(), 0u32),
+        };
+        let mut x_p = self.shared.q8_buf.ptr();
+        let mut in_u = m0.in_dim as u32;
+        let mut b_u = batch as u32;
+        let mut ty2_u = m2.map_or(GgmlType::Q4_K.as_u32(), |(mat, _)| mat.ty.as_u32());
+        let mut params: [*mut c_void; 13] = [
+            &mut w0_p as *mut _ as *mut c_void,
+            &mut y0_p as *mut _ as *mut c_void,
+            &mut o0_u as *mut _ as *mut c_void,
+            &mut w1_p as *mut _ as *mut c_void,
+            &mut y1_p as *mut _ as *mut c_void,
+            &mut o1_u as *mut _ as *mut c_void,
+            &mut w2_p as *mut _ as *mut c_void,
+            &mut y2_p as *mut _ as *mut c_void,
+            &mut o2_u as *mut _ as *mut c_void,
+            &mut x_p as *mut _ as *mut c_void,
+            &mut in_u as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+            &mut ty2_u as *mut _ as *mut c_void,
+        ];
+        let total_out = o0_u + o1_u + o2_u;
+        let gx = total_out.div_ceil(4).max(1);
+        // SAFETY: Args match `acme_mmq_small_q4_k_multi_dp4a`.
+        unsafe {
+            launch_kernel(
+                &self.shared.stream,
+                self.shared.mods.mmq_small_q4_k_multi,
+                (gx, 1, 1),
+                (128, 1, 1),
+                &mut params,
+                "acme_mmq_small_q4_k_multi_dp4a",
             )
         }
     }
@@ -1629,6 +1693,36 @@ impl CudaSession {
                             &self.shared.h_buf,
                             &self.shared.v_buf,
                             1,
+                            false,
+                        )?;
+                    }
+                } else if (2..=9).contains(&batch)
+                    && lw.attn_q.ty == GgmlType::Q4_K
+                    && lw.attn_k.ty == GgmlType::Q4_K
+                {
+                    if matches!(lw.attn_v.ty, GgmlType::Q4_K | GgmlType::Q6_K) {
+                        self.launch_mmq_small_q4_k_multi(
+                            &lw.attn_q,
+                            &self.shared.q_buf,
+                            &lw.attn_k,
+                            &self.shared.k_buf,
+                            Some((&lw.attn_v, &self.shared.v_buf)),
+                            batch,
+                        )?;
+                    } else {
+                        self.launch_mmq_small_q4_k_multi(
+                            &lw.attn_q,
+                            &self.shared.q_buf,
+                            &lw.attn_k,
+                            &self.shared.k_buf,
+                            None,
+                            batch,
+                        )?;
+                        self.launch_linear(
+                            &lw.attn_v,
+                            &self.shared.h_buf,
+                            &self.shared.v_buf,
+                            batch,
                             false,
                         )?;
                     }
@@ -2368,6 +2462,18 @@ impl CudaSession {
                     &lw.ffn_up,
                     &self.shared.up_buf,
                     None,
+                )?;
+            } else if (2..=9).contains(&batch)
+                && lw.ffn_gate.ty == GgmlType::Q4_K
+                && lw.ffn_up.ty == GgmlType::Q4_K
+            {
+                self.launch_mmq_small_q4_k_multi(
+                    &lw.ffn_gate,
+                    &self.shared.gate_buf,
+                    &lw.ffn_up,
+                    &self.shared.up_buf,
+                    None,
+                    batch,
                 )?;
             } else {
                 self.launch_linear_with_f16(
@@ -3568,6 +3674,7 @@ impl CudaSession {
             cand_idx_bytes: vec![0u8; GPU_TOPK_MAX * 4],
             cand_val_bytes: vec![0u8; GPU_TOPK_MAX * 4],
             batch_argmax_bytes: vec![0u8; MAX_VERIFY_BATCH * 4],
+            slot_meta_bytes: Vec::with_capacity(MAX_VERIFY_BATCH * SLOT_KV_DESC_BYTES),
             tok_bytes: Vec::with_capacity(self.max_batch * 4),
         })
     }
@@ -3592,14 +3699,31 @@ impl CudaSession {
         let rope_layout = sessions[0].rope_layout;
         let ilv_flag = u32::from(rope_layout == RopeLayout::Interleaved);
 
-        // 1) Embed all B tokens in a single kernel launch.
+        // 1) Embed all B tokens & upload per-slot KV descriptors ONCE per step.
         u32_slice_to_bytes(tokens, &mut sessions[0].tok_bytes);
         shared
             .tokens_dev
             .upload_bytes(&shared.stream, 0, &sessions[0].tok_bytes)?;
+        let mut meta = std::mem::take(&mut sessions[0].slot_meta_bytes);
+        meta.clear();
+        for (slot_i, sess) in sessions.iter().enumerate() {
+            meta.extend_from_slice(&sess.kv.k_buf.ptr().to_le_bytes());
+            meta.extend_from_slice(&sess.kv.v_buf.ptr().to_le_bytes());
+            meta.extend_from_slice(&sess.kv.k_scales.ptr().to_le_bytes());
+            meta.extend_from_slice(&sess.kv.v_scales.ptr().to_le_bytes());
+            meta.extend_from_slice(&(positions[slot_i] as u32).to_le_bytes());
+            meta.extend_from_slice(&(sess.kv.n_ctx as u32).to_le_bytes());
+            meta.extend_from_slice(&(sess.kv.q8_group_size as u32).to_le_bytes());
+            meta.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let upload_res = shared
+            .batch_slot_meta
+            .upload_bytes(&shared.stream, 0, &meta);
+        sessions[0].slot_meta_bytes = meta;
+        upload_res?;
         sessions[0].launch_embed(true, 0, b, shared.tokens_dev.ptr())?;
 
-        // 2) Transformer layers: batched projections + per-slot KV append & attention.
+        // 2) Transformer layers: batched projections + batched KV-append & Split-K attention.
         for layer in 0..n_gpu_layers {
             let lw = &shared.layers[layer];
 
@@ -3617,47 +3741,69 @@ impl CudaSession {
                     need_f32_attn,
                 )?;
             }
-            sessions[0].launch_linear_with_f16(
-                &lw.attn_q,
-                &shared.h_buf,
-                &shared.q_buf,
-                b,
-                false,
-                false,
-            )?;
-            sessions[0].launch_linear_with_f16(
-                &lw.attn_k,
-                &shared.h_buf,
-                &shared.k_buf,
-                b,
-                false,
-                true,
-            )?;
-            sessions[0].launch_linear_with_f16(
-                &lw.attn_v,
-                &shared.h_buf,
-                &shared.v_buf,
-                b,
-                false,
-                true,
-            )?;
+            if b <= 9 && lw.attn_q.ty == GgmlType::Q4_K && lw.attn_k.ty == GgmlType::Q4_K {
+                if matches!(lw.attn_v.ty, GgmlType::Q4_K | GgmlType::Q6_K) {
+                    sessions[0].launch_mmq_small_q4_k_multi(
+                        &lw.attn_q,
+                        &shared.q_buf,
+                        &lw.attn_k,
+                        &shared.k_buf,
+                        Some((&lw.attn_v, &shared.v_buf)),
+                        b,
+                    )?;
+                } else {
+                    sessions[0].launch_mmq_small_q4_k_multi(
+                        &lw.attn_q,
+                        &shared.q_buf,
+                        &lw.attn_k,
+                        &shared.k_buf,
+                        None,
+                        b,
+                    )?;
+                    sessions[0].launch_linear(
+                        &lw.attn_v,
+                        &shared.h_buf,
+                        &shared.v_buf,
+                        b,
+                        false,
+                    )?;
+                }
+            } else {
+                sessions[0].launch_linear_with_f16(
+                    &lw.attn_q,
+                    &shared.h_buf,
+                    &shared.q_buf,
+                    b,
+                    false,
+                    false,
+                )?;
+                sessions[0].launch_linear_with_f16(
+                    &lw.attn_k,
+                    &shared.h_buf,
+                    &shared.k_buf,
+                    b,
+                    false,
+                    true,
+                )?;
+                sessions[0].launch_linear_with_f16(
+                    &lw.attn_v,
+                    &shared.h_buf,
+                    &shared.v_buf,
+                    b,
+                    false,
+                    true,
+                )?;
+            }
 
-            // Per-slot QK-norm + RoPE + KV-append (+ optional KVBits encode).
-            for (slot_i, sess) in sessions.iter().enumerate() {
-                let mut q_p = shared.q_buf.ptr() + (slot_i * q_w * 4) as u64;
-                let mut k_p = shared.k_buf.ptr() + (slot_i * kv_w * 4) as u64;
-                let mut v_p = shared.v_buf.ptr() + (slot_i * kv_w * 4) as u64;
+            // Batched QK-norm + RoPE + KV-append (1 launch for all B slots).
+            {
+                let mut q_p = shared.q_buf.ptr();
+                let mut k_p = shared.k_buf.ptr();
+                let mut v_p = shared.v_buf.ptr();
                 let mut qn_p = lw.attn_q_norm.as_ref().map_or(0, CudaBuffer::ptr);
                 let mut kn_p = lw.attn_k_norm.as_ref().map_or(0, CudaBuffer::ptr);
-                let mut kc_p = sess.kv.k_buf.ptr();
-                let mut vc_p = sess.kv.v_buf.ptr();
-                let mut ks_p = sess.kv.k_scales.ptr();
-                let mut vs_p = sess.kv.v_scales.ptr();
-                let mut meta_p = sess.graph_meta_dev.ptr();
-                let mut sp_u = positions[slot_i] as u32;
-                let mut up_u = 0u32;
+                let mut descs_p = shared.batch_slot_meta.ptr();
                 let mut layer_u = layer as u32;
-                let mut n_ctx_u = sess.kv.n_ctx as u32;
                 let mut nh_u = cfg.n_heads as u32;
                 let mut nkvh_u = cfg.n_kv_heads as u32;
                 let mut hd_u = cfg.head_dim as u32;
@@ -3665,26 +3811,18 @@ impl CudaSession {
                 let mut ilv_u = ilv_flag;
                 let mut has_qkn = u32::from(lw.attn_q_norm.is_some() && lw.attn_k_norm.is_some());
                 let mut kv_ty_u = kv_ty;
-                let mut grp_u = sess.kv.q8_group_size as u32;
-                let mut b_u = 1u32;
+                let mut b_u = b as u32;
                 let mut theta = cfg.rope_theta;
                 let mut eps = cfg.rms_eps;
                 let mut inv_freq_p = shared.rope_inv_freq.ptr();
-                let mut params: [*mut c_void; 26] = [
+                let mut params: [*mut c_void; 18] = [
                     &mut q_p as *mut _ as *mut c_void,
                     &mut k_p as *mut _ as *mut c_void,
                     &mut v_p as *mut _ as *mut c_void,
                     &mut qn_p as *mut _ as *mut c_void,
                     &mut kn_p as *mut _ as *mut c_void,
-                    &mut kc_p as *mut _ as *mut c_void,
-                    &mut vc_p as *mut _ as *mut c_void,
-                    &mut ks_p as *mut _ as *mut c_void,
-                    &mut vs_p as *mut _ as *mut c_void,
-                    &mut meta_p as *mut _ as *mut c_void,
-                    &mut sp_u as *mut _ as *mut c_void,
-                    &mut up_u as *mut _ as *mut c_void,
+                    &mut descs_p as *mut _ as *mut c_void,
                     &mut layer_u as *mut _ as *mut c_void,
-                    &mut n_ctx_u as *mut _ as *mut c_void,
                     &mut nh_u as *mut _ as *mut c_void,
                     &mut nkvh_u as *mut _ as *mut c_void,
                     &mut hd_u as *mut _ as *mut c_void,
@@ -3692,34 +3830,47 @@ impl CudaSession {
                     &mut ilv_u as *mut _ as *mut c_void,
                     &mut has_qkn as *mut _ as *mut c_void,
                     &mut kv_ty_u as *mut _ as *mut c_void,
-                    &mut grp_u as *mut _ as *mut c_void,
                     &mut b_u as *mut _ as *mut c_void,
                     &mut theta as *mut _ as *mut c_void,
                     &mut eps as *mut _ as *mut c_void,
                     &mut inv_freq_p as *mut _ as *mut c_void,
                 ];
-                // SAFETY: Args match `acme_qk_norm_rope_kv_append`.
+                // SAFETY: Args match `acme_qk_norm_rope_kv_append_batched`.
                 unsafe {
                     launch_kernel(
                         &shared.stream,
-                        shared.mods.qk_norm_rope_kv_append,
+                        shared.mods.qk_norm_rope_kv_append_batched,
                         (
                             ((cfg.n_heads + cfg.n_kv_heads) as u32).div_ceil(4).max(1),
-                            1,
+                            b as u32,
                             1,
                         ),
                         (32, 4, 1),
                         &mut params,
-                        "acme_qk_norm_rope_kv_append",
+                        "acme_qk_norm_rope_kv_append_batched",
                     )?;
                 }
+            }
 
-                if is_kvbits {
-                    let kbl = &shared.kvbits_layers[layer];
-                    let s_words = (shared.kvbits_rank / 32).div_ceil(2).max(1) as u32;
+            if is_kvbits {
+                let kbl = &shared.kvbits_layers[layer];
+                let s_words = (shared.kvbits_rank / 32).div_ceil(2).max(1) as u32;
+                for (slot_i, sess) in sessions.iter().enumerate() {
+                    let mut k_p = shared.k_buf.ptr() + (slot_i * kv_w * 4) as u64;
+                    let mut v_p = shared.v_buf.ptr() + (slot_i * kv_w * 4) as u64;
                     let mut e_p = kbl.e_kv.ptr();
+                    let mut kc_p = sess.kv.k_buf.ptr();
+                    let mut vc_p = sess.kv.v_buf.ptr();
+                    let mut ks_p = sess.kv.k_scales.ptr();
+                    let mut vs_p = sess.kv.v_scales.ptr();
+                    let mut meta_p = sess.graph_meta_dev.ptr();
+                    let mut sp_u = positions[slot_i] as u32;
+                    let mut up_u = 0u32;
+                    let mut b_u = 1u32;
                     let mut kw_u = kv_w as u32;
                     let mut r_u = shared.kvbits_rank as u32;
+                    let mut layer_u = layer as u32;
+                    let mut n_ctx_u = sess.kv.n_ctx as u32;
                     let mut enc_params: [*mut c_void; 15] = [
                         &mut k_p as *mut _ as *mut c_void,
                         &mut v_p as *mut _ as *mut c_void,
@@ -3842,82 +3993,67 @@ impl CudaSession {
                 }
             } else if splitk_enabled {
                 attn_emitted_q8 = write_q8;
-                for (slot_i, sess) in sessions.iter().enumerate() {
-                    let mut q_p = shared.q_buf.ptr() + (slot_i * q_w * 4) as u64;
-                    let mut kc_p = sess.kv.k_buf.ptr();
-                    let mut vc_p = sess.kv.v_buf.ptr();
-                    let mut ks_p = sess.kv.k_scales.ptr();
-                    let mut vs_p = sess.kv.v_scales.ptr();
-                    let mut sm_p = shared.fa_split_meta.ptr();
-                    let mut so_p = shared.fa_split_out.ptr();
-                    let mut meta_p = sess.graph_meta_dev.ptr();
-                    let mut sp_u = positions[slot_i] as u32;
-                    let mut up_u = 0u32;
-                    let mut layer_u = layer as u32;
-                    let mut n_ctx_u = sess.kv.n_ctx as u32;
-                    let mut nh_u = cfg.n_heads as u32;
-                    let mut nkvh_u = cfg.n_kv_heads as u32;
-                    let mut hd_u = cfg.head_dim as u32;
-                    let mut kv_ty_u = kv_ty;
-                    let mut grp_u = sess.kv.q8_group_size as u32;
-                    let mut sc_u = FA_MAX_SPLITS as u32;
-                    let mut sc = scale;
-                    let mut p1: [*mut c_void; 19] = [
-                        &mut q_p as *mut _ as *mut c_void,
-                        &mut kc_p as *mut _ as *mut c_void,
-                        &mut vc_p as *mut _ as *mut c_void,
-                        &mut ks_p as *mut _ as *mut c_void,
-                        &mut vs_p as *mut _ as *mut c_void,
-                        &mut sm_p as *mut _ as *mut c_void,
-                        &mut so_p as *mut _ as *mut c_void,
-                        &mut meta_p as *mut _ as *mut c_void,
-                        &mut sp_u as *mut _ as *mut c_void,
-                        &mut up_u as *mut _ as *mut c_void,
-                        &mut layer_u as *mut _ as *mut c_void,
-                        &mut n_ctx_u as *mut _ as *mut c_void,
-                        &mut nh_u as *mut _ as *mut c_void,
-                        &mut nkvh_u as *mut _ as *mut c_void,
-                        &mut hd_u as *mut _ as *mut c_void,
-                        &mut kv_ty_u as *mut _ as *mut c_void,
-                        &mut grp_u as *mut _ as *mut c_void,
-                        &mut sc_u as *mut _ as *mut c_void,
-                        &mut sc as *mut _ as *mut c_void,
-                    ];
-                    // SAFETY: Args match `acme_flash_attn_decode_splitk_part`.
-                    unsafe {
-                        launch_kernel(
-                            &shared.stream,
-                            shared.mods.flash_attn_decode_splitk_part,
-                            (cfg.n_kv_heads as u32, FA_MAX_SPLITS as u32, 1),
-                            (32, 4, 1),
-                            &mut p1,
-                            "acme_flash_attn_decode_splitk_part",
-                        )?;
-                    }
-                    let mut out_p = shared.attn_buf.ptr() + (slot_i * q_w * 4) as u64;
-                    let mut q8_p = shared.q8_buf.ptr() + (slot_i * q8_row_bytes) as u64;
-                    let mut wq_u = u32::from(write_q8);
-                    let mut p2: [*mut c_void; 8] = [
-                        &mut sm_p as *mut _ as *mut c_void,
-                        &mut so_p as *mut _ as *mut c_void,
-                        &mut out_p as *mut _ as *mut c_void,
-                        &mut nh_u as *mut _ as *mut c_void,
-                        &mut hd_u as *mut _ as *mut c_void,
-                        &mut sc_u as *mut _ as *mut c_void,
-                        &mut q8_p as *mut _ as *mut c_void,
-                        &mut wq_u as *mut _ as *mut c_void,
-                    ];
-                    // SAFETY: Args match `acme_flash_attn_decode_splitk_reduce`.
-                    unsafe {
-                        launch_kernel(
-                            &shared.stream,
-                            shared.mods.flash_attn_decode_splitk_reduce,
-                            ((cfg.n_heads as u32).div_ceil(4).max(1), 1, 1),
-                            (32, 4, 1),
-                            &mut p2,
-                            "acme_flash_attn_decode_splitk_reduce",
-                        )?;
-                    }
+                let mut q_p = shared.q_buf.ptr();
+                let mut descs_p = shared.batch_slot_meta.ptr();
+                let mut sm_p = shared.fa_split_meta.ptr();
+                let mut so_p = shared.fa_split_out.ptr();
+                let mut layer_u = layer as u32;
+                let mut nh_u = cfg.n_heads as u32;
+                let mut nkvh_u = cfg.n_kv_heads as u32;
+                let mut hd_u = cfg.head_dim as u32;
+                let mut kv_ty_u = kv_ty;
+                let mut sc_u = FA_MAX_SPLITS as u32;
+                let mut b_u = b as u32;
+                let mut sc = scale;
+                let mut p1: [*mut c_void; 12] = [
+                    &mut q_p as *mut _ as *mut c_void,
+                    &mut descs_p as *mut _ as *mut c_void,
+                    &mut sm_p as *mut _ as *mut c_void,
+                    &mut so_p as *mut _ as *mut c_void,
+                    &mut layer_u as *mut _ as *mut c_void,
+                    &mut nh_u as *mut _ as *mut c_void,
+                    &mut nkvh_u as *mut _ as *mut c_void,
+                    &mut hd_u as *mut _ as *mut c_void,
+                    &mut kv_ty_u as *mut _ as *mut c_void,
+                    &mut sc_u as *mut _ as *mut c_void,
+                    &mut b_u as *mut _ as *mut c_void,
+                    &mut sc as *mut _ as *mut c_void,
+                ];
+                // SAFETY: Args match `acme_flash_attn_decode_splitk_part_batched`.
+                unsafe {
+                    launch_kernel(
+                        &shared.stream,
+                        shared.mods.flash_attn_decode_splitk_part_batched,
+                        (cfg.n_kv_heads as u32, FA_MAX_SPLITS as u32, b as u32),
+                        (32, 4, 1),
+                        &mut p1,
+                        "acme_flash_attn_decode_splitk_part_batched",
+                    )?;
+                }
+                let mut out_p = shared.attn_buf.ptr();
+                let mut q8_p = shared.q8_buf.ptr();
+                let mut wq_u = u32::from(write_q8);
+                let mut p2: [*mut c_void; 9] = [
+                    &mut sm_p as *mut _ as *mut c_void,
+                    &mut so_p as *mut _ as *mut c_void,
+                    &mut out_p as *mut _ as *mut c_void,
+                    &mut nh_u as *mut _ as *mut c_void,
+                    &mut hd_u as *mut _ as *mut c_void,
+                    &mut sc_u as *mut _ as *mut c_void,
+                    &mut q8_p as *mut _ as *mut c_void,
+                    &mut wq_u as *mut _ as *mut c_void,
+                    &mut b_u as *mut _ as *mut c_void,
+                ];
+                // SAFETY: Args match `acme_flash_attn_decode_splitk_reduce_batched`.
+                unsafe {
+                    launch_kernel(
+                        &shared.stream,
+                        shared.mods.flash_attn_decode_splitk_reduce_batched,
+                        ((cfg.n_heads as u32).div_ceil(4).max(1), b as u32, 1),
+                        (32, 4, 1),
+                        &mut p2,
+                        "acme_flash_attn_decode_splitk_reduce_batched",
+                    )?;
                 }
             } else {
                 for (slot_i, sess) in sessions.iter().enumerate() {
@@ -4017,22 +4153,33 @@ impl CudaSession {
                     b,
                     need_f32_ffn,
                 )?;
-                sessions[0].launch_linear_with_f16(
-                    &lw.ffn_gate,
-                    &shared.h_buf,
-                    &shared.gate_buf,
-                    b,
-                    false,
-                    false,
-                )?;
-                sessions[0].launch_linear_with_f16(
-                    &lw.ffn_up,
-                    &shared.h_buf,
-                    &shared.up_buf,
-                    b,
-                    false,
-                    true,
-                )?;
+                if lw.ffn_gate.ty == GgmlType::Q4_K && lw.ffn_up.ty == GgmlType::Q4_K {
+                    sessions[0].launch_mmq_small_q4_k_multi(
+                        &lw.ffn_gate,
+                        &shared.gate_buf,
+                        &lw.ffn_up,
+                        &shared.up_buf,
+                        None,
+                        b,
+                    )?;
+                } else {
+                    sessions[0].launch_linear_with_f16(
+                        &lw.ffn_gate,
+                        &shared.h_buf,
+                        &shared.gate_buf,
+                        b,
+                        false,
+                        false,
+                    )?;
+                    sessions[0].launch_linear_with_f16(
+                        &lw.ffn_up,
+                        &shared.h_buf,
+                        &shared.up_buf,
+                        b,
+                        false,
+                        true,
+                    )?;
+                }
                 let down_f32 = matches!(lw.ffn_down.ty, GgmlType::F16 | GgmlType::F32);
                 sessions[0].launch_swiglu(b, down_f32, !down_f32)?;
                 sessions[0].launch_linear(&lw.ffn_down, &shared.act_buf, &shared.x_buf, b, true)?;
