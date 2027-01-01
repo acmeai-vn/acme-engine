@@ -70,7 +70,7 @@
 
 ## Tính năng nổi bật
 
-- **Siêu nhẹ, 0 proc-macro**: Rust 2021 (`1.89+`), mặc định chỉ dùng `memmap2` + `half`; bật `--features gpu-vulkan` chỉ thêm `ash` (tải động driver Vulkan khi chạy). Không dùng `serde`, `tokio`, `clap`, `anyhow`.
+- **Siêu nhẹ, 0 proc-macro**: Rust 2021 (`1.89+`), mặc định chỉ dùng `memmap2` + `half`; bật `--features gpu-vulkan` chỉ thêm `ash` (tải động driver Vulkan khi chạy). Không dùng `serde`, `tokio`, `clap`, `anyhow`. Hỗ trợ cả tokenizer **GPT-2 BPE** lẫn **SentencePiece BPE (`llama`/`spm`) & Unigram Viterbi (`t5`/`unigram`)**.
 - **Dùng chung trọng số CUDA đa slot & GPU Batched Decode (`B=2..16`)**: `Arc<CudaShared>` chia sẻ trọng số, `CUcontext`, `CUstream`, `CUmodule`s, `cuBLASLt` và vùng scratch giữa các slot `--parallel N` qua `CudaSession::clone_slot` (không nhân bản VRAM trọng số). `batched_decode_step` / `batched_decode_step_argmax` gộp `B=2..16` token decode vào 1 lượt đọc trọng số với KV cache & vị trí độc lập từng slot, kernel `mmq_small` `uint4`/`SWAR` (`Q4_K`/`Q6_K`), và GPU batched Argmax `B×4 B` (`float4` `acme_batch_argmax`) ngay trong `scheduler.rs` (`67/67` kernel CUDA, gồm batched QK-norm/RoPE/KV-append, batched Split-K Flash-Decoding và fused `mmq_small_q4_k_multi_dp4a` cắt launch `B=4/8` từ `620/956 → 284` rồi replay qua **batched CUDA Graphs `B=2..9`** (`1 cuGraphLaunch/bước`) kèm **`2-row/warp` `mmq_small`** và capture thread-local).
 - **Backend Vulkan 1.3 gốc (`56` SPIR-V shader)**:
   - Prefill bằng `coopmat`, decode bằng `dp4a` cho `Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `Q5_0`, `IQ4_NL`, `F16`.

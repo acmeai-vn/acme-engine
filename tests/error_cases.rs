@@ -275,7 +275,7 @@ fn case_15_unsupported_tensor_type_q2_k() {
 #[test]
 fn case_16_tokenizer_rejects_non_gpt2_model() {
     let bytes = minimal_bpe_builder()
-        .kv_str("tokenizer.ggml.model", "llama")
+        .kv_str("tokenizer.ggml.model", "unsupported_tok")
         .build(32);
     let p = write_tmp("tok_model", &bytes);
     let g = GgufFile::open(&p).unwrap();

@@ -252,6 +252,16 @@ pub fn start_server(cfg: ServerConfig) -> Result<RunningServer> {
         }),
     )?;
 
+    if let Some(raw) = summary.clamped_from_slot_ctx {
+        if start_logger.is_enabled() {
+            start_logger.log_slot_ctx_clamped(raw, &summary);
+        } else {
+            eprintln!(
+                "[acme-engine serve] cảnh báo: slot_ctx={raw} vượt quá context_length={} của model, tự động hạ xuống {}",
+                summary.model_ctx, summary.slot_ctx
+            );
+        }
+    }
     start_logger.log_server_start(
         addr,
         &summary,

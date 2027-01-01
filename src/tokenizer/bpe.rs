@@ -15,16 +15,23 @@ use crate::gguf::{GgufFile, Value};
 
 use super::bytes::{byte_table, char_table};
 use super::pretok;
-
-/// Loại token trong GGUF (`tokenizer.ggml.token_type`).
-const TOKEN_TYPE_CONTROL: i32 = 3;
-const TOKEN_TYPE_USER_DEFINED: i32 = 4;
+use super::spm::{
+    self, decode_spm_token_bytes, encode_spm_bpe, encode_spm_unigram, parse_byte_fallback_token,
+    SpmData, TOKEN_TYPE_CONTROL, TOKEN_TYPE_UNKNOWN, TOKEN_TYPE_UNUSED, TOKEN_TYPE_USER_DEFINED,
+};
 
 /// Giới hạn số mảnh BPE được lưu cache (spec §8.3).
 const MAX_CACHE_ENTRIES: usize = 10_000;
 
-/// Bộ mã hoá BPE.
+enum TokenizerKind {
+    Gpt2Bpe,
+    SpmBpe(SpmData),
+    SpmUnigram(SpmData),
+}
+
+/// Bộ mã hoá BPE byte-level (GPT-2) và SentencePiece BPE / Unigram.
 pub struct Bpe {
+    kind: TokenizerKind,
     vocab: Vec<String>,
     token_to_id: HashMap<String, u32>,
     /// `(trái, phải) → thứ hạng`; hạng nhỏ được ghép trước.
@@ -43,6 +50,7 @@ impl std::fmt::Debug for Bpe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Không in toàn bộ bảng từ (hàng trăm nghìn phần tử).
         f.debug_struct("Bpe")
+            .field("kind", &self.model_kind())
             .field("vocab_len", &self.vocab.len())
             .field("merges", &self.ranks.len())
             .field("specials", &self.specials.len())
@@ -117,7 +125,13 @@ impl Bpe {
         let bos = if (bos as usize) < vocab.len() { bos } else { 0 };
         let eos = if (eos as usize) < vocab.len() { eos } else { 0 };
         let mut stop_ids = vec![eos];
-        for name in ["<|im_end|>", "<|endoftext|>", "</s>", "<|eot_id|>"] {
+        for name in [
+            "<|im_end|>",
+            "<|endoftext|>",
+            "</s>",
+            "<|eot_id|>",
+            "<end_of_turn>",
+        ] {
             if let Some(&id) = token_to_id.get(name) {
                 if !stop_ids.contains(&id) {
                     stop_ids.push(id);
@@ -126,6 +140,7 @@ impl Bpe {
         }
 
         Ok(Self {
+            kind: TokenizerKind::Gpt2Bpe,
             vocab,
             token_to_id,
             ranks,
@@ -138,23 +153,99 @@ impl Bpe {
         })
     }
 
-    /// Đọc tokenizer từ metadata GGUF.
+    /// Dựng tokenizer SentencePiece BPE (`unigram = false`) hoặc Unigram Viterbi (`unigram = true`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_spm(
+        vocab: Vec<String>,
+        scores: Option<&[f32]>,
+        token_types: Option<&[i32]>,
+        bos: u32,
+        eos: u32,
+        unk: u32,
+        add_space_prefix: bool,
+        unigram: bool,
+    ) -> Result<Self> {
+        if vocab.is_empty() {
+            return Err(AppError::Tokenizer("bảng từ rỗng".into()));
+        }
+
+        let mut token_to_id = HashMap::with_capacity(vocab.len());
+        for (id, tok) in vocab.iter().enumerate() {
+            let id =
+                u32::try_from(id).map_err(|_| AppError::Tokenizer("bảng từ vượt u32".into()))?;
+            token_to_id.entry(tok.clone()).or_insert(id);
+        }
+
+        let spm = SpmData::build(&vocab, scores, token_types, unk, add_space_prefix);
+        let mut specials: Vec<(String, u32)> = Vec::new();
+        for (id, tok) in vocab.iter().enumerate() {
+            let ty = spm.token_type(id as u32);
+            let is_special = match token_types.and_then(|t| t.get(id)) {
+                Some(_) => {
+                    (ty == TOKEN_TYPE_CONTROL || ty == TOKEN_TYPE_USER_DEFINED)
+                        && parse_byte_fallback_token(tok).is_none()
+                }
+                None => looks_special(tok),
+            };
+            if is_special {
+                specials.push((tok.clone(), id as u32));
+            }
+        }
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
+
+        let bos = if (bos as usize) < vocab.len() { bos } else { 0 };
+        let eos = if (eos as usize) < vocab.len() { eos } else { 0 };
+        let mut stop_ids = vec![eos];
+        for name in [
+            "<|im_end|>",
+            "<|endoftext|>",
+            "</s>",
+            "<|eot_id|>",
+            "<end_of_turn>",
+        ] {
+            if let Some(&id) = token_to_id.get(name) {
+                if !stop_ids.contains(&id) {
+                    stop_ids.push(id);
+                }
+            }
+        }
+
+        let byte_ids = spm.byte_ids;
+        let kind = if unigram {
+            TokenizerKind::SpmUnigram(spm)
+        } else {
+            TokenizerKind::SpmBpe(spm)
+        };
+
+        Ok(Self {
+            kind,
+            vocab,
+            token_to_id,
+            ranks: HashMap::new(),
+            specials,
+            byte_ids,
+            cache: Mutex::new(HashMap::new()),
+            stop_ids,
+            bos,
+            eos,
+        })
+    }
+
+    pub fn model_kind(&self) -> &'static str {
+        match self.kind {
+            TokenizerKind::Gpt2Bpe => "gpt2",
+            TokenizerKind::SpmBpe(_) => "llama",
+            TokenizerKind::SpmUnigram(_) => "unigram",
+        }
+    }
+
+    /// Đọc tokenizer từ metadata GGUF (`gpt2`, `llama`, `spm`, `t5`, `unigram`).
     pub fn from_gguf(g: &GgufFile) -> Result<Self> {
         let m = g.metadata();
         let model_kind = m.require_str("tokenizer.ggml.model")?;
-        if model_kind != "gpt2" {
-            return Err(AppError::Tokenizer(format!(
-                "tokenizer.ggml.model = `{model_kind}` không hỗ trợ (chỉ hỗ trợ `gpt2`)"
-            )));
-        }
 
         let vocab = string_array(m.require("tokenizer.ggml.tokens")?)
             .ok_or_else(|| AppError::MissingMetadata("tokenizer.ggml.tokens".into()))?;
-
-        let merges = match m.get("tokenizer.ggml.merges") {
-            Some(v) => string_array(v).unwrap_or_default(),
-            None => Vec::new(),
-        };
 
         let token_types = m.get("tokenizer.ggml.token_type").and_then(|v| match v {
             Value::Array(a) => Some(
@@ -172,7 +263,42 @@ impl Bpe {
             .unwrap_or(0);
         let eos = m.opt_u32("tokenizer.ggml.eos_token_id").unwrap_or(bos);
 
-        Self::new(vocab, &merges, token_types.as_deref(), bos, eos)
+        match model_kind {
+            "gpt2" => {
+                let merges = match m.get("tokenizer.ggml.merges") {
+                    Some(v) => string_array(v).unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                Self::new(vocab, &merges, token_types.as_deref(), bos, eos)
+            }
+            "llama" | "spm" | "t5" | "unigram" => {
+                let scores = m.get("tokenizer.ggml.scores").and_then(|v| match v {
+                    Value::Array(a) => Some(
+                        a.items
+                            .iter()
+                            .map(|x| x.as_f64().unwrap_or(0.0) as f32)
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => None,
+                });
+                let unk = m.opt_u32("tokenizer.ggml.unknown_token_id").unwrap_or(0);
+                let add_space_prefix = m.opt_bool("tokenizer.ggml.add_space_prefix").unwrap_or(true);
+                let unigram = matches!(model_kind, "t5" | "unigram");
+                Self::new_spm(
+                    vocab,
+                    scores.as_deref(),
+                    token_types.as_deref(),
+                    bos,
+                    eos,
+                    unk,
+                    add_space_prefix,
+                    unigram,
+                )
+            }
+            other => Err(AppError::Tokenizer(format!(
+                "tokenizer.ggml.model = `{other}` không hỗ trợ (hỗ trợ: gpt2, llama, spm, t5, unigram)"
+            ))),
+        }
     }
 
     pub fn vocab_len(&self) -> usize {
@@ -194,11 +320,23 @@ impl Bpe {
     /// Mã hoá văn bản thành danh sách id, không thêm BOS/EOS.
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::new();
+        let mut is_first_seg = true;
         for seg in self.split_specials(text) {
             match seg {
                 Segment::Special(id) => out.push(id),
-                Segment::Plain(s) => self.encode_plain(&s, &mut out),
+                Segment::Plain(s) => match &self.kind {
+                    TokenizerKind::Gpt2Bpe => self.encode_plain(&s, &mut out),
+                    TokenizerKind::SpmBpe(spm) => {
+                        let prepend = spm.add_space_prefix && is_first_seg;
+                        encode_spm_bpe(&s, prepend, &self.token_to_id, spm, &mut out);
+                    }
+                    TokenizerKind::SpmUnigram(spm) => {
+                        let prepend = spm.add_space_prefix && is_first_seg;
+                        encode_spm_unigram(&s, prepend, &self.token_to_id, spm, &mut out);
+                    }
+                },
             }
+            is_first_seg = false;
         }
         out
     }
@@ -269,10 +407,14 @@ impl Bpe {
         if id == self.eos {
             return true;
         }
-        // ChatML/Qwen thường dùng thêm <|im_end|>/<|endoftext|>.
+        // ChatML/Qwen/Gemma thường dùng thêm <|im_end|>/<|endoftext|>/<end_of_turn>.
         matches!(
             self.vocab.get(id as usize).map(|s| s.as_str()),
-            Some("<|im_end|>") | Some("<|endoftext|>") | Some("</s>") | Some("<|eot_id|>")
+            Some("<|im_end|>")
+                | Some("<|endoftext|>")
+                | Some("</s>")
+                | Some("<|eot_id|>")
+                | Some("<end_of_turn>")
         )
     }
 
@@ -281,7 +423,18 @@ impl Bpe {
         for &id in ids {
             self.decode_token_bytes(id, &mut bytes);
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        let slice = match &self.kind {
+            TokenizerKind::SpmBpe(spm) | TokenizerKind::SpmUnigram(spm)
+                if spm.add_space_prefix
+                    && !ids.is_empty()
+                    && !self.is_special_id(ids[0])
+                    && bytes.first() == Some(&b' ') =>
+            {
+                &bytes[1..]
+            }
+            _ => &bytes[..],
+        };
+        String::from_utf8_lossy(slice).into_owned()
     }
 
     /// Giải mã một token và trả về phần UTF-8 đã hoàn chỉnh.
@@ -349,6 +502,12 @@ impl Bpe {
             }
             return false;
         }
+        if let TokenizerKind::SpmBpe(spm) | TokenizerKind::SpmUnigram(spm) = &self.kind {
+            let ty = spm.token_type(id);
+            if ty == TOKEN_TYPE_UNKNOWN || ty == TOKEN_TYPE_UNUSED || ty == TOKEN_TYPE_CONTROL {
+                return false;
+            }
+        }
         self.decode_token_bytes(id, out);
         !out.is_empty()
     }
@@ -396,13 +555,20 @@ impl Bpe {
         let Some(tok) = self.vocab.get(id as usize) else {
             return;
         };
-        for c in tok.chars() {
-            match char_table().get(&c) {
-                Some(&b) => out.push(b),
-                None => {
-                    let mut buf = [0u8; 4];
-                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        match &self.kind {
+            TokenizerKind::Gpt2Bpe => {
+                for c in tok.chars() {
+                    match char_table().get(&c) {
+                        Some(&b) => out.push(b),
+                        None => {
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
                 }
+            }
+            TokenizerKind::SpmBpe(spm) | TokenizerKind::SpmUnigram(spm) => {
+                decode_spm_token_bytes(tok, spm.token_type(id), out);
             }
         }
     }
@@ -454,7 +620,10 @@ enum Segment {
 }
 
 fn looks_special(tok: &str) -> bool {
-    tok.len() > 3 && tok.starts_with('<') && tok.ends_with('>')
+    tok.len() > 3
+        && tok.starts_with('<')
+        && tok.ends_with('>')
+        && spm::parse_byte_fallback_token(tok).is_none()
 }
 
 fn string_array(v: &Value) -> Option<Vec<String>> {

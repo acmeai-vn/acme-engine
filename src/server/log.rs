@@ -90,6 +90,24 @@ impl ServerLogger {
         self.emit(&val);
     }
 
+    pub fn log_slot_ctx_clamped(&self, requested_slot_ctx: usize, summary: &ModelSummary) {
+        if !self.enabled {
+            return;
+        }
+        let val = JsonValue::object([
+            ("ts_ms", JsonValue::Number(unix_timestamp_ms() as f64)),
+            ("level", JsonValue::String("warn".into())),
+            ("event", JsonValue::String("slot_ctx_clamped".into())),
+            (
+                "requested_slot_ctx",
+                JsonValue::Number(requested_slot_ctx as f64),
+            ),
+            ("slot_ctx", JsonValue::Number(summary.slot_ctx as f64)),
+            ("model_ctx", JsonValue::Number(summary.model_ctx as f64)),
+        ]);
+        self.emit(&val);
+    }
+
     pub fn log_http_request(&self, entry: &RequestLog<'_>) {
         if !self.enabled {
             return;

@@ -224,3 +224,71 @@ fn tokenizer_roundtrip_from_gguf() {
 
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn gguf_loads_sentencepiece_llama_and_unigram_models() {
+    use acme_engine::grammar::VocabTrie;
+    use acme_engine::tokenizer::spm::{
+        TOKEN_TYPE_BYTE, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL, TOKEN_TYPE_UNKNOWN,
+    };
+
+    for (model_name, expected_kind) in [("llama", "llama"), ("t5", "unigram")] {
+        let mut tokens = vec!["<unk>".to_string(), "<s>".to_string(), "</s>".to_string()];
+        let mut scores = vec![0.0f32, 0.0, 0.0];
+        let mut types = vec![TOKEN_TYPE_UNKNOWN, TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL];
+        for b in 0u8..=255 {
+            tokens.push(format!("<0x{b:02X}>"));
+            scores.push(-100.0);
+            types.push(TOKEN_TYPE_BYTE);
+        }
+        for (tok, sc) in [
+            ("▁", -5.0f32),
+            ("▁xin", -0.2),
+            ("▁chào", -0.2),
+            ("▁a", -0.5),
+            ("bc", -0.5),
+            ("▁ab", -2.0),
+            ("c", -2.0),
+            ("<end_of_turn>", 0.0),
+        ] {
+            tokens.push(tok.to_string());
+            scores.push(sc);
+            types.push(if tok == "<end_of_turn>" {
+                TOKEN_TYPE_CONTROL
+            } else {
+                TOKEN_TYPE_NORMAL
+            });
+        }
+
+        let bytes = Builder::new()
+            .kv_str("general.architecture", "llama")
+            .kv_str("tokenizer.ggml.model", model_name)
+            .kv_strs("tokenizer.ggml.tokens", tokens)
+            .kv_f32s("tokenizer.ggml.scores", scores)
+            .kv_i32s("tokenizer.ggml.token_type", types)
+            .kv_u32("tokenizer.ggml.bos_token_id", 1)
+            .kv_u32("tokenizer.ggml.eos_token_id", 2)
+            .kv_u32("tokenizer.ggml.unknown_token_id", 0)
+            .kv_bool("tokenizer.ggml.add_space_prefix", true)
+            .build(32);
+
+        let path = write_tmp(&format!("spm_{model_name}"), &bytes);
+        let g = GgufFile::open(&path).unwrap();
+        let bpe = Bpe::from_gguf(&g).unwrap();
+        assert_eq!(bpe.model_kind(), expected_kind);
+        assert!(bpe.is_stop(bpe.token_id("<end_of_turn>").unwrap()));
+
+        let text = "xin chào Việt Nam!";
+        let ids = bpe.encode(text);
+        assert_eq!(bpe.decode(&ids), text, "roundtrip failed for {model_name}");
+
+        let trie = VocabTrie::from_bpe(&bpe);
+        assert!(
+            trie.token_bytes(0).is_empty(),
+            "<unk> must be excluded from VocabTrie"
+        );
+        assert!(!trie.token_bytes(bpe.token_id("▁xin").unwrap()).is_empty());
+
+        std::fs::remove_file(&path).ok();
+    }
+}

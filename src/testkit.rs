@@ -22,6 +22,7 @@ enum Val {
     Str(String),
     ArrStr(Vec<String>),
     ArrI32(Vec<i32>),
+    ArrF32(Vec<f32>),
 }
 
 struct Tensor {
@@ -71,6 +72,11 @@ impl Builder {
 
     pub fn kv_i32s(mut self, key: &str, v: Vec<i32>) -> Self {
         self.kv.push((key.to_string(), Val::ArrI32(v)));
+        self
+    }
+
+    pub fn kv_f32s(mut self, key: &str, v: Vec<f32>) -> Self {
+        self.kv.push((key.to_string(), Val::ArrF32(v)));
         self
     }
 
@@ -200,6 +206,14 @@ fn write_val(out: &mut Vec<u8>, v: &Val) {
         Val::ArrI32(items) => {
             out.extend_from_slice(&9u32.to_le_bytes());
             out.extend_from_slice(&5u32.to_le_bytes());
+            out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for x in items {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        Val::ArrF32(items) => {
+            out.extend_from_slice(&9u32.to_le_bytes());
+            out.extend_from_slice(&6u32.to_le_bytes());
             out.extend_from_slice(&(items.len() as u64).to_le_bytes());
             for x in items {
                 out.extend_from_slice(&x.to_le_bytes());

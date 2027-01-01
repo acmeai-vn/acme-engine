@@ -877,7 +877,7 @@ fn structured_json_logging_emits_valid_ndjson_records() {
     let mut cfg = ServerConfig::with_defaults(tmp.clone(), "selftest-log".into());
     cfg.port = 0;
     cfg.parallel = 1;
-    cfg.total_ctx = 512;
+    cfg.total_ctx = 2048; // > ctx=512 to trigger slot_ctx_clamped warning in NDJSON
     cfg.log_json = true;
     cfg.log_sink = Some(Arc::clone(&sink));
     cfg.session_opts = SessionOptions {
@@ -910,16 +910,28 @@ fn structured_json_logging_emits_valid_ndjson_records() {
 
     let lines = sink.lock().unwrap();
     assert!(
-        lines.len() >= 3,
-        "expected server_start + 2 http_request logs, got {}",
+        lines.len() >= 4,
+        "expected slot_ctx_clamped + server_start + 2 http_request logs, got {}",
         lines.len()
     );
     let parsed: Vec<JsonValue> = lines
         .iter()
         .map(|l| parse_json(l).unwrap_or_else(|e| panic!("invalid JSON log line `{l}`: {e}")))
         .collect();
-    assert_eq!(parsed[0].get_str("event"), Some("server_start"));
-    assert_eq!(parsed[0].get_str("model"), Some("selftest-log"));
+    assert_eq!(parsed[0].get_str("event"), Some("slot_ctx_clamped"));
+    assert_eq!(parsed[0].get_str("level"), Some("warn"));
+    assert_eq!(
+        parsed[0]
+            .get("requested_slot_ctx")
+            .and_then(JsonValue::as_f64),
+        Some(2048.0)
+    );
+    assert_eq!(
+        parsed[0].get("slot_ctx").and_then(JsonValue::as_f64),
+        Some(512.0)
+    );
+    assert_eq!(parsed[1].get_str("event"), Some("server_start"));
+    assert_eq!(parsed[1].get_str("model"), Some("selftest-log"));
 
     let health_log = parsed
         .iter()

@@ -86,6 +86,7 @@ pub struct ModelSummary {
     pub vocab_size: usize,
     pub model_ctx: usize,
     pub slot_ctx: usize,
+    pub clamped_from_slot_ctx: Option<usize>,
     pub parallel: usize,
 }
 
@@ -404,14 +405,10 @@ fn run_worker(
     };
 
     let raw_slot_ctx = (cfg.total_ctx / cfg.parallel).max(1);
-    let slot_ctx = if raw_slot_ctx > target_model.cfg.n_ctx {
-        eprintln!(
-            "[acme-engine serve] cảnh báo: slot_ctx={raw_slot_ctx} vượt quá context_length={} của model, tự động hạ xuống {}",
-            target_model.cfg.n_ctx, target_model.cfg.n_ctx
-        );
-        target_model.cfg.n_ctx
+    let (slot_ctx, clamped_from_slot_ctx) = if raw_slot_ctx > target_model.cfg.n_ctx {
+        (target_model.cfg.n_ctx, Some(raw_slot_ctx))
     } else {
-        raw_slot_ctx
+        (raw_slot_ctx, None)
     };
 
     let mut slots: Vec<Slot<'_, '_>> = Vec::with_capacity(cfg.parallel);
@@ -533,6 +530,7 @@ fn run_worker(
         vocab_size: target_model.cfg.vocab,
         model_ctx: target_model.cfg.n_ctx,
         slot_ctx,
+        clamped_from_slot_ctx,
         parallel: cfg.parallel,
     };
     let _ = init_tx.send(Ok(summary));

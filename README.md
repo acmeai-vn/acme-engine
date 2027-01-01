@@ -70,7 +70,7 @@
 
 ## Key Features
 
-- **Zero-bloat pure Rust architecture**: Rust 2021 (`rust-version = 1.89`), strictly **0 proc-macro crates** across both default (`memmap2`, `half`) and `--features gpu-vulkan` (`ash` loaded dynamically at runtime). Built-in `std`-only HTTP/1.1 + SSE server, JSON parser, CLI parser, GGUF reader/writer, and BPE tokenizer.
+- **Zero-bloat pure Rust architecture**: Rust 2021 (`rust-version = 1.89`), strictly **0 proc-macro crates** across both default (`memmap2`, `half`) and `--features gpu-vulkan` (`ash` loaded dynamically at runtime). Built-in `std`-only HTTP/1.1 + SSE server, JSON parser, CLI parser, GGUF reader/writer, and GPT-2 BPE + SentencePiece BPE/Unigram tokenizers.
 - **Shared-weight multi-slot CUDA & true GPU batched decode (`B=2..16`)**: `Arc<CudaShared>` shares model weights, `CUcontext`, `CUstream`, `CUmodule`s, `cuBLASLt`, and scratch buffers across `--parallel N` slots via `CudaSession::clone_slot` (zero weight VRAM duplication). `batched_decode_step` / `batched_decode_step_argmax` batch `B=2..16` active decode tokens into one weight read with per-slot `CudaKvCache` attention, `uint4`/`SWAR` small-batch `dp4a` kernels (`Q4_K`/`Q6_K`), and greedy `B×4 B` GPU argmax (`float4` `acme_batch_argmax`) in `scheduler.rs` (`67/67` CUDA kernels, including batched QK-norm/RoPE/KV-append, batched Split-K Flash-Decoding, and fused `mmq_small_q4_k_multi_dp4a` cutting `B=4/8` launches `620/956 → 284` replayed via **batched CUDA Graphs `B=2..9`** (`1 cuGraphLaunch/step`) with **`2-row/warp` `mmq_small`** and thread-local capture).
 - **Native Vulkan 1.3 backend (`56` SPIR-V shaders)**:
   - `coopmat` prefill GEMMs and `dp4a` quantized matvec decode (`Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `Q5_0`, `IQ4_NL`, `F16`).
