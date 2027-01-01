@@ -181,21 +181,26 @@ void main() {
 
     uint c_base = sg_id * 256u;
     uint lane = gl_SubgroupInvocationID;
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> tiles[4] = { acc00, acc01, acc10, acc11 };
-    for (uint t = 0u; t < 4u; t++) {
-        uint tm = bm0 + sg_m + (t >> 1u) * 16u;
-        uint tn = bn0 + sg_n + (t & 1u) * 16u;
-        coopMatStore(tiles[t], smem_c, c_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
-        subgroupBarrier();
-        for (uint e = lane; e < 256u; e += 32u) {
-            uint lm = e >> 4u;
-            uint ln = e & 15u;
-            uint gm = tm + lm;
-            uint gn = tn + ln;
-            if (gm < p.batch && gn < p.out_dim) {
-                y_out[p.y_offset + gm * p.y_stride + p.row_offset + gn] = smem_c[c_base + e];
-            }
-        }
-        subgroupBarrier();
-    }
+    uint m0 = bm0 + sg_m;
+    uint n0 = bn0 + sg_n;
+#define STORE_TILE(ACC, TM, TN) \
+    do { \
+        coopMatStore((ACC), smem_c, c_base, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        subgroupBarrier(); \
+        for (uint e = lane; e < 256u; e += 32u) { \
+            uint lm = e >> 4u; \
+            uint ln = e & 15u; \
+            uint gm = (TM) + lm; \
+            uint gn = (TN) + ln; \
+            if (gm < p.batch && gn < p.out_dim) { \
+                y_out[p.y_offset + gm * p.y_stride + p.row_offset + gn] = smem_c[c_base + e]; \
+            } \
+        } \
+        subgroupBarrier(); \
+    } while (false)
+    STORE_TILE(acc00, m0 + 0u, n0 + 0u);
+    STORE_TILE(acc01, m0 + 0u, n0 + 16u);
+    STORE_TILE(acc10, m0 + 16u, n0 + 0u);
+    STORE_TILE(acc11, m0 + 16u, n0 + 16u);
+#undef STORE_TILE
 }
