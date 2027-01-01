@@ -20,6 +20,8 @@ pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 /// `0` = tự chọn theo `max_connections.clamp(4, 64)`.
 pub const DEFAULT_HTTP_WORKERS: usize = 0;
+pub const DEFAULT_KEEP_ALIVE_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_KEEP_ALIVE_MAX_REQUESTS: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct HttpServerOptions {
@@ -30,6 +32,8 @@ pub struct HttpServerOptions {
     pub write_timeout_ms: u64,
     pub max_connections: usize,
     pub http_workers: usize,
+    pub keep_alive_timeout_ms: u64,
+    pub keep_alive_max_requests: usize,
     pub cors_origin: Option<String>,
 }
 
@@ -39,6 +43,7 @@ pub struct HttpRequest {
     pub path: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub keep_alive: bool,
 }
 
 impl HttpRequest {
@@ -113,15 +118,32 @@ impl HttpResponse {
     }
 
     pub fn write_to<W: Write>(&self, w: &mut W, cors_origin: Option<&str>) -> std::io::Result<()> {
-        let mut buf = Vec::with_capacity(256 + self.body.len());
+        self.write_to_conn(w, cors_origin, None)
+    }
+
+    pub fn write_to_conn<W: Write>(
+        &self,
+        w: &mut W,
+        cors_origin: Option<&str>,
+        keep_alive: Option<(u64, usize)>,
+    ) -> std::io::Result<()> {
+        let mut buf = Vec::with_capacity(320 + self.body.len());
         write!(
             &mut buf,
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
             self.status,
             self.reason,
             self.content_type,
             self.body.len()
         )?;
+        if let Some((timeout_secs, max_remaining)) = keep_alive {
+            write!(
+                &mut buf,
+                "Connection: keep-alive\r\nKeep-Alive: timeout={timeout_secs}, max={max_remaining}\r\n"
+            )?;
+        } else {
+            buf.extend_from_slice(b"Connection: close\r\n");
+        }
         if let Some(sec) = self.retry_after {
             write!(&mut buf, "Retry-After: {sec}\r\n")?;
         }
@@ -136,6 +158,30 @@ impl HttpResponse {
         buf.extend_from_slice(&self.body);
         w.write_all(&buf)?;
         w.flush()
+    }
+}
+
+fn should_keep_alive(version: &str, headers: &[(String, String)]) -> bool {
+    let mut has_close = false;
+    let mut has_keep_alive = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("Connection") {
+            for tok in v.split(',') {
+                let t = tok.trim();
+                if t.eq_ignore_ascii_case("close") {
+                    has_close = true;
+                } else if t.eq_ignore_ascii_case("keep-alive") {
+                    has_keep_alive = true;
+                }
+            }
+        }
+    }
+    if version == "HTTP/1.1" {
+        !has_close
+    } else if version == "HTTP/1.0" {
+        has_keep_alive && !has_close
+    } else {
+        false
     }
 }
 
@@ -187,15 +233,17 @@ enum ReadLineErr {
     Io(String),
 }
 
+pub enum ReadHttpOutcome {
+    Request(HttpRequest),
+    Closed,
+    Error(HttpResponse),
+}
+
 pub fn read_http_request(
     stream: &mut TcpStream,
     max_body_bytes: usize,
     read_timeout_ms: u64,
 ) -> std::result::Result<HttpRequest, HttpResponse> {
-    let deadline = Instant::now() + Duration::from_millis(read_timeout_ms.max(100));
-    let _ = stream.set_nonblocking(false);
-    set_remaining_read_timeout(stream, deadline)?;
-
     let cloned = stream.try_clone().map_err(|e| {
         HttpResponse::error_json(
             500,
@@ -206,12 +254,82 @@ pub fn read_http_request(
         )
     })?;
     let mut reader = BufReader::new(cloned);
+    match read_http_request_from_reader(&mut reader, max_body_bytes, read_timeout_ms, None, None) {
+        ReadHttpOutcome::Request(r) => Ok(r),
+        ReadHttpOutcome::Error(e) => Err(e),
+        ReadHttpOutcome::Closed => Err(HttpResponse::error_json(
+            400,
+            "Bad Request",
+            "invalid_request_error",
+            "empty_request",
+            "empty request",
+        )),
+    }
+}
+
+pub fn read_http_request_from_reader(
+    reader: &mut BufReader<TcpStream>,
+    max_body_bytes: usize,
+    read_timeout_ms: u64,
+    idle_timeout_ms: Option<u64>,
+    shutdown: Option<&AtomicBool>,
+) -> ReadHttpOutcome {
+    let _ = reader.get_ref().set_nonblocking(false);
+
+    if let Some(ka_ms) = idle_timeout_ms {
+        let ka_deadline = Instant::now() + Duration::from_millis(ka_ms);
+        loop {
+            if shutdown.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                return ReadHttpOutcome::Closed;
+            }
+            let now = Instant::now();
+            if now >= ka_deadline {
+                return ReadHttpOutcome::Closed;
+            }
+            let slice = ka_deadline
+                .duration_since(now)
+                .min(Duration::from_millis(100))
+                .max(Duration::from_millis(1));
+            let _ = reader.get_ref().set_read_timeout(Some(slice));
+            match reader.fill_buf() {
+                Ok([]) => return ReadHttpOutcome::Closed,
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return ReadHttpOutcome::Closed,
+            }
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(read_timeout_ms.max(100));
+    if let Err(resp) = set_remaining_read_timeout(reader.get_ref(), deadline) {
+        return ReadHttpOutcome::Error(resp);
+    }
+
+    match parse_http_request_inner(reader, max_body_bytes, deadline) {
+        Ok(req) => ReadHttpOutcome::Request(req),
+        Err(resp) => ReadHttpOutcome::Error(resp),
+    }
+}
+
+fn parse_http_request_inner(
+    reader: &mut BufReader<TcpStream>,
+    max_body_bytes: usize,
+    deadline: Instant,
+) -> std::result::Result<HttpRequest, HttpResponse> {
     let mut line_buf: Vec<u8> = Vec::with_capacity(256);
     let mut total_header_bytes = 0usize;
 
     let n0 =
-        read_bounded_line(&mut reader, &mut line_buf, MAX_HEADER_BYTES, deadline).map_err(|e| {
-            match e {
+        read_bounded_line(reader, &mut line_buf, MAX_HEADER_BYTES, deadline).map_err(
+            |e| match e {
                 ReadLineErr::Timeout => timeout_response(),
                 ReadLineErr::TooLarge => HttpResponse::error_json(
                     400,
@@ -227,8 +345,8 @@ pub fn read_http_request(
                     "read_error",
                     &format!("lỗi đọc request: {msg}"),
                 ),
-            }
-        })?;
+            },
+        )?;
     if n0 == 0 {
         return Err(HttpResponse::error_json(
             400,
@@ -254,7 +372,7 @@ pub fn read_http_request(
         .split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let raw_target = parts.next().unwrap_or("").to_string();
-    let version = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("").to_string();
     let path = raw_target.split('?').next().unwrap_or("").to_string();
 
     if method.is_empty()
@@ -286,8 +404,8 @@ pub fn read_http_request(
                 "tổng kích thước HTTP header vượt 32 KiB",
             ));
         }
-        let n = read_bounded_line(&mut reader, &mut line_buf, remain, deadline).map_err(
-            |e| match e {
+        let n =
+            read_bounded_line(reader, &mut line_buf, remain, deadline).map_err(|e| match e {
                 ReadLineErr::Timeout => timeout_response(),
                 ReadLineErr::TooLarge => HttpResponse::error_json(
                     400,
@@ -303,8 +421,7 @@ pub fn read_http_request(
                     "read_header_error",
                     &format!("lỗi đọc header: {msg}"),
                 ),
-            },
-        )?;
+            })?;
         if n == 0 {
             break;
         }
@@ -416,11 +533,13 @@ pub fn read_http_request(
         }
     }
 
+    let keep_alive = should_keep_alive(&version, &headers);
     Ok(HttpRequest {
         method,
         path,
         headers,
         body,
+        keep_alive,
     })
 }
 
@@ -499,7 +618,7 @@ impl Drop for ConnGuard {
     }
 }
 
-/// Khởi chạy vòng lặp `TcpListener` trên luồng nền với **bounded worker pool** & admission control.
+/// Khởi chạy vòng lặp `TcpListener` trên luồng nền với **bounded worker pool**, admission control & HTTP/1.1 Keep-Alive.
 pub fn spawn_accept_loop<F>(
     opts: HttpServerOptions,
     metrics: Arc<ServerMetrics>,
@@ -507,7 +626,7 @@ pub fn spawn_accept_loop<F>(
     handler: Arc<F>,
 ) -> Result<(SocketAddr, JoinHandle<()>)>
 where
-    F: Fn(HttpRequest, TcpStream) + Send + Sync + 'static,
+    F: Fn(HttpRequest, &mut TcpStream, Option<(u64, usize)>) -> bool + Send + Sync + 'static,
 {
     if opts.max_connections == 0 {
         return Err(AppError::Server("--max-connections phải >= 1".into()));
@@ -538,12 +657,20 @@ where
     let write_timeout = Some(Duration::from_millis(opts.write_timeout_ms.max(100)));
     let max_body_bytes = opts.max_body_bytes;
     let read_timeout_ms = opts.read_timeout_ms;
+    let keep_alive_timeout_ms = opts.keep_alive_timeout_ms;
+    let max_reqs = if keep_alive_timeout_ms == 0 {
+        1
+    } else {
+        opts.keep_alive_max_requests.max(1)
+    };
     let cors_origin = opts.cors_origin;
 
     let mut workers = Vec::with_capacity(worker_count);
     for idx in 0..worker_count {
         let rx_w = Arc::clone(&shared_rx);
         let handler_w = Arc::clone(&handler);
+        let metrics_w = Arc::clone(&metrics);
+        let shutdown_w = Arc::clone(&shutdown);
         let cors_w = cors_origin.clone();
         let w = thread::Builder::new()
             .name(format!("acme-http-worker-{idx}"))
@@ -556,11 +683,56 @@ where
                     break;
                 };
                 let _ = stream.set_write_timeout(write_timeout);
-                match read_http_request(&mut stream, max_body_bytes, read_timeout_ms) {
-                    Ok(req) => handler_w(req, stream),
-                    Err(resp) => {
-                        let _ = resp.write_to(&mut stream, cors_w.as_deref());
-                        finish_error_response(&mut stream);
+                let Ok(read_stream) = stream.try_clone() else {
+                    let resp = HttpResponse::error_json(
+                        500,
+                        "Internal Server Error",
+                        "server_error",
+                        "io_error",
+                        "không clone được TCP stream",
+                    );
+                    let _ = resp.write_to(&mut stream, cors_w.as_deref());
+                    finish_error_response(&mut stream);
+                    continue;
+                };
+                let mut reader = BufReader::new(read_stream);
+                let mut handled = 0usize;
+                while handled < max_reqs {
+                    let idle_opt = (handled > 0).then_some(keep_alive_timeout_ms);
+                    match read_http_request_from_reader(
+                        &mut reader,
+                        max_body_bytes,
+                        read_timeout_ms,
+                        idle_opt,
+                        Some(&shutdown_w),
+                    ) {
+                        ReadHttpOutcome::Closed => break,
+                        ReadHttpOutcome::Error(resp) => {
+                            let _ = resp.write_to(&mut stream, cors_w.as_deref());
+                            finish_error_response(&mut stream);
+                            break;
+                        }
+                        ReadHttpOutcome::Request(req) => {
+                            if handled > 0 {
+                                metrics_w
+                                    .http_keepalive_requests_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            let remaining_after = max_reqs.saturating_sub(handled + 1);
+                            let can_ka = keep_alive_timeout_ms > 0
+                                && remaining_after > 0
+                                && req.keep_alive
+                                && !shutdown_w.load(Ordering::Relaxed);
+                            let ka_hdr = can_ka.then_some((
+                                (keep_alive_timeout_ms / 1000).max(1),
+                                remaining_after,
+                            ));
+                            let keep_open = handler_w(req, &mut stream, ka_hdr);
+                            handled += 1;
+                            if !can_ka || !keep_open {
+                                break;
+                            }
+                        }
                     }
                 }
             })

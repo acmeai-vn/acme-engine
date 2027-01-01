@@ -82,7 +82,7 @@
   - Offline **True-Fisher Two-Constraint ILP** solver ([`tools/ilp_quant/`](tools/ilp_quant/)) + `acme-engine profile-kernels` + `acme-engine quantize --plan plan.json`.
   - **`KVBits`** low-rank KV cache compression (`57.3×` smaller at `r=64`), **`Q8_0` KV cache**, and **`AquaPIC`** awareness.
 - **Production Serving & Structured Output**:
-  - OpenAI-compatible HTTP/1.1 + SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/metrics` Prometheus).
+  - OpenAI-compatible HTTP/1.1 + SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/metrics` Prometheus) with HTTP/1.1 Keep-Alive, per-request inference timeout (`504`), structured NDJSON logs (`--log-json`), and [`tools/soak_serve.py`](tools/soak_serve.py).
   - Continuous batching scheduler, prefix cache, **XGrammar** JSON Schema & GBNF constrained decoding with GPU Top-K fast path.
   - Built-in `parity` (`NumericBridge`-style per-layer cross-backend debugger), `bench`, `ppl`, and `selftest` commands.
 

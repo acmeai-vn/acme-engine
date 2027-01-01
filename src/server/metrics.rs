@@ -68,6 +68,8 @@ pub struct ServerMetrics {
     pub http_connections_active: AtomicU64,
     pub http_connections_max: AtomicU64,
     pub http_connections_rejected_total: AtomicU64,
+    pub http_keepalive_requests_total: AtomicU64,
+    pub requests_timed_out_total: AtomicU64,
     pub slots_total: AtomicU64,
     pub slots_busy: AtomicU64,
     pub prefill_tokens_total: AtomicU64,
@@ -91,6 +93,8 @@ impl Default for ServerMetrics {
             http_connections_active: AtomicU64::new(0),
             http_connections_max: AtomicU64::new(0),
             http_connections_rejected_total: AtomicU64::new(0),
+            http_keepalive_requests_total: AtomicU64::new(0),
+            requests_timed_out_total: AtomicU64::new(0),
             slots_total: AtomicU64::new(0),
             slots_busy: AtomicU64::new(0),
             prefill_tokens_total: AtomicU64::new(0),
@@ -139,6 +143,18 @@ impl ServerMetrics {
             s,
             "acme_http_connections_rejected_total {}",
             g(&self.http_connections_rejected_total)
+        );
+        let _ = writeln!(s, "# TYPE acme_http_keepalive_requests_total counter");
+        let _ = writeln!(
+            s,
+            "acme_http_keepalive_requests_total {}",
+            g(&self.http_keepalive_requests_total)
+        );
+        let _ = writeln!(s, "# TYPE acme_requests_timed_out_total counter");
+        let _ = writeln!(
+            s,
+            "acme_requests_timed_out_total {}",
+            g(&self.requests_timed_out_total)
         );
         let _ = writeln!(s, "# TYPE acme_slots_total gauge");
         let _ = writeln!(s, "acme_slots_total {}", g(&self.slots_total));

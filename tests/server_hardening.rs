@@ -509,6 +509,7 @@ fn speculative_ngram_streams_incrementally_and_honors_cancel() {
             stop_sequences: Vec::new(),
             grammar: RequestGrammar::None,
             cancel_flag: Arc::clone(&cancel),
+            deadline: None,
             event_tx: tx,
         })
         .unwrap();
@@ -527,6 +528,7 @@ fn speculative_ngram_streams_incrementally_and_honors_cancel() {
             cancel.store(true, Ordering::SeqCst);
         }
         StreamEvent::Done { .. } => panic!("received Done before any Delta"),
+        StreamEvent::Timeout => panic!("unexpected timeout"),
         StreamEvent::Error(e) => panic!("unexpected error: {e}"),
     }
 
@@ -535,6 +537,7 @@ fn speculative_ngram_streams_incrementally_and_honors_cancel() {
         match ev {
             StreamEvent::Delta(_) => deltas += 1,
             StreamEvent::Done { .. } => saw_done = true,
+            StreamEvent::Timeout => saw_error = Some("timeout".into()),
             StreamEvent::Error(e) => saw_error = Some(e),
         }
     }
@@ -613,6 +616,7 @@ fn speculative_ngram_interleaves_concurrent_slots_without_blocking() {
                 stop_sequences: Vec::new(),
                 grammar: RequestGrammar::None,
                 cancel_flag: Arc::new(AtomicBool::new(false)),
+                deadline: None,
                 event_tx: tx,
             })
             .unwrap();
@@ -639,6 +643,7 @@ fn speculative_ngram_interleaves_concurrent_slots_without_blocking() {
                         tl.lock().unwrap().push((tag, true));
                         break;
                     }
+                    StreamEvent::Timeout => panic!("slot {tag} unexpected timeout"),
                     StreamEvent::Error(e) => panic!("slot {tag} error: {e}"),
                 }
             }
@@ -686,5 +691,270 @@ fn speculative_ngram_interleaves_concurrent_slots_without_blocking() {
     );
 
     sched.shutdown();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+fn read_single_http_response<R: std::io::BufRead>(reader: &mut R) -> (u16, String, String) {
+    let mut head = String::new();
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .expect("read response header line");
+        if n == 0 {
+            break;
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.trim_end().split_once(':') {
+            if k.eq_ignore_ascii_case("Content-Length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+        head.push_str(&line);
+    }
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body).expect("read response body");
+    }
+    (status, head, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[test]
+fn http_keep_alive_reuses_connection_and_respects_max_requests() {
+    use std::io::BufReader;
+
+    let tmp = temp_gguf("keepalive");
+    let mut cfg = ServerConfig::with_defaults(tmp.clone(), "selftest-ka".into());
+    cfg.port = 0;
+    cfg.parallel = 1;
+    cfg.total_ctx = 512;
+    cfg.enable_metrics = true;
+    cfg.keep_alive_timeout_ms = 2_000;
+    cfg.keep_alive_max_requests = 3;
+    cfg.session_opts = SessionOptions {
+        device: DeviceMode::Cpu,
+        ..Default::default()
+    };
+    let mut srv = start_server(cfg).unwrap();
+    let addr = srv.addr;
+
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+    for i in 0..3 {
+        let req = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let (st, hdr, body) = read_single_http_response(&mut reader);
+        assert_eq!(st, 200, "req {i} body={body}");
+        let hdr_low = hdr.to_ascii_lowercase();
+        if i < 2 {
+            assert!(
+                hdr_low.contains("connection: keep-alive"),
+                "req {i} expected keep-alive header: {hdr}"
+            );
+            assert!(
+                hdr_low.contains(&format!("max={}", 2 - i)),
+                "req {i} expected max={}: {hdr}",
+                2 - i
+            );
+        } else {
+            assert!(
+                hdr_low.contains("connection: close"),
+                "final req expected connection: close: {hdr}"
+            );
+        }
+    }
+
+    // Sau request thứ 3, server phải đóng socket sạch (EOF).
+    let mut eof_buf = [0u8; 8];
+    let n = reader.read(&mut eof_buf).unwrap_or(0);
+    assert_eq!(n, 0, "expected server to close socket after max_requests=3");
+
+    let (_, _, metrics) = http_send_raw(
+        addr,
+        format!("GET /metrics HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+    );
+    assert!(
+        metrics.contains("acme_http_keepalive_requests_total 2"),
+        "expected 2 reused keep-alive requests:\n{metrics}"
+    );
+
+    let stop_t0 = Instant::now();
+    srv.stop();
+    assert!(
+        stop_t0.elapsed() < Duration::from_secs(2),
+        "server stop took too long"
+    );
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn inference_request_timeout_returns_504_and_frees_slot() {
+    use std::sync::atomic::Ordering;
+
+    let tmp = temp_sized_gguf("reqtimeout");
+    let mut cfg = ServerConfig::with_defaults(tmp.clone(), "selftest-timeout".into());
+    cfg.port = 0;
+    cfg.parallel = 1;
+    cfg.total_ctx = 512;
+    cfg.enable_metrics = true;
+    cfg.request_timeout_ms = 25;
+    cfg.session_opts = SessionOptions {
+        device: DeviceMode::Cpu,
+        threads: Some(1),
+        kernel: KernelKind::Scalar,
+        ..Default::default()
+    };
+    let mut srv = start_server(cfg).unwrap();
+    let addr = srv.addr;
+
+    let payload = JsonValue::object([
+        (
+            "prompt",
+            JsonValue::String("hello world timeout test".into()),
+        ),
+        ("max_tokens", JsonValue::Number(256.0)),
+        ("temperature", JsonValue::Number(0.0)),
+    ])
+    .to_json_string();
+    let req = format!(
+        "POST /v1/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let (st, _, body) = http_send_raw(addr, req.as_bytes());
+    assert_eq!(st, 504, "expected 504 Gateway Timeout, body={body}");
+    assert!(
+        body.contains("inference_timeout"),
+        "expected inference_timeout error code, body={body}"
+    );
+
+    let idle_deadline = Instant::now() + Duration::from_millis(500);
+    while srv.metrics.slots_busy.load(Ordering::Relaxed) != 0 && Instant::now() < idle_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        srv.metrics.slots_busy.load(Ordering::Relaxed),
+        0,
+        "timed-out request must release its slot"
+    );
+    assert!(
+        srv.metrics.requests_timed_out_total.load(Ordering::Relaxed) >= 1,
+        "expected requests_timed_out_total >= 1"
+    );
+
+    let (_, _, metrics) = http_send_raw(
+        addr,
+        format!("GET /metrics HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+    );
+    assert!(
+        metrics.contains("acme_requests_timed_out_total 1"),
+        "expected acme_requests_timed_out_total 1:\n{metrics}"
+    );
+
+    srv.stop();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn structured_json_logging_emits_valid_ndjson_records() {
+    use std::sync::{Arc, Mutex};
+
+    let tmp = temp_gguf("logjson");
+    let sink = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut cfg = ServerConfig::with_defaults(tmp.clone(), "selftest-log".into());
+    cfg.port = 0;
+    cfg.parallel = 1;
+    cfg.total_ctx = 512;
+    cfg.log_json = true;
+    cfg.log_sink = Some(Arc::clone(&sink));
+    cfg.session_opts = SessionOptions {
+        device: DeviceMode::Cpu,
+        ..Default::default()
+    };
+    let mut srv = start_server(cfg).unwrap();
+    let addr = srv.addr;
+
+    let (st, _, _) = http_send_raw(
+        addr,
+        format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(st, 200);
+
+    let payload = JsonValue::object([
+        ("prompt", JsonValue::String("hi".into())),
+        ("max_tokens", JsonValue::Number(4.0)),
+        ("temperature", JsonValue::Number(0.0)),
+    ])
+    .to_json_string();
+    let req = format!(
+        "POST /v1/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let (st2, _, body2) = http_send_raw(addr, req.as_bytes());
+    assert_eq!(st2, 200, "body={body2}");
+
+    srv.stop();
+
+    let lines = sink.lock().unwrap();
+    assert!(
+        lines.len() >= 3,
+        "expected server_start + 2 http_request logs, got {}",
+        lines.len()
+    );
+    let parsed: Vec<JsonValue> = lines
+        .iter()
+        .map(|l| parse_json(l).unwrap_or_else(|e| panic!("invalid JSON log line `{l}`: {e}")))
+        .collect();
+    assert_eq!(parsed[0].get_str("event"), Some("server_start"));
+    assert_eq!(parsed[0].get_str("model"), Some("selftest-log"));
+
+    let health_log = parsed
+        .iter()
+        .find(|v| {
+            v.get_str("event") == Some("http_request") && v.get_str("path") == Some("/health")
+        })
+        .expect("missing /health log");
+    assert_eq!(health_log.get_str("level"), Some("info"));
+    assert_eq!(health_log.get_str("method"), Some("GET"));
+    assert_eq!(
+        health_log.get("status").and_then(JsonValue::as_f64),
+        Some(200.0)
+    );
+
+    let cmpl_log = parsed
+        .iter()
+        .find(|v| {
+            v.get_str("event") == Some("http_request")
+                && v.get_str("path") == Some("/v1/completions")
+        })
+        .expect("missing /v1/completions log");
+    assert!(cmpl_log
+        .get_str("request_id")
+        .is_some_and(|s| s.starts_with("cmpl-")));
+    assert_eq!(cmpl_log.get_str("finish_reason"), Some("length"));
+    assert_eq!(
+        cmpl_log
+            .get("completion_tokens")
+            .and_then(JsonValue::as_f64),
+        Some(4.0)
+    );
+    assert!(cmpl_log
+        .get("duration_ms")
+        .and_then(JsonValue::as_f64)
+        .is_some());
+
     let _ = std::fs::remove_file(&tmp);
 }

@@ -138,6 +138,7 @@ fn scheduler_runs_4_concurrent_slots_reuses_prefix_and_handles_cancel() {
                 stop_sequences: Vec::new(),
                 grammar: RequestGrammar::None,
                 cancel_flag: Arc::new(AtomicBool::new(false)),
+                deadline: None,
                 event_tx: tx,
             })
             .unwrap();
@@ -156,6 +157,7 @@ fn scheduler_runs_4_concurrent_slots_reuses_prefix_and_handles_cancel() {
                     got_done = true;
                     break;
                 }
+                StreamEvent::Timeout => panic!("unexpected scheduler timeout"),
                 StreamEvent::Error(e) => panic!("scheduler error: {e}"),
             }
         }
@@ -174,6 +176,7 @@ fn scheduler_runs_4_concurrent_slots_reuses_prefix_and_handles_cancel() {
             stop_sequences: Vec::new(),
             grammar: RequestGrammar::None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            deadline: None,
             event_tx: tx_p,
         })
         .unwrap();
@@ -214,6 +217,7 @@ fn scheduler_runs_4_concurrent_slots_reuses_prefix_and_handles_cancel() {
             stop_sequences: Vec::new(),
             grammar: RequestGrammar::None,
             cancel_flag: Arc::clone(&cancel),
+            deadline: None,
             event_tx: tx_c,
         })
         .unwrap();
@@ -279,6 +283,7 @@ fn continuous_batching_throughput_on_parta_78m_if_present() {
             stop_sequences: Vec::new(),
             grammar: RequestGrammar::None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            deadline: None,
             event_tx: tx1,
         })
         .unwrap();
@@ -331,6 +336,7 @@ fn continuous_batching_throughput_on_parta_78m_if_present() {
                 stop_sequences: Vec::new(),
                 grammar: RequestGrammar::None,
                 cancel_flag: Arc::new(AtomicBool::new(false)),
+                deadline: None,
                 event_tx: tx,
             })
             .unwrap();
@@ -347,6 +353,7 @@ fn continuous_batching_throughput_on_parta_78m_if_present() {
                     toks_4 += completion_tokens;
                     break;
                 }
+                StreamEvent::Timeout => panic!("sched4 unexpected timeout"),
                 StreamEvent::Error(e) => panic!("sched4 error: {e}"),
             }
         }
@@ -376,6 +383,7 @@ fn continuous_batching_throughput_on_parta_78m_if_present() {
                 stop_sequences: Vec::new(),
                 grammar: RequestGrammar::None,
                 cancel_flag: Arc::new(AtomicBool::new(false)),
+                deadline: None,
                 event_tx: tx,
             })
             .unwrap();
@@ -394,6 +402,7 @@ fn continuous_batching_throughput_on_parta_78m_if_present() {
                     let ttft = ttft_ms.unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1e3);
                     return (ttft, prompt_tokens, prefilled_tokens);
                 }
+                StreamEvent::Timeout => panic!("prefix turn unexpected timeout"),
                 StreamEvent::Error(e) => panic!("prefix turn error: {e}"),
             }
         }

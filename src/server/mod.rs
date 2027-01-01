@@ -2,6 +2,7 @@
 
 pub mod guardrail;
 pub mod http;
+pub mod log;
 pub mod metrics;
 pub mod routes;
 pub mod scheduler;

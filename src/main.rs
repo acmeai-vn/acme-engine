@@ -26,9 +26,11 @@ use acme_engine::ops::{KernelKind, RopeLayout, DEFAULT_PREFILL_BATCH, MAX_PREFIL
 use acme_engine::profile_kernels::{profile_kernels, ProfileKernelsConfig};
 use acme_engine::quantize::{quantize_gguf, EmbedType, QuantType, QuantizeOptions};
 use acme_engine::server::http::{
-    DEFAULT_HOST, DEFAULT_HTTP_WORKERS, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_CONNECTIONS,
-    DEFAULT_PORT, DEFAULT_READ_TIMEOUT_MS, DEFAULT_WRITE_TIMEOUT_MS,
+    DEFAULT_HOST, DEFAULT_HTTP_WORKERS, DEFAULT_KEEP_ALIVE_MAX_REQUESTS,
+    DEFAULT_KEEP_ALIVE_TIMEOUT_MS, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_CONNECTIONS, DEFAULT_PORT,
+    DEFAULT_READ_TIMEOUT_MS, DEFAULT_WRITE_TIMEOUT_MS,
 };
+use acme_engine::server::routes::DEFAULT_REQUEST_TIMEOUT_MS;
 use acme_engine::server::scheduler::{
     DEFAULT_MAX_QUEUE, DEFAULT_PARALLEL_SLOTS, DEFAULT_PREFILL_CHUNK, DEFAULT_SERVER_CTX,
 };
@@ -142,6 +144,10 @@ TUỲ CHỌN:
     --write-timeout-ms <n>   timeout ghi socket/SSE serve (mặc định 30000 ms)
     --max-connections <n>    giới hạn kết nối HTTP đồng thời (mặc định 64; vượt trả 503)
     --http-workers <n>       số luồng worker HTTP cố định (mặc định 0 = auto 4..=64)
+    --keep-alive-timeout-ms <n>  thời gian giữ kết nối HTTP/1.1 Keep-Alive (mặc định 5000 ms; 0 = tắt)
+    --keep-alive-max-requests <n>  số request tối đa mỗi kết nối Keep-Alive (mặc định 100)
+    --request-timeout-ms <n> giới hạn thời gian suy luận mỗi request (mặc định 0 = không giới hạn; quá hạn trả 504)
+    --log-json               xuất log sự kiện NDJSON có cấu trúc ra stderr
     --api-key <secret>       bật xác thực Authorization: Bearer trên /v1/*
     --cors-origin <orig>     header Access-Control-Allow-Origin cho CORS
     --metrics                mở endpoint GET /metrics (Prometheus)
@@ -270,6 +276,10 @@ struct Options {
     write_timeout_ms: u64,
     max_connections: usize,
     http_workers: usize,
+    keep_alive_timeout_ms: u64,
+    keep_alive_max_requests: usize,
+    request_timeout_ms: u64,
+    log_json: bool,
     api_key: Option<String>,
     cors_origin: Option<String>,
     metrics: bool,
@@ -352,6 +362,10 @@ impl Default for Options {
             write_timeout_ms: DEFAULT_WRITE_TIMEOUT_MS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             http_workers: DEFAULT_HTTP_WORKERS,
+            keep_alive_timeout_ms: DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
+            keep_alive_max_requests: DEFAULT_KEEP_ALIVE_MAX_REQUESTS,
+            request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
+            log_json: false,
             api_key: None,
             cors_origin: None,
             metrics: false,
@@ -727,6 +741,27 @@ impl Options {
                 "--http-workers" => {
                     let v = take_val(&mut i)?;
                     out.http_workers = parse_usize(flag, &v)?;
+                }
+                "--keep-alive-timeout-ms" => {
+                    let v = take_val(&mut i)?;
+                    out.keep_alive_timeout_ms = parse_u64(flag, &v)?;
+                }
+                "--keep-alive-max-requests" => {
+                    let v = take_val(&mut i)?;
+                    let n = parse_usize(flag, &v)?;
+                    if n == 0 {
+                        return Err(AppError::Cli("--keep-alive-max-requests phải >= 1".into()));
+                    }
+                    out.keep_alive_max_requests = n;
+                }
+                "--request-timeout-ms" => {
+                    let v = take_val(&mut i)?;
+                    out.request_timeout_ms = parse_u64(flag, &v)?;
+                }
+                "--log-json" => {
+                    require_no_inline(flag, inline_val)?;
+                    out.log_json = true;
+                    i += 1;
                 }
                 "--api-key" => out.api_key = Some(take_val(&mut i)?),
                 "--cors-origin" => out.cors_origin = Some(take_val(&mut i)?),
@@ -2067,6 +2102,10 @@ fn cmd_serve(opts: &Options) -> Result<ExitCode> {
     cfg.write_timeout_ms = opts.write_timeout_ms;
     cfg.max_connections = opts.max_connections;
     cfg.http_workers = opts.http_workers;
+    cfg.keep_alive_timeout_ms = opts.keep_alive_timeout_ms;
+    cfg.keep_alive_max_requests = opts.keep_alive_max_requests;
+    cfg.request_timeout_ms = opts.request_timeout_ms;
+    cfg.log_json = opts.log_json;
     cfg.api_key = opts.api_key.clone();
     cfg.cors_origin = opts.cors_origin.clone();
     cfg.enable_metrics = opts.metrics;
@@ -2075,15 +2114,18 @@ fn cmd_serve(opts: &Options) -> Result<ExitCode> {
     cfg.default_max_tokens = opts.max_new_tokens;
     cfg.session_opts = opts.session_options();
 
+    let log_json = opts.log_json;
     let server = start_server(cfg)?;
-    eprintln!(
-        "engine serve v{VERSION}: đang lắng nghe tại http://{} [model={}, backend={}, slots={}, slot_ctx={}]",
-        server.addr,
-        server.summary.model_name,
-        server.summary.device_label,
-        server.summary.parallel,
-        server.summary.slot_ctx
-    );
+    if !log_json {
+        eprintln!(
+            "engine serve v{VERSION}: đang lắng nghe tại http://{} [model={}, backend={}, slots={}, slot_ctx={}]",
+            server.addr,
+            server.summary.model_name,
+            server.summary.device_label,
+            server.summary.parallel,
+            server.summary.slot_ctx
+        );
+    }
     loop {
         std::thread::sleep(Duration::from_secs(60));
     }
@@ -2807,6 +2849,13 @@ mod tests {
             "32".into(),
             "--http-workers".into(),
             "8".into(),
+            "--keep-alive-timeout-ms".into(),
+            "2500".into(),
+            "--keep-alive-max-requests".into(),
+            "50".into(),
+            "--request-timeout-ms".into(),
+            "12000".into(),
+            "--log-json".into(),
             "--api-key".into(),
             "secret-k".into(),
             "--cors-origin".into(),
@@ -2833,6 +2882,11 @@ mod tests {
         assert_eq!(opts.write_timeout_ms, 15000);
         assert_eq!(opts.max_connections, 32);
         assert_eq!(opts.http_workers, 8);
+        assert_eq!(opts.keep_alive_timeout_ms, 2500);
+        assert_eq!(opts.keep_alive_max_requests, 50);
+        assert_eq!(opts.request_timeout_ms, 12000);
+        assert!(opts.log_json);
+        assert!(Options::parse(&["--keep-alive-max-requests".into(), "0".into()]).is_err());
         assert_eq!(opts.api_key.as_deref(), Some("secret-k"));
         assert!(Options::parse(&["--max-connections".into(), "0".into()]).is_err());
         assert!(Options::parse(&["--write-timeout-ms".into(), "50".into()]).is_err());

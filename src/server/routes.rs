@@ -4,8 +4,9 @@
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::error::Result;
 use crate::grammar::{compile_json_schema, parse_gbnf};
@@ -15,9 +16,11 @@ use crate::sampler::SamplerConfig;
 use crate::server::guardrail::Guardrail;
 use crate::server::http::{
     constant_time_eq, spawn_accept_loop, unix_timestamp_secs, HttpRequest, HttpResponse,
-    HttpServerOptions, DEFAULT_HOST, DEFAULT_HTTP_WORKERS, DEFAULT_MAX_BODY_BYTES,
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_PORT, DEFAULT_READ_TIMEOUT_MS, DEFAULT_WRITE_TIMEOUT_MS,
+    HttpServerOptions, DEFAULT_HOST, DEFAULT_HTTP_WORKERS, DEFAULT_KEEP_ALIVE_MAX_REQUESTS,
+    DEFAULT_KEEP_ALIVE_TIMEOUT_MS, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_CONNECTIONS, DEFAULT_PORT,
+    DEFAULT_READ_TIMEOUT_MS, DEFAULT_WRITE_TIMEOUT_MS,
 };
+use crate::server::log::{RequestLog, ServerLogger};
 use crate::server::metrics::ServerMetrics;
 use crate::server::scheduler::{
     GenerationRequest, ModelSummary, RequestGrammar, SchedulerConfig, SchedulerHandle, StreamEvent,
@@ -32,6 +35,8 @@ use crate::speculative::SpeculativeConfig;
 use crate::tokenizer::{render, Message, RenderOptions, Template};
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+/// `0` = không giới hạn thời gian suy luận mỗi request.
+pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 0;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -52,6 +57,11 @@ pub struct ServerConfig {
     pub write_timeout_ms: u64,
     pub max_connections: usize,
     pub http_workers: usize,
+    pub keep_alive_timeout_ms: u64,
+    pub keep_alive_max_requests: usize,
+    pub request_timeout_ms: u64,
+    pub log_json: bool,
+    pub log_sink: Option<Arc<Mutex<Vec<String>>>>,
     pub api_key: Option<String>,
     pub cors_origin: Option<String>,
     pub enable_metrics: bool,
@@ -81,6 +91,11 @@ impl ServerConfig {
             write_timeout_ms: DEFAULT_WRITE_TIMEOUT_MS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             http_workers: DEFAULT_HTTP_WORKERS,
+            keep_alive_timeout_ms: DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
+            keep_alive_max_requests: DEFAULT_KEEP_ALIVE_MAX_REQUESTS,
+            request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
+            log_json: false,
+            log_sink: None,
             api_key: None,
             cors_origin: None,
             enable_metrics: false,
@@ -125,6 +140,57 @@ struct SharedRouter {
     guardrail: Guardrail,
     template: Template,
     default_max_tokens: Option<usize>,
+    request_timeout_ms: u64,
+    logger: ServerLogger,
+}
+
+struct DispatchOutcome {
+    status: u16,
+    keep_open: bool,
+    stream: bool,
+    prompt_tokens: Option<usize>,
+    completion_tokens: Option<usize>,
+    finish_reason: Option<&'static str>,
+    error_code: Option<&'static str>,
+}
+
+impl DispatchOutcome {
+    fn simple(status: u16, keep_open: bool, error_code: Option<&'static str>) -> Self {
+        Self {
+            status,
+            keep_open,
+            stream: false,
+            prompt_tokens: None,
+            completion_tokens: None,
+            finish_reason: None,
+            error_code,
+        }
+    }
+}
+
+enum RecvErr {
+    Timeout,
+    Disconnected,
+}
+
+fn recv_event_with_deadline(
+    ev_rx: &mpsc::Receiver<StreamEvent>,
+    deadline: Option<Instant>,
+) -> std::result::Result<StreamEvent, RecvErr> {
+    match deadline {
+        None => ev_rx.recv().map_err(|_| RecvErr::Disconnected),
+        Some(dl) => {
+            let now = Instant::now();
+            if now >= dl {
+                return Err(RecvErr::Timeout);
+            }
+            match ev_rx.recv_timeout(dl.duration_since(now)) {
+                Ok(ev) => Ok(ev),
+                Err(mpsc::RecvTimeoutError::Timeout) => Err(RecvErr::Timeout),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(RecvErr::Disconnected),
+            }
+        }
+    }
 }
 
 /// Khởi động server nền (non-blocking) trên `host:port` (hỗ trợ `:0` cho test).
@@ -151,6 +217,8 @@ pub fn start_server(cfg: ServerConfig) -> Result<RunningServer> {
     let metrics = Arc::clone(&sched.metrics);
     let shutdown = Arc::new(AtomicBool::new(false));
     let cors_clone = cfg.cors_origin.clone();
+    let logger = ServerLogger::new(cfg.log_json, cfg.log_sink);
+    let start_logger = logger.clone();
 
     let router = Arc::new(SharedRouter {
         sched: sched.clone(),
@@ -160,6 +228,8 @@ pub fn start_server(cfg: ServerConfig) -> Result<RunningServer> {
         guardrail,
         template: cfg.template,
         default_max_tokens: cfg.default_max_tokens,
+        request_timeout_ms: cfg.request_timeout_ms,
+        logger,
     });
 
     let (addr, accept_handle) = spawn_accept_loop(
@@ -171,12 +241,23 @@ pub fn start_server(cfg: ServerConfig) -> Result<RunningServer> {
             write_timeout_ms: cfg.write_timeout_ms,
             max_connections: cfg.max_connections,
             http_workers: cfg.http_workers,
+            keep_alive_timeout_ms: cfg.keep_alive_timeout_ms,
+            keep_alive_max_requests: cfg.keep_alive_max_requests,
             cors_origin: cors_clone,
         },
         Arc::clone(&metrics),
         Arc::clone(&shutdown),
-        Arc::new(move |req, stream| dispatch_request(&router, req, stream)),
+        Arc::new(move |req, stream: &mut TcpStream, ka_hdr| {
+            dispatch_request(&router, req, stream, ka_hdr)
+        }),
     )?;
+
+    start_logger.log_server_start(
+        addr,
+        &summary,
+        cfg.keep_alive_timeout_ms,
+        cfg.request_timeout_ms,
+    );
 
     Ok(RunningServer {
         addr,
@@ -188,119 +269,157 @@ pub fn start_server(cfg: ServerConfig) -> Result<RunningServer> {
     })
 }
 
-fn dispatch_request(router: &SharedRouter, req: HttpRequest, mut stream: TcpStream) {
+fn dispatch_request(
+    router: &SharedRouter,
+    req: HttpRequest,
+    stream: &mut TcpStream,
+    ka_hdr: Option<(u64, usize)>,
+) -> bool {
+    let t0 = Instant::now();
     let cors = router.cors_origin.as_deref();
+    let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut request_id = format!("req-{seq}");
 
-    if req.method == "OPTIONS" {
+    let outcome = if req.method == "OPTIONS" {
         let resp = HttpResponse::text(204, "No Content", "text/plain", String::new());
-        let _ = resp.write_to(&mut stream, cors);
-        return;
-    }
-
-    // Kiểm tra Bearer token trên mọi route /v1/*
-    if req.path.starts_with("/v1/") {
-        if let Some(ref secret) = router.api_key {
+        let ok = resp.write_to_conn(stream, cors, ka_hdr).is_ok();
+        DispatchOutcome::simple(204, ka_hdr.is_some() && ok, None)
+    } else if req.path.starts_with("/v1/")
+        && router.api_key.as_ref().is_some_and(|secret| {
             let expected = format!("Bearer {secret}");
-            let ok = req
-                .header("Authorization")
-                .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()));
-            if !ok {
-                let resp = HttpResponse::error_json(
-                    401,
-                    "Unauthorized",
-                    "authentication_error",
-                    "invalid_api_key",
-                    "API key không hợp lệ hoặc bị thiếu",
-                );
-                let _ = resp.write_to(&mut stream, cors);
-                return;
+            !req.header("Authorization")
+                .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()))
+        })
+    {
+        let resp = HttpResponse::error_json(
+            401,
+            "Unauthorized",
+            "authentication_error",
+            "invalid_api_key",
+            "API key không hợp lệ hoặc bị thiếu",
+        );
+        let ok = resp.write_to_conn(stream, cors, ka_hdr).is_ok();
+        DispatchOutcome::simple(401, ka_hdr.is_some() && ok, Some("invalid_api_key"))
+    } else {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/health") => {
+                let m = &router.sched.metrics;
+                let body = JsonValue::object([
+                    ("status", JsonValue::String("ok".into())),
+                    (
+                        "model",
+                        JsonValue::String(router.sched.summary.model_name.clone()),
+                    ),
+                    (
+                        "device",
+                        JsonValue::String(router.sched.summary.device_label.clone()),
+                    ),
+                    (
+                        "slots_total",
+                        JsonValue::Number(m.slots_total.load(Ordering::Relaxed) as f64),
+                    ),
+                    (
+                        "slots_busy",
+                        JsonValue::Number(m.slots_busy.load(Ordering::Relaxed) as f64),
+                    ),
+                    (
+                        "queue_depth",
+                        JsonValue::Number(m.queue_depth.load(Ordering::Relaxed) as f64),
+                    ),
+                    (
+                        "connections_active",
+                        JsonValue::Number(m.http_connections_active.load(Ordering::Relaxed) as f64),
+                    ),
+                    (
+                        "connections_max",
+                        JsonValue::Number(m.http_connections_max.load(Ordering::Relaxed) as f64),
+                    ),
+                ]);
+                let ok = HttpResponse::json(200, "OK", &body)
+                    .write_to_conn(stream, cors, ka_hdr)
+                    .is_ok();
+                DispatchOutcome::simple(200, ka_hdr.is_some() && ok, None)
             }
-        }
-    }
-
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/health") => {
-            let m = &router.sched.metrics;
-            let body = JsonValue::object([
-                ("status", JsonValue::String("ok".into())),
-                (
-                    "model",
-                    JsonValue::String(router.sched.summary.model_name.clone()),
-                ),
-                (
-                    "device",
-                    JsonValue::String(router.sched.summary.device_label.clone()),
-                ),
-                (
-                    "slots_total",
-                    JsonValue::Number(m.slots_total.load(Ordering::Relaxed) as f64),
-                ),
-                (
-                    "slots_busy",
-                    JsonValue::Number(m.slots_busy.load(Ordering::Relaxed) as f64),
-                ),
-                (
-                    "queue_depth",
-                    JsonValue::Number(m.queue_depth.load(Ordering::Relaxed) as f64),
-                ),
-                (
-                    "connections_active",
-                    JsonValue::Number(m.http_connections_active.load(Ordering::Relaxed) as f64),
-                ),
-                (
-                    "connections_max",
-                    JsonValue::Number(m.http_connections_max.load(Ordering::Relaxed) as f64),
-                ),
-            ]);
-            let _ = HttpResponse::json(200, "OK", &body).write_to(&mut stream, cors);
-        }
-        ("GET", "/v1/models") => {
-            let body = JsonValue::object([
-                ("object", JsonValue::String("list".into())),
-                (
-                    "data",
-                    JsonValue::Array(vec![JsonValue::object([
-                        (
-                            "id",
-                            JsonValue::String(router.sched.summary.model_name.clone()),
-                        ),
-                        ("object", JsonValue::String("model".into())),
-                        ("owned_by", JsonValue::String("acme-engine".into())),
-                    ])]),
-                ),
-            ]);
-            let _ = HttpResponse::json(200, "OK", &body).write_to(&mut stream, cors);
-        }
-        ("GET", "/metrics") => {
-            if !router.enable_metrics {
+            ("GET", "/v1/models") => {
+                let body = JsonValue::object([
+                    ("object", JsonValue::String("list".into())),
+                    (
+                        "data",
+                        JsonValue::Array(vec![JsonValue::object([
+                            (
+                                "id",
+                                JsonValue::String(router.sched.summary.model_name.clone()),
+                            ),
+                            ("object", JsonValue::String("model".into())),
+                            ("owned_by", JsonValue::String("acme-engine".into())),
+                        ])]),
+                    ),
+                ]);
+                let ok = HttpResponse::json(200, "OK", &body)
+                    .write_to_conn(stream, cors, ka_hdr)
+                    .is_ok();
+                DispatchOutcome::simple(200, ka_hdr.is_some() && ok, None)
+            }
+            ("GET", "/metrics") => {
+                if !router.enable_metrics {
+                    let resp = HttpResponse::error_json(
+                        404,
+                        "Not Found",
+                        "invalid_request_error",
+                        "not_found",
+                        "endpoint /metrics đang tắt (bật bằng --metrics)",
+                    );
+                    let ok = resp.write_to_conn(stream, cors, ka_hdr).is_ok();
+                    DispatchOutcome::simple(404, ka_hdr.is_some() && ok, Some("not_found"))
+                } else {
+                    let txt = router.sched.metrics.render_prometheus();
+                    let ok = HttpResponse::text(
+                        200,
+                        "OK",
+                        "text/plain; version=0.0.4; charset=utf-8",
+                        txt,
+                    )
+                    .write_to_conn(stream, cors, ka_hdr)
+                    .is_ok();
+                    DispatchOutcome::simple(200, ka_hdr.is_some() && ok, None)
+                }
+            }
+            ("POST", "/v1/chat/completions") => {
+                request_id = format!("chatcmpl-{seq}");
+                handle_chat_completions(router, &req, stream, ka_hdr, &request_id)
+            }
+            ("POST", "/v1/completions") => {
+                request_id = format!("cmpl-{seq}");
+                handle_completions(router, &req, stream, ka_hdr, &request_id)
+            }
+            _ => {
                 let resp = HttpResponse::error_json(
                     404,
                     "Not Found",
                     "invalid_request_error",
                     "not_found",
-                    "endpoint /metrics đang tắt (bật bằng --metrics)",
+                    &format!("endpoint không tồn tại: {} {}", req.method, req.path),
                 );
-                let _ = resp.write_to(&mut stream, cors);
-            } else {
-                let txt = router.sched.metrics.render_prometheus();
-                let _ =
-                    HttpResponse::text(200, "OK", "text/plain; version=0.0.4; charset=utf-8", txt)
-                        .write_to(&mut stream, cors);
+                let ok = resp.write_to_conn(stream, cors, ka_hdr).is_ok();
+                DispatchOutcome::simple(404, ka_hdr.is_some() && ok, Some("not_found"))
             }
         }
-        ("POST", "/v1/chat/completions") => handle_chat_completions(router, &req, stream),
-        ("POST", "/v1/completions") => handle_completions(router, &req, stream),
-        _ => {
-            let resp = HttpResponse::error_json(
-                404,
-                "Not Found",
-                "invalid_request_error",
-                "not_found",
-                &format!("endpoint không tồn tại: {} {}", req.method, req.path),
-            );
-            let _ = resp.write_to(&mut stream, cors);
-        }
-    }
+    };
+
+    router.logger.log_http_request(&RequestLog {
+        request_id: &request_id,
+        method: &req.method,
+        path: &req.path,
+        status: outcome.status,
+        stream: outcome.stream,
+        keep_alive: outcome.keep_open,
+        duration_ms: t0.elapsed().as_millis() as u64,
+        prompt_tokens: outcome.prompt_tokens,
+        completion_tokens: outcome.completion_tokens,
+        finish_reason: outcome.finish_reason,
+        error_code: outcome.error_code,
+    });
+    outcome.keep_open
 }
 
 fn parse_body_json(req: &HttpRequest) -> std::result::Result<JsonValue, HttpResponse> {
@@ -482,7 +601,13 @@ fn parse_response_format(body: &JsonValue) -> std::result::Result<RequestGrammar
     }
 }
 
-fn handle_chat_completions(router: &SharedRouter, req: &HttpRequest, mut stream_io: TcpStream) {
+fn handle_chat_completions(
+    router: &SharedRouter,
+    req: &HttpRequest,
+    stream_io: &mut TcpStream,
+    ka_hdr: Option<(u64, usize)>,
+    cmpl_id: &str,
+) -> DispatchOutcome {
     let cors = router.cors_origin.as_deref();
     let bad = |code: &str, msg: String| {
         HttpResponse::error_json(400, "Bad Request", "invalid_request_error", code, &msg)
@@ -491,24 +616,27 @@ fn handle_chat_completions(router: &SharedRouter, req: &HttpRequest, mut stream_
     let body = match parse_body_json(req) {
         Ok(b) => b,
         Err(resp) => {
-            let _ = resp.write_to(&mut stream_io, cors);
-            return;
+            let st = resp.status;
+            let ok = resp.write_to_conn(stream_io, cors, ka_hdr).is_ok();
+            return DispatchOutcome::simple(st, ka_hdr.is_some() && ok, Some("invalid_request"));
         }
     };
     if let Err(resp) = check_model_field(&body, &router.sched.summary.model_name) {
-        let _ = resp.write_to(&mut stream_io, cors);
-        return;
+        let st = resp.status;
+        let ok = resp.write_to_conn(stream_io, cors, ka_hdr).is_ok();
+        return DispatchOutcome::simple(st, ka_hdr.is_some() && ok, Some("model_not_found"));
     }
 
     let raw_msgs = match body.get("messages").and_then(JsonValue::as_array) {
         Some(a) if !a.is_empty() => a,
         _ => {
-            let _ = bad(
+            let ok = bad(
                 "missing_messages",
                 "`messages` phải là mảng không rỗng".into(),
             )
-            .write_to(&mut stream_io, cors);
-            return;
+            .write_to_conn(stream_io, cors, ka_hdr)
+            .is_ok();
+            return DispatchOutcome::simple(400, ka_hdr.is_some() && ok, Some("missing_messages"));
         }
     };
 
@@ -519,24 +647,36 @@ fn handle_chat_completions(router: &SharedRouter, req: &HttpRequest, mut stream_
         match parse_common_sampling(&body, default_max) {
             Ok(v) => v,
             Err(resp) => {
-                let _ = resp.write_to(&mut stream_io, cors);
-                return;
+                let st = resp.status;
+                let ok = resp.write_to_conn(stream_io, cors, ka_hdr).is_ok();
+                return DispatchOutcome::simple(
+                    st,
+                    ka_hdr.is_some() && ok,
+                    Some("invalid_sampling"),
+                );
             }
         };
 
     let (tools, tool_choice) = match parse_tools_and_choice(&body) {
         Ok(v) => v,
         Err(e) => {
-            let _ = bad("invalid_tools", e.to_string()).write_to(&mut stream_io, cors);
-            return;
+            let ok = bad("invalid_tools", e.to_string())
+                .write_to_conn(stream_io, cors, ka_hdr)
+                .is_ok();
+            return DispatchOutcome::simple(400, ka_hdr.is_some() && ok, Some("invalid_tools"));
         }
     };
 
     let mut grammar = match parse_response_format(&body) {
         Ok(g) => g,
         Err(resp) => {
-            let _ = resp.write_to(&mut stream_io, cors);
-            return;
+            let st = resp.status;
+            let ok = resp.write_to_conn(stream_io, cors, ka_hdr).is_ok();
+            return DispatchOutcome::simple(
+                st,
+                ka_hdr.is_some() && ok,
+                Some("invalid_response_format"),
+            );
         }
     };
 
@@ -601,9 +741,10 @@ fn handle_chat_completions(router: &SharedRouter, req: &HttpRequest, mut stream_
             }
             "tool" => chat_msgs.push(Message::tool(content)),
             other => {
-                let _ = bad("invalid_role", format!("role không hợp lệ: `{other}`"))
-                    .write_to(&mut stream_io, cors);
-                return;
+                let ok = bad("invalid_role", format!("role không hợp lệ: `{other}`"))
+                    .write_to_conn(stream_io, cors, ka_hdr)
+                    .is_ok();
+                return DispatchOutcome::simple(400, ka_hdr.is_some() && ok, Some("invalid_role"));
             }
         }
     }
@@ -620,6 +761,8 @@ fn handle_chat_completions(router: &SharedRouter, req: &HttpRequest, mut stream_
         },
     );
 
+    let deadline = (router.request_timeout_ms > 0)
+        .then(|| Instant::now() + Duration::from_millis(router.request_timeout_ms));
     let (ev_tx, ev_rx) = mpsc::channel();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     if let Err(e) = router.sched.submit(GenerationRequest {
@@ -630,52 +773,108 @@ fn handle_chat_completions(router: &SharedRouter, req: &HttpRequest, mut stream_
         stop_sequences,
         grammar,
         cancel_flag: Arc::clone(&cancel_flag),
+        deadline,
         event_tx: ev_tx,
     }) {
-        write_submit_error(&e, &mut stream_io, cors);
-        return;
+        let (st, code) = write_submit_error(&e, stream_io, cors);
+        return DispatchOutcome::simple(st, false, Some(code));
     }
 
-    let cmpl_id = format!("chatcmpl-{}", REQ_SEQ.fetch_add(1, Ordering::Relaxed));
     let created = unix_timestamp_secs() as f64;
     let model_name = router.sched.summary.model_name.clone();
     let check_tools = !tools.is_empty() && !matches!(tool_choice, ToolChoice::None);
 
     if is_stream {
-        if write_sse_headers(&mut stream_io, cors).is_err() {
+        if write_sse_headers(stream_io, cors).is_err() {
             cancel_flag.store(true, Ordering::Relaxed);
-            return;
+            return DispatchOutcome {
+                status: 499,
+                keep_open: false,
+                stream: true,
+                prompt_tokens: None,
+                completion_tokens: None,
+                finish_reason: None,
+                error_code: Some("client_disconnected"),
+            };
         }
         let first_chunk = make_chat_chunk(
-            &cmpl_id,
+            cmpl_id,
             created,
             &model_name,
             JsonValue::object([("role", JsonValue::String("assistant".into()))]),
             None,
         );
-        if write_sse_data(&mut stream_io, &first_chunk.to_json_string()).is_err() {
+        if write_sse_data(stream_io, &first_chunk.to_json_string()).is_err() {
             cancel_flag.store(true, Ordering::Relaxed);
-            return;
+            return DispatchOutcome {
+                status: 499,
+                keep_open: false,
+                stream: true,
+                prompt_tokens: None,
+                completion_tokens: None,
+                finish_reason: None,
+                error_code: Some("client_disconnected"),
+            };
         }
 
         const TRIGGER_TAG: &str = "<tool_call>";
         let mut sse_buf = String::new();
         let mut emitted_bytes = 0usize;
         let mut suppressed_tag = false;
-        while let Ok(ev) = ev_rx.recv() {
+        loop {
+            let ev = match recv_event_with_deadline(&ev_rx, deadline) {
+                Ok(ev) => ev,
+                Err(RecvErr::Timeout) => {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    router
+                        .sched
+                        .metrics
+                        .requests_timed_out_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    write_sse_error(stream_io, "inference_timeout".into());
+                    return DispatchOutcome {
+                        status: 504,
+                        keep_open: false,
+                        stream: true,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        finish_reason: None,
+                        error_code: Some("inference_timeout"),
+                    };
+                }
+                Err(RecvErr::Disconnected) => {
+                    return DispatchOutcome {
+                        status: 500,
+                        keep_open: false,
+                        stream: true,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        finish_reason: None,
+                        error_code: Some("scheduler_disconnected"),
+                    };
+                }
+            };
             match ev {
                 StreamEvent::Delta(piece) => {
                     if !check_tools {
                         let chunk = make_chat_chunk(
-                            &cmpl_id,
+                            cmpl_id,
                             created,
                             &model_name,
                             JsonValue::object([("content", JsonValue::String(piece))]),
                             None,
                         );
-                        if write_sse_data(&mut stream_io, &chunk.to_json_string()).is_err() {
+                        if write_sse_data(stream_io, &chunk.to_json_string()).is_err() {
                             cancel_flag.store(true, Ordering::Relaxed);
-                            return;
+                            return DispatchOutcome {
+                                status: 499,
+                                keep_open: false,
+                                stream: true,
+                                prompt_tokens: None,
+                                completion_tokens: None,
+                                finish_reason: None,
+                                error_code: Some("client_disconnected"),
+                            };
                         }
                         continue;
                     }
@@ -689,15 +888,23 @@ fn handle_chat_completions(router: &SharedRouter, req: &HttpRequest, mut stream_
                             let visible = sse_buf[emitted_bytes..abs].to_string();
                             emitted_bytes = abs;
                             let chunk = make_chat_chunk(
-                                &cmpl_id,
+                                cmpl_id,
                                 created,
                                 &model_name,
                                 JsonValue::object([("content", JsonValue::String(visible))]),
                                 None,
                             );
-                            if write_sse_data(&mut stream_io, &chunk.to_json_string()).is_err() {
+                            if write_sse_data(stream_io, &chunk.to_json_string()).is_err() {
                                 cancel_flag.store(true, Ordering::Relaxed);
-                                return;
+                                return DispatchOutcome {
+                                    status: 499,
+                                    keep_open: false,
+                                    stream: true,
+                                    prompt_tokens: None,
+                                    completion_tokens: None,
+                                    finish_reason: None,
+                                    error_code: Some("client_disconnected"),
+                                };
                             }
                         }
                         suppressed_tag = true;
@@ -711,15 +918,23 @@ fn handle_chat_completions(router: &SharedRouter, req: &HttpRequest, mut stream_
                         let visible = sse_buf[emitted_bytes..safe_end].to_string();
                         emitted_bytes = safe_end;
                         let chunk = make_chat_chunk(
-                            &cmpl_id,
+                            cmpl_id,
                             created,
                             &model_name,
                             JsonValue::object([("content", JsonValue::String(visible))]),
                             None,
                         );
-                        if write_sse_data(&mut stream_io, &chunk.to_json_string()).is_err() {
+                        if write_sse_data(stream_io, &chunk.to_json_string()).is_err() {
                             cancel_flag.store(true, Ordering::Relaxed);
-                            return;
+                            return DispatchOutcome {
+                                status: 499,
+                                keep_open: false,
+                                stream: true,
+                                prompt_tokens: None,
+                                completion_tokens: None,
+                                finish_reason: None,
+                                error_code: Some("client_disconnected"),
+                            };
                         }
                     }
                 }
@@ -733,14 +948,22 @@ fn handle_chat_completions(router: &SharedRouter, req: &HttpRequest, mut stream_
                     if check_tools && !suppressed_tag && emitted_bytes < sse_buf.len() {
                         let tail = sse_buf[emitted_bytes..].to_string();
                         let tail_chunk = make_chat_chunk(
-                            &cmpl_id,
+                            cmpl_id,
                             created,
                             &model_name,
                             JsonValue::object([("content", JsonValue::String(tail))]),
                             None,
                         );
-                        if write_sse_data(&mut stream_io, &tail_chunk.to_json_string()).is_err() {
-                            return;
+                        if write_sse_data(stream_io, &tail_chunk.to_json_string()).is_err() {
+                            return DispatchOutcome {
+                                status: 499,
+                                keep_open: false,
+                                stream: true,
+                                prompt_tokens: Some(prompt_tokens),
+                                completion_tokens: Some(completion_tokens),
+                                finish_reason: Some(finish_reason),
+                                error_code: Some("client_disconnected"),
+                            };
                         }
                     }
 
@@ -772,40 +995,91 @@ fn handle_chat_completions(router: &SharedRouter, req: &HttpRequest, mut stream_
                     }
 
                     let end_chunk = make_chat_chunk(
-                        &cmpl_id,
+                        cmpl_id,
                         created,
                         &model_name,
                         JsonValue::object(delta_entries),
                         Some(effective_reason),
                     );
-                    if write_sse_data(&mut stream_io, &end_chunk.to_json_string()).is_err() {
-                        return;
+                    if write_sse_data(stream_io, &end_chunk.to_json_string()).is_err() {
+                        return DispatchOutcome {
+                            status: 499,
+                            keep_open: false,
+                            stream: true,
+                            prompt_tokens: Some(prompt_tokens),
+                            completion_tokens: Some(completion_tokens),
+                            finish_reason: Some(effective_reason),
+                            error_code: Some("client_disconnected"),
+                        };
                     }
                     if include_usage {
                         let usage_chunk = JsonValue::object([
-                            ("id", JsonValue::String(cmpl_id)),
+                            ("id", JsonValue::String(cmpl_id.to_string())),
                             ("object", JsonValue::String("chat.completion.chunk".into())),
                             ("created", JsonValue::Number(created)),
                             ("model", JsonValue::String(model_name)),
                             ("choices", JsonValue::Array(Vec::new())),
                             ("usage", make_usage_json(prompt_tokens, completion_tokens)),
                         ]);
-                        let _ = write_sse_data(&mut stream_io, &usage_chunk.to_json_string());
+                        let _ = write_sse_data(stream_io, &usage_chunk.to_json_string());
                     }
-                    let _ = write_sse_done(&mut stream_io);
-                    return;
+                    let _ = write_sse_done(stream_io);
+                    return DispatchOutcome {
+                        status: 200,
+                        keep_open: false,
+                        stream: true,
+                        prompt_tokens: Some(prompt_tokens),
+                        completion_tokens: Some(completion_tokens),
+                        finish_reason: Some(effective_reason),
+                        error_code: None,
+                    };
+                }
+                StreamEvent::Timeout => {
+                    write_sse_error(stream_io, "inference_timeout".into());
+                    return DispatchOutcome {
+                        status: 504,
+                        keep_open: false,
+                        stream: true,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        finish_reason: None,
+                        error_code: Some("inference_timeout"),
+                    };
                 }
                 StreamEvent::Error(msg) => {
-                    write_sse_error(&mut stream_io, msg);
-                    return;
+                    write_sse_error(stream_io, msg);
+                    return DispatchOutcome {
+                        status: 500,
+                        keep_open: false,
+                        stream: true,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        finish_reason: None,
+                        error_code: Some("generation_error"),
+                    };
                 }
             }
         }
-        return;
     }
 
     // Non-streaming JSON response
-    while let Ok(ev) = ev_rx.recv() {
+    loop {
+        let ev = match recv_event_with_deadline(&ev_rx, deadline) {
+            Ok(ev) => ev,
+            Err(RecvErr::Timeout) => {
+                cancel_flag.store(true, Ordering::SeqCst);
+                router
+                    .sched
+                    .metrics
+                    .requests_timed_out_total
+                    .fetch_add(1, Ordering::Relaxed);
+                write_timeout_error(stream_io, cors);
+                return DispatchOutcome::simple(504, false, Some("inference_timeout"));
+            }
+            Err(RecvErr::Disconnected) => {
+                return DispatchOutcome::simple(500, false, Some("scheduler_disconnected"));
+            }
+        };
         match ev {
             StreamEvent::Delta(_) => {}
             StreamEvent::Done {
@@ -844,7 +1118,7 @@ fn handle_chat_completions(router: &SharedRouter, req: &HttpRequest, mut stream_
                 }
 
                 let resp_val = JsonValue::object([
-                    ("id", JsonValue::String(cmpl_id)),
+                    ("id", JsonValue::String(cmpl_id.to_string())),
                     ("object", JsonValue::String("chat.completion".into())),
                     ("created", JsonValue::Number(created)),
                     ("model", JsonValue::String(model_name)),
@@ -858,18 +1132,44 @@ fn handle_chat_completions(router: &SharedRouter, req: &HttpRequest, mut stream_
                     ),
                     ("usage", make_usage_json(prompt_tokens, completion_tokens)),
                 ]);
-                let _ = HttpResponse::json(200, "OK", &resp_val).write_to(&mut stream_io, cors);
-                return;
+                let ok = HttpResponse::json(200, "OK", &resp_val)
+                    .write_to_conn(stream_io, cors, ka_hdr)
+                    .is_ok();
+                return DispatchOutcome {
+                    status: 200,
+                    keep_open: ka_hdr.is_some() && ok,
+                    stream: false,
+                    prompt_tokens: Some(prompt_tokens),
+                    completion_tokens: Some(completion_tokens),
+                    finish_reason: Some(effective_reason),
+                    error_code: None,
+                };
+            }
+            StreamEvent::Timeout => {
+                write_timeout_error(stream_io, cors);
+                return DispatchOutcome::simple(504, false, Some("inference_timeout"));
             }
             StreamEvent::Error(msg) => {
-                let _ = bad("generation_error", msg).write_to(&mut stream_io, cors);
-                return;
+                let ok = bad("generation_error", msg)
+                    .write_to_conn(stream_io, cors, ka_hdr)
+                    .is_ok();
+                return DispatchOutcome::simple(
+                    400,
+                    ka_hdr.is_some() && ok,
+                    Some("generation_error"),
+                );
             }
         }
     }
 }
 
-fn handle_completions(router: &SharedRouter, req: &HttpRequest, mut stream_io: TcpStream) {
+fn handle_completions(
+    router: &SharedRouter,
+    req: &HttpRequest,
+    stream_io: &mut TcpStream,
+    ka_hdr: Option<(u64, usize)>,
+    cmpl_id: &str,
+) -> DispatchOutcome {
     let cors = router.cors_origin.as_deref();
     let bad = |code: &str, msg: String| {
         HttpResponse::error_json(400, "Bad Request", "invalid_request_error", code, &msg)
@@ -878,21 +1178,24 @@ fn handle_completions(router: &SharedRouter, req: &HttpRequest, mut stream_io: T
     let body = match parse_body_json(req) {
         Ok(b) => b,
         Err(resp) => {
-            let _ = resp.write_to(&mut stream_io, cors);
-            return;
+            let st = resp.status;
+            let ok = resp.write_to_conn(stream_io, cors, ka_hdr).is_ok();
+            return DispatchOutcome::simple(st, ka_hdr.is_some() && ok, Some("invalid_request"));
         }
     };
     if let Err(resp) = check_model_field(&body, &router.sched.summary.model_name) {
-        let _ = resp.write_to(&mut stream_io, cors);
-        return;
+        let st = resp.status;
+        let ok = resp.write_to_conn(stream_io, cors, ka_hdr).is_ok();
+        return DispatchOutcome::simple(st, ka_hdr.is_some() && ok, Some("model_not_found"));
     }
 
     let prompt_text = match body.get_str("prompt") {
         Some(p) if !p.is_empty() => p.to_string(),
         _ => {
-            let _ = bad("missing_prompt", "`prompt` phải là chuỗi không rỗng".into())
-                .write_to(&mut stream_io, cors);
-            return;
+            let ok = bad("missing_prompt", "`prompt` phải là chuỗi không rỗng".into())
+                .write_to_conn(stream_io, cors, ka_hdr)
+                .is_ok();
+            return DispatchOutcome::simple(400, ka_hdr.is_some() && ok, Some("missing_prompt"));
         }
     };
 
@@ -903,8 +1206,13 @@ fn handle_completions(router: &SharedRouter, req: &HttpRequest, mut stream_io: T
         match parse_common_sampling(&body, default_max) {
             Ok(v) => v,
             Err(resp) => {
-                let _ = resp.write_to(&mut stream_io, cors);
-                return;
+                let st = resp.status;
+                let ok = resp.write_to_conn(stream_io, cors, ka_hdr).is_ok();
+                return DispatchOutcome::simple(
+                    st,
+                    ka_hdr.is_some() && ok,
+                    Some("invalid_sampling"),
+                );
             }
         };
 
@@ -912,20 +1220,33 @@ fn handle_completions(router: &SharedRouter, req: &HttpRequest, mut stream_io: T
         match parse_gbnf(g_src) {
             Ok(g) => RequestGrammar::Compiled(g),
             Err(e) => {
-                let _ = bad("invalid_grammar", e.to_string()).write_to(&mut stream_io, cors);
-                return;
+                let ok = bad("invalid_grammar", e.to_string())
+                    .write_to_conn(stream_io, cors, ka_hdr)
+                    .is_ok();
+                return DispatchOutcome::simple(
+                    400,
+                    ka_hdr.is_some() && ok,
+                    Some("invalid_grammar"),
+                );
             }
         }
     } else {
         match parse_response_format(&body) {
             Ok(g) => g,
             Err(resp) => {
-                let _ = resp.write_to(&mut stream_io, cors);
-                return;
+                let st = resp.status;
+                let ok = resp.write_to_conn(stream_io, cors, ka_hdr).is_ok();
+                return DispatchOutcome::simple(
+                    st,
+                    ka_hdr.is_some() && ok,
+                    Some("invalid_response_format"),
+                );
             }
         }
     };
 
+    let deadline = (router.request_timeout_ms > 0)
+        .then(|| Instant::now() + Duration::from_millis(router.request_timeout_ms));
     let (ev_tx, ev_rx) = mpsc::channel();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     if let Err(e) = router.sched.submit(GenerationRequest {
@@ -936,26 +1257,66 @@ fn handle_completions(router: &SharedRouter, req: &HttpRequest, mut stream_io: T
         stop_sequences,
         grammar,
         cancel_flag: Arc::clone(&cancel_flag),
+        deadline,
         event_tx: ev_tx,
     }) {
-        write_submit_error(&e, &mut stream_io, cors);
-        return;
+        let (st, code) = write_submit_error(&e, stream_io, cors);
+        return DispatchOutcome::simple(st, false, Some(code));
     }
 
-    let cmpl_id = format!("cmpl-{}", REQ_SEQ.fetch_add(1, Ordering::Relaxed));
     let created = unix_timestamp_secs() as f64;
     let model_name = router.sched.summary.model_name.clone();
 
     if is_stream {
-        if write_sse_headers(&mut stream_io, cors).is_err() {
+        if write_sse_headers(stream_io, cors).is_err() {
             cancel_flag.store(true, Ordering::Relaxed);
-            return;
+            return DispatchOutcome {
+                status: 499,
+                keep_open: false,
+                stream: true,
+                prompt_tokens: None,
+                completion_tokens: None,
+                finish_reason: None,
+                error_code: Some("client_disconnected"),
+            };
         }
-        while let Ok(ev) = ev_rx.recv() {
+        loop {
+            let ev = match recv_event_with_deadline(&ev_rx, deadline) {
+                Ok(ev) => ev,
+                Err(RecvErr::Timeout) => {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    router
+                        .sched
+                        .metrics
+                        .requests_timed_out_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    write_sse_error(stream_io, "inference_timeout".into());
+                    return DispatchOutcome {
+                        status: 504,
+                        keep_open: false,
+                        stream: true,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        finish_reason: None,
+                        error_code: Some("inference_timeout"),
+                    };
+                }
+                Err(RecvErr::Disconnected) => {
+                    return DispatchOutcome {
+                        status: 500,
+                        keep_open: false,
+                        stream: true,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        finish_reason: None,
+                        error_code: Some("scheduler_disconnected"),
+                    };
+                }
+            };
             match ev {
                 StreamEvent::Delta(piece) => {
                     let chunk = JsonValue::object([
-                        ("id", JsonValue::String(cmpl_id.clone())),
+                        ("id", JsonValue::String(cmpl_id.to_string())),
                         ("object", JsonValue::String("text_completion".into())),
                         ("created", JsonValue::Number(created)),
                         ("model", JsonValue::String(model_name.clone())),
@@ -968,9 +1329,17 @@ fn handle_completions(router: &SharedRouter, req: &HttpRequest, mut stream_io: T
                             ])]),
                         ),
                     ]);
-                    if write_sse_data(&mut stream_io, &chunk.to_json_string()).is_err() {
+                    if write_sse_data(stream_io, &chunk.to_json_string()).is_err() {
                         cancel_flag.store(true, Ordering::Relaxed);
-                        return;
+                        return DispatchOutcome {
+                            status: 499,
+                            keep_open: false,
+                            stream: true,
+                            prompt_tokens: None,
+                            completion_tokens: None,
+                            finish_reason: None,
+                            error_code: Some("client_disconnected"),
+                        };
                     }
                 }
                 StreamEvent::Done {
@@ -991,7 +1360,7 @@ fn handle_completions(router: &SharedRouter, req: &HttpRequest, mut stream_io: T
                         String::new()
                     };
                     let mut entries: Vec<(&str, JsonValue)> = vec![
-                        ("id", JsonValue::String(cmpl_id)),
+                        ("id", JsonValue::String(cmpl_id.to_string())),
                         ("object", JsonValue::String("text_completion".into())),
                         ("created", JsonValue::Number(created)),
                         ("model", JsonValue::String(model_name)),
@@ -1007,23 +1376,63 @@ fn handle_completions(router: &SharedRouter, req: &HttpRequest, mut stream_io: T
                     if include_usage {
                         entries.push(("usage", make_usage_json(prompt_tokens, completion_tokens)));
                     }
-                    let _ = write_sse_data(
-                        &mut stream_io,
-                        &JsonValue::object(entries).to_json_string(),
-                    );
-                    let _ = write_sse_done(&mut stream_io);
-                    return;
+                    let _ = write_sse_data(stream_io, &JsonValue::object(entries).to_json_string());
+                    let _ = write_sse_done(stream_io);
+                    return DispatchOutcome {
+                        status: 200,
+                        keep_open: false,
+                        stream: true,
+                        prompt_tokens: Some(prompt_tokens),
+                        completion_tokens: Some(completion_tokens),
+                        finish_reason: Some(finish_reason),
+                        error_code: None,
+                    };
+                }
+                StreamEvent::Timeout => {
+                    write_sse_error(stream_io, "inference_timeout".into());
+                    return DispatchOutcome {
+                        status: 504,
+                        keep_open: false,
+                        stream: true,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        finish_reason: None,
+                        error_code: Some("inference_timeout"),
+                    };
                 }
                 StreamEvent::Error(msg) => {
-                    write_sse_error(&mut stream_io, msg);
-                    return;
+                    write_sse_error(stream_io, msg);
+                    return DispatchOutcome {
+                        status: 500,
+                        keep_open: false,
+                        stream: true,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        finish_reason: None,
+                        error_code: Some("generation_error"),
+                    };
                 }
             }
         }
-        return;
     }
 
-    while let Ok(ev) = ev_rx.recv() {
+    loop {
+        let ev = match recv_event_with_deadline(&ev_rx, deadline) {
+            Ok(ev) => ev,
+            Err(RecvErr::Timeout) => {
+                cancel_flag.store(true, Ordering::SeqCst);
+                router
+                    .sched
+                    .metrics
+                    .requests_timed_out_total
+                    .fetch_add(1, Ordering::Relaxed);
+                write_timeout_error(stream_io, cors);
+                return DispatchOutcome::simple(504, false, Some("inference_timeout"));
+            }
+            Err(RecvErr::Disconnected) => {
+                return DispatchOutcome::simple(500, false, Some("scheduler_disconnected"));
+            }
+        };
         match ev {
             StreamEvent::Delta(_) => {}
             StreamEvent::Done {
@@ -1035,7 +1444,7 @@ fn handle_completions(router: &SharedRouter, req: &HttpRequest, mut stream_io: T
             } => {
                 let guard = router.guardrail.apply(&raw_text);
                 let resp_val = JsonValue::object([
-                    ("id", JsonValue::String(cmpl_id)),
+                    ("id", JsonValue::String(cmpl_id.to_string())),
                     ("object", JsonValue::String("text_completion".into())),
                     ("created", JsonValue::Number(created)),
                     ("model", JsonValue::String(model_name)),
@@ -1049,12 +1458,32 @@ fn handle_completions(router: &SharedRouter, req: &HttpRequest, mut stream_io: T
                     ),
                     ("usage", make_usage_json(prompt_tokens, completion_tokens)),
                 ]);
-                let _ = HttpResponse::json(200, "OK", &resp_val).write_to(&mut stream_io, cors);
-                return;
+                let ok = HttpResponse::json(200, "OK", &resp_val)
+                    .write_to_conn(stream_io, cors, ka_hdr)
+                    .is_ok();
+                return DispatchOutcome {
+                    status: 200,
+                    keep_open: ka_hdr.is_some() && ok,
+                    stream: false,
+                    prompt_tokens: Some(prompt_tokens),
+                    completion_tokens: Some(completion_tokens),
+                    finish_reason: Some(finish_reason),
+                    error_code: None,
+                };
+            }
+            StreamEvent::Timeout => {
+                write_timeout_error(stream_io, cors);
+                return DispatchOutcome::simple(504, false, Some("inference_timeout"));
             }
             StreamEvent::Error(msg) => {
-                let _ = bad("generation_error", msg).write_to(&mut stream_io, cors);
-                return;
+                let ok = bad("generation_error", msg)
+                    .write_to_conn(stream_io, cors, ka_hdr)
+                    .is_ok();
+                return DispatchOutcome::simple(
+                    400,
+                    ka_hdr.is_some() && ok,
+                    Some("generation_error"),
+                );
             }
         }
     }
@@ -1110,25 +1539,49 @@ fn make_chat_chunk(
     ])
 }
 
-fn write_submit_error(e: &crate::error::AppError, stream_io: &mut TcpStream, cors: Option<&str>) {
-    let resp = if e.to_string().contains("queue_full") {
-        HttpResponse::error_json(
+fn write_submit_error(
+    e: &crate::error::AppError,
+    stream_io: &mut TcpStream,
+    cors: Option<&str>,
+) -> (u16, &'static str) {
+    let (resp, status, code) = if e.to_string().contains("queue_full") {
+        (
+            HttpResponse::error_json(
+                503,
+                "Service Unavailable",
+                "server_busy",
+                "queue_full",
+                "hàng đợi yêu cầu đã đầy",
+            )
+            .with_retry_after(1),
             503,
-            "Service Unavailable",
-            "server_busy",
             "queue_full",
-            "hàng đợi yêu cầu đã đầy",
         )
-        .with_retry_after(1)
     } else {
-        HttpResponse::error_json(
+        (
+            HttpResponse::error_json(
+                500,
+                "Internal Server Error",
+                "server_error",
+                "scheduler_error",
+                &e.to_string(),
+            ),
             500,
-            "Internal Server Error",
-            "server_error",
             "scheduler_error",
-            &e.to_string(),
         )
     };
+    let _ = resp.write_to(stream_io, cors);
+    (status, code)
+}
+
+fn write_timeout_error(stream_io: &mut TcpStream, cors: Option<&str>) {
+    let resp = HttpResponse::error_json(
+        504,
+        "Gateway Timeout",
+        "timeout_error",
+        "inference_timeout",
+        "quá thời gian suy luận cho request",
+    );
     let _ = resp.write_to(stream_io, cors);
 }
 

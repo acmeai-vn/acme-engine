@@ -79,7 +79,7 @@
   - Fallback `wgpu` (`35` WGSL shader) cho DX12 / Metal.
 - **CPU nhanh**: Repack tile `W4`/`W8`, AVX-512 VNNI & L1D-tiled micro-kernel, gộp QKV và Gate+Up.
 - **Lượng tử hóa ILP & nén KV**: Pipeline Python [`tools/ilp_quant/`](tools/ilp_quant/) giải bài toán **True-Fisher ILP hai ràng buộc** + `acme-engine profile-kernels` + `acme-engine quantize --plan plan.json`. Hỗ trợ `Q8_0` KV và `KVBits` (`57.3×` ở `r=64`).
-- **Server OpenAI & XGrammar**: HTTP/1.1 + SSE server, continuous batching, prefix cache, `/metrics` Prometheus, ràng buộc JSON Schema/GBNF và lệnh `parity` đối chiếu số học từng tầng giữa CPU & GPU.
+- **Server OpenAI & XGrammar**: HTTP/1.1 + SSE server (hỗ trợ HTTP/1.1 Keep-Alive, timeout suy luận `504`, log NDJSON `--log-json` và [`tools/soak_serve.py`](tools/soak_serve.py)), continuous batching, prefix cache, `/metrics` Prometheus, ràng buộc JSON Schema/GBNF và lệnh `parity` đối chiếu số học từng tầng giữa CPU & GPU.
 
 ---
 

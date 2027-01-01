@@ -110,6 +110,7 @@ pub struct GenerationRequest {
     pub stop_sequences: Vec<String>,
     pub grammar: RequestGrammar,
     pub cancel_flag: Arc<AtomicBool>,
+    pub deadline: Option<Instant>,
     pub event_tx: mpsc::Sender<StreamEvent>,
 }
 
@@ -124,6 +125,7 @@ pub enum StreamEvent {
         prefilled_tokens: usize,
         raw_text: String,
     },
+    Timeout,
     Error(String),
 }
 
@@ -306,6 +308,7 @@ struct ActiveTask {
     stop_buf: StopStreamBuffer,
     raw_text: String,
     cancel_flag: Arc<AtomicBool>,
+    deadline: Option<Instant>,
     event_tx: mpsc::Sender<StreamEvent>,
     started_at: Instant,
     first_tok_recorded: bool,
@@ -574,14 +577,25 @@ fn run_worker(
             }
         }
 
-        // 1) Kiểm tra huỷ kết nối trên các slot đang chạy
+        // 1) Kiểm tra huỷ kết nối và quá hạn inference trên các slot đang chạy
+        let now_tick = Instant::now();
         for slot in &mut slots {
+            let mut release = false;
             if let Some(ref task) = slot.active {
                 if task.cancel_flag.load(Ordering::Relaxed) {
-                    slot.phase = SlotPhase::Idle;
-                    slot.last_idle_tick = tick;
-                    slot.active = None;
+                    release = true;
+                } else if task.deadline.is_some_and(|d| now_tick >= d) {
+                    metrics
+                        .requests_timed_out_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    let _ = task.event_tx.send(StreamEvent::Timeout);
+                    release = true;
                 }
+            }
+            if release {
+                slot.phase = SlotPhase::Idle;
+                slot.last_idle_tick = tick;
+                slot.active = None;
             }
         }
 
@@ -595,6 +609,19 @@ fn run_worker(
             {
                 let _ = waiting.pop_front();
                 pending_queue.fetch_sub(1, Ordering::Relaxed);
+                continue;
+            }
+            if waiting
+                .front()
+                .is_some_and(|(req, _)| req.deadline.is_some_and(|d| Instant::now() >= d))
+            {
+                if let Some((expired, _)) = waiting.pop_front() {
+                    pending_queue.fetch_sub(1, Ordering::Relaxed);
+                    metrics
+                        .requests_timed_out_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    let _ = expired.event_tx.send(StreamEvent::Timeout);
+                }
                 continue;
             }
             if !slots.iter().any(|s| matches!(s.phase, SlotPhase::Idle)) {
@@ -1452,6 +1479,7 @@ fn admit_request(
         stop_buf: StopStreamBuffer::new(req.stop_sequences),
         raw_text: String::new(),
         cancel_flag: req.cancel_flag,
+        deadline: req.deadline,
         event_tx: req.event_tx,
         started_at: Instant::now(),
         first_tok_recorded: false,
