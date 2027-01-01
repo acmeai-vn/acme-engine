@@ -244,7 +244,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release --locked --lib --test server_hardening --test gguf_parse --test json
+          cargo test --release --locked --lib --test error_cases --test server_hardening --test gguf_parse --test json
 
       - name: Verify cross-compiled binary architecture (Linux)
         if: matrix.cross && runner.os == 'Linux'
@@ -266,7 +266,7 @@ jobs:
         if: runner.os == 'Windows' && !matrix.cross
         shell: pwsh
         run: |
-          cargo test --release --locked --lib --test server_hardening --test gguf_parse --test json
+          cargo test --release --locked --lib --test error_cases --test server_hardening --test gguf_parse --test json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package release archive (Unix)

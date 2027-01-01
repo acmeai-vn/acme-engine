@@ -347,21 +347,35 @@ fn slowloris_trickle_bytes_hits_total_deadline_and_recovers() {
 
     let t0 = Instant::now();
     let mut slow = TcpStream::connect(addr).unwrap();
-    slow.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    slow.set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
     slow.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nX-Slow: ")
         .unwrap();
     let _ = slow.flush();
-    for _ in 0..20 {
-        thread::sleep(Duration::from_millis(50));
-        if slow.write_all(b"a").is_err() || slow.flush().is_err() {
-            break;
+    let mut resp = Vec::new();
+    let mut tmp_buf = [0u8; 1024];
+    for _ in 0..25 {
+        thread::sleep(Duration::from_millis(40));
+        let _ = slow.write_all(b"a");
+        let _ = slow.flush();
+        match slow.read(&mut tmp_buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                resp.extend_from_slice(&tmp_buf[..n]);
+                if resp.windows(4).any(|w| w == b"\r\n\r\n") && resp.len() > 128 {
+                    break;
+                }
+            }
+            Err(_) => {}
         }
         if t0.elapsed() > Duration::from_millis(1200) {
             break;
         }
     }
-    let mut resp = Vec::new();
-    let _ = slow.read_to_end(&mut resp);
+    if resp.is_empty() {
+        let _ = slow.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = slow.read_to_end(&mut resp);
+    }
     let elapsed = t0.elapsed();
     let resp_txt = String::from_utf8_lossy(&resp);
     assert!(

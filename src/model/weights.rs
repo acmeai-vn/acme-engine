@@ -84,14 +84,6 @@ fn vector(g: &GgufFile, name: &str, len: usize) -> Result<Vec<f32>> {
 impl<'a> Weights<'a> {
     /// Đọc và kiểm tra mọi tensor mà forward pass cần.
     pub fn load(g: &'a GgufFile, cfg: &ModelConfig) -> Result<Self> {
-        let min_tensors = cfg.n_layers.saturating_mul(9).saturating_add(2);
-        if g.tensors().len() < min_tensors {
-            return Err(AppError::bad_gguf(format!(
-                "số tensor thực có ({}) quá ít cho block_count = {} (cần tối thiểu {min_tensors})",
-                g.tensors().len(),
-                cfg.n_layers
-            )));
-        }
         let d = cfg.d_model;
         let q_width = cfg.q_width();
         let kv_width = cfg.kv_width();
@@ -109,7 +101,7 @@ impl<'a> Weights<'a> {
             return Err(AppError::MissingTensor("output.weight".into()));
         };
 
-        let mut layers = Vec::with_capacity(cfg.n_layers);
+        let mut layers = Vec::with_capacity(cfg.n_layers.min(g.tensors().len() / 9));
         for l in 0..cfg.n_layers {
             let p = |s: &str| format!("blk.{l}.{s}");
             let attn_norm = vector(g, &p("attn_norm.weight"), d)?;
