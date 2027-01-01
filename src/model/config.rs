@@ -6,6 +6,15 @@
 use crate::error::{AppError, Result};
 use crate::gguf::{GgmlType, Metadata, Value};
 
+/// Trần an toàn cho metadata GGUF để tránh DoS cấp phát bộ nhớ (~1 TB abort).
+pub const MAX_MODEL_LAYERS: usize = 512;
+pub const MAX_MODEL_DIM: usize = 131_072;
+pub const MAX_MODEL_FFN_LEN: usize = 1_048_576;
+pub const MAX_MODEL_HEADS: usize = 4_096;
+pub const MAX_MODEL_HEAD_DIM: usize = 4_096;
+pub const MAX_MODEL_VOCAB: usize = 4_194_304;
+pub const MAX_MODEL_CTX: usize = 16_777_216;
+
 /// Cấu hình một mô hình decoder-only.
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
@@ -131,17 +140,35 @@ impl ModelConfig {
     pub fn validate(&self) -> Result<()> {
         let bad = |msg: String| Err(AppError::bad_gguf(msg));
 
-        if self.n_layers == 0 {
-            return bad("block_count = 0".into());
+        if self.n_layers == 0 || self.n_layers > MAX_MODEL_LAYERS {
+            return bad(format!(
+                "block_count = {} không nằm trong [1, {MAX_MODEL_LAYERS}]",
+                self.n_layers
+            ));
         }
-        if self.d_model == 0 || self.ffn_len == 0 {
-            return bad("embedding_length hoặc feed_forward_length = 0".into());
+        if self.d_model == 0 || self.d_model > MAX_MODEL_DIM {
+            return bad(format!(
+                "embedding_length = {} không nằm trong [1, {MAX_MODEL_DIM}]",
+                self.d_model
+            ));
         }
-        if self.n_heads == 0 {
-            return bad("attention.head_count = 0".into());
+        if self.ffn_len == 0 || self.ffn_len > MAX_MODEL_FFN_LEN {
+            return bad(format!(
+                "feed_forward_length = {} không nằm trong [1, {MAX_MODEL_FFN_LEN}]",
+                self.ffn_len
+            ));
         }
-        if self.n_kv_heads == 0 {
-            return bad("attention.head_count_kv = 0".into());
+        if self.n_heads == 0 || self.n_heads > MAX_MODEL_HEADS {
+            return bad(format!(
+                "attention.head_count = {} không nằm trong [1, {MAX_MODEL_HEADS}]",
+                self.n_heads
+            ));
+        }
+        if self.n_kv_heads == 0 || self.n_kv_heads > self.n_heads {
+            return bad(format!(
+                "attention.head_count_kv = {} không nằm trong [1, {}]",
+                self.n_kv_heads, self.n_heads
+            ));
         }
         if !self.n_heads.is_multiple_of(self.n_kv_heads) {
             return bad(format!(
@@ -149,8 +176,14 @@ impl ModelConfig {
                 self.n_heads, self.n_kv_heads
             ));
         }
-        if self.head_dim == 0 {
-            return bad("head_dim = 0 (thiếu attention.key_length)".into());
+        if self.head_dim == 0 || self.head_dim > MAX_MODEL_HEAD_DIM {
+            return bad(format!(
+                "head_dim = {} không nằm trong [1, {MAX_MODEL_HEAD_DIM}]",
+                self.head_dim
+            ));
+        }
+        if self.n_heads.checked_mul(self.head_dim).is_none() {
+            return bad("head_count * head_dim bị tràn số".into());
         }
         if self.rope_dim == 0 || self.rope_dim > self.head_dim {
             return bad(format!(
@@ -170,8 +203,17 @@ impl ModelConfig {
         if self.rms_eps <= 0.0 || !self.rms_eps.is_finite() {
             return bad(format!("rms_epsilon = {} không hợp lệ", self.rms_eps));
         }
-        if self.vocab == 0 {
-            return bad("vocab = 0".into());
+        if self.vocab == 0 || self.vocab > MAX_MODEL_VOCAB {
+            return bad(format!(
+                "vocab = {} không nằm trong [1, {MAX_MODEL_VOCAB}]",
+                self.vocab
+            ));
+        }
+        if self.n_ctx == 0 || self.n_ctx > MAX_MODEL_CTX {
+            return bad(format!(
+                "context_length = {} không nằm trong [1, {MAX_MODEL_CTX}]",
+                self.n_ctx
+            ));
         }
         Ok(())
     }
@@ -283,5 +325,30 @@ mod tests {
         let p = cfg.est_params();
         // attn 1.77M + mlp 5.60M = 7.37M/layer × 8 = 58.9M, + embed 4.92M ≈ 63.8M
         assert!(p > 63_000_000 && p < 65_000_000, "est = {p}");
+    }
+
+    #[test]
+    fn rejects_excessive_block_count_and_dimensions() {
+        let mut m = base("evil");
+        m.insert("evil.block_count".into(), Value::U32(i32::MAX as u32));
+        assert!(ModelConfig::from_metadata(&m).is_err());
+
+        let mut m2 = base("evil");
+        m2.insert(
+            "evil.vocab_size".into(),
+            Value::U32((MAX_MODEL_VOCAB + 1) as u32),
+        );
+        assert!(ModelConfig::from_metadata(&m2).is_err());
+
+        let mut m3 = base("evil");
+        m3.insert(
+            "evil.embedding_length".into(),
+            Value::U32((MAX_MODEL_DIM + 1) as u32),
+        );
+        assert!(ModelConfig::from_metadata(&m3).is_err());
+
+        let mut m4 = base("evil");
+        m4.insert("evil.context_length".into(), Value::U32(0));
+        assert!(ModelConfig::from_metadata(&m4).is_err());
     }
 }

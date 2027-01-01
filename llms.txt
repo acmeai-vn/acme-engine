@@ -60,6 +60,7 @@
 - [Architecture Overview (English)](https://github.com/acmeai-vn/acme-engine/blob/main/docs/architecture.md) · [Vietnamese](https://github.com/acmeai-vn/acme-engine/blob/main/docs/architecture.vi.md)
 - [Changelog (English)](https://github.com/acmeai-vn/acme-engine/blob/main/docs/changelog.md) · [Vietnamese](https://github.com/acmeai-vn/acme-engine/blob/main/docs/changelog.vi.md)
 - [Technical Manual (English)](https://github.com/acmeai-vn/acme-engine/blob/main/docs/manual.md) · [Vietnamese](https://github.com/acmeai-vn/acme-engine/blob/main/docs/manual.vi.md)
+- [Reproducible Benchmarks (raw JSON & commands)](https://github.com/acmeai-vn/acme-engine/blob/main/benchmarks/README.md)
 - [Specs (v0–v7 & ILP, VI)](https://github.com/acmeai-vn/acme-engine/tree/main/docs/specs)
 
 ## Native CUDA Backend

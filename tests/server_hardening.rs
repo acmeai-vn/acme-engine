@@ -134,8 +134,12 @@ fn slow_client_hits_read_timeout_and_releases_worker() {
     let elapsed = t0.elapsed();
     let resp_txt = String::from_utf8_lossy(&resp);
     assert!(
-        resp_txt.starts_with("HTTP/1.1 400"),
-        "slow client expected 400 timeout, got: {resp_txt}"
+        resp_txt.starts_with("HTTP/1.1 408"),
+        "slow client expected 408 timeout, got: {resp_txt}"
+    );
+    assert!(
+        resp_txt.contains("request_timeout"),
+        "slow client expected request_timeout body, got: {resp_txt}"
     );
     assert!(
         elapsed < Duration::from_secs(2),
@@ -333,4 +337,108 @@ fn malformed_json_and_gguf_fuzz_never_panics() {
 
     let _ = std::fs::remove_file(&base_path);
     let _ = std::fs::remove_file(&fuzz_path);
+}
+
+#[test]
+fn slowloris_trickle_bytes_hits_total_deadline_and_recovers() {
+    let tmp = temp_gguf("slowloris");
+    let mut srv = spawn_hardened_server(tmp.clone(), 2, 2, 250);
+    let addr = srv.addr;
+
+    let t0 = Instant::now();
+    let mut slow = TcpStream::connect(addr).unwrap();
+    slow.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    slow.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nX-Slow: ")
+        .unwrap();
+    let _ = slow.flush();
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(50));
+        if slow.write_all(b"a").is_err() || slow.flush().is_err() {
+            break;
+        }
+        if t0.elapsed() > Duration::from_millis(1200) {
+            break;
+        }
+    }
+    let mut resp = Vec::new();
+    let _ = slow.read_to_end(&mut resp);
+    let elapsed = t0.elapsed();
+    let resp_txt = String::from_utf8_lossy(&resp);
+    assert!(
+        resp_txt.starts_with("HTTP/1.1 408"),
+        "slowloris expected 408 total-deadline timeout, got: {resp_txt:?} after {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "slowloris bypassed total deadline: {elapsed:?}"
+    );
+    drop(slow);
+
+    let (st_ok, _, _) = http_send_raw(
+        addr,
+        format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(
+        st_ok, 200,
+        "server did not recover after slowloris disconnect"
+    );
+
+    srv.stop();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn malicious_block_count_gguf_returns_error_without_abort() {
+    let tmp = temp_gguf("evil_blocks");
+    let mut data = std::fs::read(&tmp).unwrap();
+    let needle = b".block_count";
+    let pos = data
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("selftest gguf must contain .block_count metadata");
+    let vty_off = pos + needle.len();
+    let vty = u32::from_le_bytes(data[vty_off..vty_off + 4].try_into().unwrap());
+    let val_off = vty_off + 4;
+    match vty {
+        4 => data[val_off..val_off + 4].copy_from_slice(&(i32::MAX as u32).to_le_bytes()),
+        10 => data[val_off..val_off + 8].copy_from_slice(&(i32::MAX as u64).to_le_bytes()),
+        other => panic!("unexpected GGUF value type for block_count: {other}"),
+    }
+    let evil_path = std::env::temp_dir().join(format!("acme_evil_blk_{}.gguf", std::process::id()));
+    std::fs::write(&evil_path, &data).unwrap();
+
+    let file = GgufFile::open(&evil_path).expect("GGUF header itself remains parseable");
+    let res = acme_engine::Model::load(&file);
+    assert!(
+        res.is_err(),
+        "expected Model::load to reject malicious block_count=i32::MAX"
+    );
+
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&evil_path);
+}
+
+#[test]
+fn serve_defaults_start_cleanly_on_small_ctx_model() {
+    let tmp = temp_gguf("smallctx");
+    let mut cfg = ServerConfig::with_defaults(tmp.clone(), "small-ctx".into());
+    cfg.port = 0;
+    cfg.session_opts = SessionOptions {
+        device: DeviceMode::Cpu,
+        ..Default::default()
+    };
+    let mut srv =
+        start_server(cfg).expect("default serve config should auto-clamp slot_ctx for ctx=512");
+    assert_eq!(srv.summary.slot_ctx, 512);
+    let (st_ok, _, body_ok) = http_send_raw(
+        srv.addr,
+        format!(
+            "GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            srv.addr
+        )
+        .as_bytes(),
+    );
+    assert_eq!(st_ok, 200, "body={body_ok}");
+    srv.stop();
+    let _ = std::fs::remove_file(&tmp);
 }

@@ -239,6 +239,13 @@ jobs:
         run: |
           ./target/release/${{ matrix.bin }} version
 
+      - name: Run verification tests (Unix)
+        if: runner.os != 'Windows' && !matrix.cross
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked --lib --test server_hardening --test gguf_parse --test json
+
       - name: Verify cross-compiled binary architecture (Linux)
         if: matrix.cross && runner.os == 'Linux'
         shell: bash
@@ -253,6 +260,13 @@ jobs:
         shell: pwsh
         run: |
           .\target\release\${{ matrix.bin }} version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run verification tests (Windows)
+        if: runner.os == 'Windows' && !matrix.cross
+        shell: pwsh
+        run: |
+          cargo test --release --locked --lib --test server_hardening --test gguf_parse --test json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package release archive (Unix)

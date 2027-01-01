@@ -50,6 +50,8 @@
 | **CPU 8T `Q4_K_M`, `kv=f16` (`pp512 / tg128`)** | `691.6 / 75.4 tok/s` | `1662 / 93.7–100.2 tok/s` | Tracked for fused `vcvtph2ps` & wide GEMM |
 | **`KVBits r=64` (`ctx=2304`)** | **`4.4 MB` KV**, `1004.8 / 62.0 tok/s` (`pp2048/tg128`) | — | **`57.3×` KV compression** |
 
+> CPU note: the `+71–83%` CPU decode lead above is specifically at **`kv=q8`**. Comparing each engine's fastest CPU configuration (`kv=f16`), `llama.cpp` is currently **~20–25% faster on decode** (`93.7–100.2` vs `75.4 tok/s`) and **~2.4× faster on prefill** (`1,662` vs `691.6 tok/s`).
+
 ### Native CUDA (Google Colab NVIDIA Tesla T4, `Qwen3-0.6B-Q4_K_M`)
 
 | Workload | ACME Engine (CUDA) | `llama.cpp` (CUDA) | Delta / Result |
@@ -62,7 +64,7 @@
 | **Concurrent serve `--parallel 8` (`c=1/4/8`, `kv=q8`)** | **`278.5 / 605.8 / 809.0 tok/s`** *(`12.64 req/s`, `ready in 1.51s`, `0` errors)* | — | **`+173.7%` (`2.74×`) at `c=4`, `+228.3%` (`3.28×`) at `c=8`** vs `v0.11.4` (`TTFT p99 -62.4%` vs `v0.12.3`) |
 | **`Qwen3-4B-Q4_K_M` (`kv=q8`, `pp512 / tg128`, 3 runs)** | **`2,412.6 ± 48.0 / 60.0 ± 0.3 tok/s`** *(`v0.11.3` peak pp: `2,636.7`)* | `1,939.74 / 48.85 tok/s` *(`-d 512`; `-d 0`: `52.20`)* | **`+24.4%` pp / `+22.8%` fair-depth tg** (**`+14.9%` vs `-d 0`**) |
 
-> Note: **`v0.12.4` (`b7623ed`, `67/67` CUDA kernels, `0 B stack frame / 0 B spill` in `flash_attn.cu`, `8/8` `cuda_parity` PASS in `6.08s`, CI `scripts/check_cuda_abi.py` gate)** breaks **`809.0 tok/s` (`12.64 req/s`, `3.28×` vs `v0.11.4`)** at `serve --parallel 8 c=8` (`278.5 / 605.8 / 809.0 tok/s`, `24` req/lvl, `ready in 1.51s` incl. startup Batched CUDA Graph pre-warming, **`TTFT p99: 451.5 → 169.7 ms` (`-62.4%`)**, `E2E p95: 740.5 ms`, `0` errors), hits **`20,326.4 tok/s` on `kv=f16 pp512`**, **`294.8 tok/s` decode (`MMQ kv=q8`)**, **`--draft-ngram 3 -k 8: 588.1 tok/s` (`2.29×`)** (`K=4: 530.4`, `2.07×`), and rock-solid 5-run `--runs 5` decode **`287.2 ± 0.9 tok/s` (`p50=287.5`)**. See [`docs/changelog.md`](docs/changelog.md) for full release-by-release progression.
+> Raw measurements & exact reproduction commands live in [`benchmarks/`](benchmarks/README.md) ([`v0.12.4_colab_t4_qwen3_0.6b.json`](benchmarks/v0.12.4_colab_t4_qwen3_0.6b.json)). Full release-by-release progression is in [`docs/changelog.md`](docs/changelog.md).
 
 ---
 

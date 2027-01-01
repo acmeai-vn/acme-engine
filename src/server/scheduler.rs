@@ -384,14 +384,16 @@ fn run_worker(
         None => None,
     };
 
-    let slot_ctx = cfg.total_ctx / cfg.parallel;
-    if slot_ctx > target_model.cfg.n_ctx {
-        let _ = init_tx.send(Err(AppError::ContextOverflow {
-            pos: slot_ctx,
-            ctx: target_model.cfg.n_ctx,
-        }));
-        return;
-    }
+    let raw_slot_ctx = (cfg.total_ctx / cfg.parallel).max(1);
+    let slot_ctx = if raw_slot_ctx > target_model.cfg.n_ctx {
+        eprintln!(
+            "[acme-engine serve] cảnh báo: slot_ctx={raw_slot_ctx} vượt quá context_length={} của model, tự động hạ xuống {}",
+            target_model.cfg.n_ctx, target_model.cfg.n_ctx
+        );
+        target_model.cfg.n_ctx
+    } else {
+        raw_slot_ctx
+    };
 
     let mut slots: Vec<Slot<'_, '_>> = Vec::with_capacity(cfg.parallel);
     for slot_idx in 0..cfg.parallel {

@@ -59,6 +59,40 @@ jobs:
         run: |
           cargo run -- version
           cargo run -- selftest --out /tmp/acme-selftest.gguf
+      - name: Verify Vulkan SPIR-V shaders (.comp -> .spv)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslang-tools spirv-tools
+          SHADER_DIR="src/gpu_vk/shaders"
+          SPV_DIR="${SHADER_DIR}/spv"
+          TMP_SPV="/tmp/spv-check"
+          rm -rf "${TMP_SPV}" && mkdir -p "${TMP_SPV}"
+          shopt -s nullglob
+          comp_count=0
+          for comp in "${SHADER_DIR}"/*.comp; do
+            base="$(basename "${comp}" .comp)"
+            if [ ! -f "${SPV_DIR}/${base}.spv" ]; then
+              echo "Missing committed SPIR-V for ${comp}"
+              exit 1
+            fi
+            glslangValidator -V --target-env vulkan1.3 -S comp "${comp}" -o "${TMP_SPV}/${base}.spv"
+            spirv-val --target-env vulkan1.3 "${TMP_SPV}/${base}.spv"
+            spirv-val --target-env vulkan1.3 "${SPV_DIR}/${base}.spv"
+            comp_count=$((comp_count + 1))
+          done
+          spv_count=$(ls -1 "${SPV_DIR}"/*.spv | wc -l)
+          echo "Verified ${comp_count} .comp files against ${spv_count} committed .spv files"
+          if [ "${comp_count}" -ne "${spv_count}" ]; then
+            echo "Mismatch: ${comp_count} .comp vs ${spv_count} .spv"
+            exit 1
+          fi
+      - name: Vulkan software smoke test (Mesa Lavapipe)
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools
+          vulkaninfo --summary || true
+          cargo test --features gpu-vulkan --test vk_parity test_vk_device_discovery_and_capabilities
 
   windows:
     runs-on: windows-latest

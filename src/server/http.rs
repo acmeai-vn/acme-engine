@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{AppError, Result};
 use crate::json::{write_json_string, JsonValue};
@@ -158,14 +158,43 @@ pub fn unix_timestamp_secs() -> u64 {
         .as_secs()
 }
 
+fn timeout_response() -> HttpResponse {
+    HttpResponse::error_json(
+        408,
+        "Request Timeout",
+        "invalid_request_error",
+        "request_timeout",
+        "quá thời gian đọc HTTP request",
+    )
+}
+
+fn set_remaining_read_timeout(
+    stream: &TcpStream,
+    deadline: Instant,
+) -> std::result::Result<(), HttpResponse> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(timeout_response());
+    }
+    let rem = deadline.duration_since(now).max(Duration::from_millis(1));
+    let _ = stream.set_read_timeout(Some(rem));
+    Ok(())
+}
+
+enum ReadLineErr {
+    TooLarge,
+    Timeout,
+    Io(String),
+}
+
 pub fn read_http_request(
     stream: &mut TcpStream,
     max_body_bytes: usize,
     read_timeout_ms: u64,
 ) -> std::result::Result<HttpRequest, HttpResponse> {
-    let timeout = Some(Duration::from_millis(read_timeout_ms.max(100)));
-    let _ = stream.set_read_timeout(timeout);
+    let deadline = Instant::now() + Duration::from_millis(read_timeout_ms.max(100));
     let _ = stream.set_nonblocking(false);
+    set_remaining_read_timeout(stream, deadline)?;
 
     let cloned = stream.try_clone().map_err(|e| {
         HttpResponse::error_json(
@@ -180,25 +209,26 @@ pub fn read_http_request(
     let mut line_buf: Vec<u8> = Vec::with_capacity(256);
     let mut total_header_bytes = 0usize;
 
-    let n0 = read_bounded_line(&mut reader, &mut line_buf, MAX_HEADER_BYTES).map_err(|e| {
-        if e.contains("header_too_large") {
-            HttpResponse::error_json(
-                400,
-                "Bad Request",
-                "invalid_request_error",
-                "header_too_large",
-                "request line quá dài",
-            )
-        } else {
-            HttpResponse::error_json(
-                400,
-                "Bad Request",
-                "invalid_request_error",
-                "read_error",
-                &format!("lỗi đọc request: {e}"),
-            )
-        }
-    })?;
+    let n0 =
+        read_bounded_line(&mut reader, &mut line_buf, MAX_HEADER_BYTES, deadline).map_err(|e| {
+            match e {
+                ReadLineErr::Timeout => timeout_response(),
+                ReadLineErr::TooLarge => HttpResponse::error_json(
+                    400,
+                    "Bad Request",
+                    "invalid_request_error",
+                    "header_too_large",
+                    "request line quá dài",
+                ),
+                ReadLineErr::Io(msg) => HttpResponse::error_json(
+                    400,
+                    "Bad Request",
+                    "invalid_request_error",
+                    "read_error",
+                    &format!("lỗi đọc request: {msg}"),
+                ),
+            }
+        })?;
     if n0 == 0 {
         return Err(HttpResponse::error_json(
             400,
@@ -256,25 +286,25 @@ pub fn read_http_request(
                 "tổng kích thước HTTP header vượt 32 KiB",
             ));
         }
-        let n = read_bounded_line(&mut reader, &mut line_buf, remain).map_err(|e| {
-            if e.contains("header_too_large") {
-                HttpResponse::error_json(
+        let n = read_bounded_line(&mut reader, &mut line_buf, remain, deadline).map_err(
+            |e| match e {
+                ReadLineErr::Timeout => timeout_response(),
+                ReadLineErr::TooLarge => HttpResponse::error_json(
                     400,
                     "Bad Request",
                     "invalid_request_error",
                     "header_too_large",
                     "tổng kích thước HTTP header vượt 32 KiB",
-                )
-            } else {
-                HttpResponse::error_json(
+                ),
+                ReadLineErr::Io(msg) => HttpResponse::error_json(
                     400,
                     "Bad Request",
                     "invalid_request_error",
                     "read_header_error",
-                    &format!("lỗi đọc header: {e}"),
-                )
-            }
-        })?;
+                    &format!("lỗi đọc header: {msg}"),
+                ),
+            },
+        )?;
         if n == 0 {
             break;
         }
@@ -351,16 +381,39 @@ pub fn read_http_request(
     }
 
     let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body).map_err(|e| {
-            HttpResponse::error_json(
-                400,
-                "Bad Request",
-                "invalid_request_error",
-                "incomplete_body",
-                &format!("không đọc đủ body JSON: {e}"),
-            )
-        })?;
+    let mut read_bytes = 0usize;
+    while read_bytes < content_length {
+        set_remaining_read_timeout(reader.get_ref(), deadline)?;
+        match reader.read(&mut body[read_bytes..]) {
+            Ok(0) => {
+                return Err(HttpResponse::error_json(
+                    400,
+                    "Bad Request",
+                    "invalid_request_error",
+                    "incomplete_body",
+                    "không đọc đủ body JSON: unexpected EOF",
+                ));
+            }
+            Ok(n) => read_bytes += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) || Instant::now() >= deadline =>
+            {
+                return Err(timeout_response());
+            }
+            Err(e) => {
+                return Err(HttpResponse::error_json(
+                    400,
+                    "Bad Request",
+                    "invalid_request_error",
+                    "incomplete_body",
+                    &format!("không đọc đủ body JSON: {e}"),
+                ));
+            }
+        }
     }
 
     Ok(HttpRequest {
@@ -371,15 +424,34 @@ pub fn read_http_request(
     })
 }
 
-/// Đọc tối đa 1 dòng kết thúc bởi `\n` hoặc EOF, giới hạn cứng `max_bytes` tránh cấp phát vô hạn.
-fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
+/// Đọc tối đa 1 dòng kết thúc bởi `\n` hoặc EOF, giới hạn cứng `max_bytes` và tổng `deadline` chống Slowloris.
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
     buf: &mut Vec<u8>,
     max_bytes: usize,
-) -> std::result::Result<usize, String> {
+    deadline: Instant,
+) -> std::result::Result<usize, ReadLineErr> {
     buf.clear();
     loop {
-        let avail = reader.fill_buf().map_err(|e| e.to_string())?;
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ReadLineErr::Timeout);
+        }
+        let rem = deadline.duration_since(now).max(Duration::from_millis(1));
+        let _ = reader.get_ref().set_read_timeout(Some(rem));
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) || Instant::now() >= deadline =>
+            {
+                return Err(ReadLineErr::Timeout);
+            }
+            Err(e) => return Err(ReadLineErr::Io(e.to_string())),
+        };
         if avail.is_empty() {
             return Ok(buf.len());
         }
@@ -388,7 +460,7 @@ fn read_bounded_line<R: BufRead>(
             None => avail.len(),
         };
         if buf.len().saturating_add(consume_len) > max_bytes {
-            return Err("header_too_large".to_string());
+            return Err(ReadLineErr::TooLarge);
         }
         buf.extend_from_slice(&avail[..consume_len]);
         let found_nl = consume_len <= avail.len() && avail[consume_len - 1] == b'\n';

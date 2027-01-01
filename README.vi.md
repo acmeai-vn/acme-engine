@@ -50,6 +50,8 @@
 | **CPU 8T `Q4_K_M`, `kv=f16` (`pp512 / tg128`)** | `691.6 / 75.4 tok/s` | `1662 / 93.7–100.2 tok/s` | Chưa gộp `vcvtph2ps` & micro-kernel GEMM rộng |
 | **`KVBits r=64` (`ctx=2304`)** | **`4.4 MB` KV**, `1004.8 / 62.0 tok/s` (`pp2048/tg128`) | — | **Nén KV `57.3×`** |
 
+> Lưu ý CPU: mức dẫn `+71–83%` phía trên chỉ tính ở **`kv=q8`**. Khi so cấu hình CPU nhanh nhất của mỗi bên (`kv=f16`), `llama.cpp` hiện **nhanh hơn khoảng 20–25% khi decode** (`93.7–100.2` vs `75.4 tok/s`) và **nhanh hơn khoảng 2.4× khi prefill** (`1,662` vs `691.6 tok/s`).
+
 ### Native CUDA (Google Colab NVIDIA Tesla T4, `Qwen3-0.6B-Q4_K_M`)
 
 | Kịch bản đo | ACME Engine (CUDA) | `llama.cpp` (CUDA) | Chênh lệch / Ghi chú |
@@ -62,7 +64,7 @@
 | **Serve đa luồng `--parallel 8` (`c=1/4/8`, `kv=q8`)** | **`278.5 / 605.8 / 809.0 tok/s`** *(`12.64 req/s`, `ready in 1.51s`, `0` lỗi)* | — | **`+173.7%` (`2.74×`) ở `c=4`, `+228.3%` (`3.28×`) ở `c=8`** vs `v0.11.4` (`TTFT p99 -62.4%` vs `v0.12.3`) |
 | **`Qwen3-4B-Q4_K_M` (`kv=q8`, `pp512 / tg128`, 3 lượt)** | **`2,412.6 ± 48.0 / 60.0 ± 0.3 tok/s`** *(`v0.11.3` peak pp: `2,636.7`)* | `1,939.74 / 48.85 tok/s` *(`-d 512`; `-d 0`: `52.20`)* | **`+24.4%` pp / `+22.8%` tg đúng độ sâu KV** (**`+14.9%` vs `-d 0`**) |
 
-> Lưu ý: **`v0.12.4` (`b7623ed`, `67/67` kernel CUDA, `0 B stack frame / 0 B spill` ở `flash_attn.cu`, `8/8` `cuda_parity` PASS trong `6.08s`, cổng CI `scripts/check_cuda_abi.py`)** vượt mốc **`809.0 tok/s` (`12.64 req/s`, `3.28×` vs `v0.11.4`)** ở `serve --parallel 8 c=8` (`278.5 / 605.8 / 809.0 tok/s`, `24` req/mức, `ready in 1.51s` gồm pre-warm Batched CUDA Graphs, **`TTFT p99: 451.5 → 169.7 ms` (`-62.4%`)**, `E2E p95: 740.5 ms`, `0` lỗi), lập kỷ lục **`kv=f16 pp512: 20,326.4 tok/s`**, **`MMQ kv=q8` decode `294.8 tok/s`**, **`--draft-ngram 3 -k 8: 588.1 tok/s` (`2.29×`)** (`K=4: 530.4`, `2.07×`), và 5-run `--runs 5` ổn định **`287.2 ± 0.9 tok/s` (`p50=287.5`)**. Xem chi tiết tại [`docs/changelog.vi.md`](docs/changelog.vi.md).
+> Số liệu gốc & lệnh tái lập nằm tại [`benchmarks/`](benchmarks/README.md) ([`v0.12.4_colab_t4_qwen3_0.6b.json`](benchmarks/v0.12.4_colab_t4_qwen3_0.6b.json)). Tiến trình chi tiết từng phiên bản xem tại [`docs/changelog.vi.md`](docs/changelog.vi.md).
 
 ---
 
