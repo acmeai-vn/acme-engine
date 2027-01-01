@@ -907,7 +907,7 @@ impl CudaSession {
             &mut ty2_u as *mut _ as *mut c_void,
         ];
         let total_out = o0_u + o1_u + o2_u;
-        let gx = total_out.div_ceil(4).max(1);
+        let gx = total_out.div_ceil(8).max(1);
         // SAFETY: Args match `acme_matvec_q4_k_multi_dp4a`.
         unsafe {
             launch_kernel(

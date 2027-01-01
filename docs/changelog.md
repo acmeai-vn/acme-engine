@@ -52,6 +52,7 @@ This document tracks every release of **ACME Engine (`acme-engine`)**. Each mile
 | **`v0.11.1`** *(Patch: RFC 7230 HTTP + CI)* | `5565845` | — *(serving patch & green CI)* | Single-syscall coalesced `HttpResponse::write_to` + `finish_error_response` (`Shutdown::Write` + `64 KiB`/`50 ms` drain preventing Linux `TCP RST` on early errors, `c678457`), Linux CI `aarch64-unknown-linux-gnu` target install (`660be15`) — Linux (`Run release tests`) & Windows CI 100% green (`52958825292`) |
 | **`v0.11.2`** *(Reproducible & Concurrent Bench)* | `93c68e9` | **`kv=q8`**: **`19,299.6 / 264.7`** · **`kv=f16`**: **`18,260.5 / 266.6`** · **`pp2048`**: **`16,372.5 / 229.9`** · **`ngram K=8`**: **`448.6`** | **7/7 fair-depth sweep on Colab T4** (`kv=f16 -d 512`: `266.6` vs `266.4`, **`KVBits 1,775.1 / 131.7`**, 5-run `Qwen3-0.6B`: **`18,241.8 ± 758.1 / 266.5 ± 2.7`**); exposed `49×` `Qwen3-4B` prefill bottleneck (`40.3 / 47.2` vs `1,983.5 / 54.98`) |
 | **`v0.11.3`** *(4B+ CUDA Prefill & `Q6_K r4`)* | `33ecda1` | **`Qwen3-4B`**: **`2,636.7 ± 29.9 / 47.1 ± 0.5`** *(`kv=q8`, 3 runs)* | **Strided `cuBLASLt` `ld_d`**, **dynamic `w_f16_scratch` (`32..=128 MiB`, `4B = 95 MiB`)**, generalized **`Q6_K r4`** — **`Qwen3-4B` prefill `65.4×` (`40.3 → 2,636.7`, `+28.7%` vs `llama.cpp` `2,048.15`)**, `TTFT 12,765 → 194.5 ms` |
+| **`v0.11.4`** *(Vectorized `uint4` 2-row `Q4_K`)* | releasing | — *(awaiting Colab T4 `Qwen3-4B` & `0.6B` rerun)* | **`8`-lane `uint4` (`LDG.E.128`) + `2`-row/warp (`8` rows/block)** for `acme_matvec_q4_k_dp4a` & `multi` (register-shared `uint2` `x_q8` + `q6k_row2_dot`), targeting `Qwen3-4B` decode past `llama.cpp -d 512` (`58.49 tok/s`) |
 
 ### Native CUDA Benchmark Progression vs. `llama.cpp`
 
@@ -808,3 +809,12 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
 | `llama.cpp` CUDA (`-ngl 99 -fa 1`) | `2,048.15 ± 7.06` | `62.42 ± 1.11` *(`-d 0`)* · **`58.49 ± 0.63`** *(`-d 512`)* | — | Same `Qwen3-4B-Q4_K_M.gguf` file |
 
 - **`Qwen3-4B` Analysis:** Prefill jumped **`65.4×`** (`TTFT` dropped **`-98.5%`**: `12,765.1 → 194.5 ms`) and **beat `llama.cpp` by `+28.7%`** (`p50=2,631.2`, `min=2,610.0`, `max=2,669.0`). Decode hit `47.1 ± 0.5 tok/s` (`p50=47.0`, `~118.3 GB/s` effective DRAM bandwidth vs `146.9 GB/s` for `llama.cpp -d 512`): because most `4B` weights are **`Q4_K` running `1` row/warp with `32×4B` loads**, the **`v0.11.4`** target to push `4B` past `58.5 tok/s` is `uint4` 128-bit vectorized + `2`-row/warp `acme_matvec_q4_k_dp4a`.
+
+---
+
+### `v0.11.4` — Vectorized `uint4` (`LDG.E.128`) & `2`-Row/Warp `Q4_K` CUDA Decode (`8` rows/block)
+- **Changes implemented (preserving `0` proc-macro crates, `0` new dependencies, `63` CUDA kernels, unchanged ABIs):**
+  1. **`8`-lane `uint4` (`LDG.E.128`) + `2`-row/warp `Q4_K` ([`cuda/mmq_dp4a.cu`](../cuda/mmq_dp4a.cu)):** Added `q4k_sb_vec4_dot`, `q4k_row1_dot_vec4`, and `q4k_row2_dot_vec4` — each 8-lane group streams 1 full `144 B` super-block (`4` super-blocks in parallel per warp iteration), loads `x_q8` **once** via `uint2` (`LDG.E.64`), and reuses it across both rows in registers.
+  2. **Upgraded `acme_matvec_q4_k_multi_dp4a` & `q6k_row2_dot`:** Both `Q+K+V` (including `Q6_K` `V`, strictly `uint32_t` 4-byte loads) and `Gate+Up` run `2` rows/warp (`8` rows/block), with safe per-row fallback for odd segment boundaries.
+  3. **Updated grid sizing to `8` rows/block ([`src/gpu_cuda/device.rs`](../src/gpu_cuda/device.rs), [`src/gpu_cuda/session.rs`](../src/gpu_cuda/session.rs)):** `CudaModules::matvec_rows_per_block(GgmlType::Q4_K)` returns `8` (others stay `4`), and `launch_matvec_q4_k_multi` uses `total_out.div_ceil(8)`.
+- **Target on Colab T4 (`Qwen3-4B-Q4_K_M` & `Qwen3-0.6B-Q4_K_M`):** Lift effective `Q4_K` DRAM bandwidth from `118.3 → 150+ GB/s`, pushing `Qwen3-4B` decode from `47.1 tok/s` **past `llama.cpp -d 512` (`58.49 tok/s`)**.
