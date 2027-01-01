@@ -1623,14 +1623,39 @@ extern "C" __global__ void acme_batch_argmax(
         return;
     }
     const uint32_t tid = threadIdx.x;
+    const uint32_t n_vec = vocab >> 2u;
     const float* lr = logits + static_cast<size_t>(row) * vocab;
     float best_v = -INFINITY;
     uint32_t best_i = 0u;
-    for (uint32_t i = tid; i < vocab; i += blockDim.x) {
-        const float v = lr[i];
-        if (v > best_v || (v == best_v && i < best_i)) {
-            best_v = v;
-            best_i = i;
+    if ((vocab & 3u) == 0u && (reinterpret_cast<size_t>(lr) & 15u) == 0u) {
+        const float4* lr4 = reinterpret_cast<const float4*>(lr);
+        for (uint32_t i4 = tid; i4 < n_vec; i4 += blockDim.x) {
+            const float4 v4 = __ldg(&lr4[i4]);
+            const uint32_t base = i4 << 2u;
+            if (v4.x > best_v || (v4.x == best_v && base < best_i)) {
+                best_v = v4.x;
+                best_i = base;
+            }
+            if (v4.y > best_v || (v4.y == best_v && (base + 1u) < best_i)) {
+                best_v = v4.y;
+                best_i = base + 1u;
+            }
+            if (v4.z > best_v || (v4.z == best_v && (base + 2u) < best_i)) {
+                best_v = v4.z;
+                best_i = base + 2u;
+            }
+            if (v4.w > best_v || (v4.w == best_v && (base + 3u) < best_i)) {
+                best_v = v4.w;
+                best_i = base + 3u;
+            }
+        }
+    } else {
+        for (uint32_t i = tid; i < vocab; i += blockDim.x) {
+            const float v = lr[i];
+            if (v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
         }
     }
     __shared__ float s_val[256];

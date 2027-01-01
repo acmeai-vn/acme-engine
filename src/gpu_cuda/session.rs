@@ -3572,53 +3572,20 @@ impl CudaSession {
         })
     }
 
-    /// Executes a true batched GPU decode step for `B = 2..=16` cloned CUDA sessions
-    /// that share the same `Arc<CudaShared>` weights: every linear projection (`Q/K/V`,
-    /// `attn_out`, `gate/up/down`, `lm_head`) reads model weights **once** for all `B`
-    /// tokens, while QK-norm/RoPE/KV-append and Flash-Decoding target each slot's own
-    /// `CudaKvCache` and independent `positions[slot_i]`.
-    ///
-    /// Returns `Ok(false)` when preconditions are not met so callers can fall back to
-    /// sequential `step_token_gpu`.
-    pub fn batch_step_tokens_gpu(
+    fn run_batched_decode_core(
         sessions: &mut [&mut CudaSession],
+        shared: &Arc<CudaShared>,
         tokens: &[u32],
         positions: &[usize],
-        out_logits: &mut [&mut [f32]],
-    ) -> Result<bool> {
+        kv_type: KvType,
+        n_gpu_layers: usize,
+        cfg: &ModelConfig,
+    ) -> Result<()> {
         let b = sessions.len();
-        if b != tokens.len() || b != positions.len() || b != out_logits.len() {
-            return Err(AppError::InvalidInput(
-                "CudaSession::batch_step_tokens_gpu: kích thước batch không khớp".into(),
-            ));
-        }
-        if !(2..=MAX_VERIFY_BATCH).contains(&b) {
-            return Ok(false);
-        }
-        let kv_type = sessions[0].kv.kv_type;
-        let n_gpu_layers = sessions[0].n_gpu_layers;
-        let cfg = sessions[0].cfg.clone();
-        if !sessions[0].has_output_head || n_gpu_layers != cfg.n_layers {
-            return Ok(false);
-        }
-        for s in sessions.iter().skip(1) {
-            if !Arc::ptr_eq(&s.shared, &sessions[0].shared)
-                || !s.has_output_head
-                || s.n_gpu_layers != n_gpu_layers
-                || s.kv.kv_type != kv_type
-            {
-                return Ok(false);
-            }
-        }
-
-        let shared = Arc::clone(&sessions[0].shared);
-        let _guard = shared.exec_mu.lock().unwrap_or_else(|e| e.into_inner());
-
         let kv_ty = kv_type_code(kv_type)?;
         let is_kvbits = kv_type == KvType::KvBits;
         let q_w = cfg.q_width();
         let kv_w = cfg.kv_width();
-        let vocab = cfg.vocab;
         let scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
         let q8_row_bytes = (q_w / 32) * Q8_1_BLOCK_BYTES;
         let splitk_enabled = sessions[0].splitk_enabled;
@@ -4072,8 +4039,63 @@ impl CudaSession {
             }
         }
 
-        // 3) Batched lm_head for all B tokens + single DtoH download.
+        // 3) Batched lm_head for all B tokens.
         sessions[0].launch_lm_head(b, LmHeadMode::AllTokens)?;
+        Ok(())
+    }
+
+    /// Executes a true batched GPU decode step for `B = 2..=16` cloned CUDA sessions
+    /// that share the same `Arc<CudaShared>` weights: every linear projection (`Q/K/V`,
+    /// `attn_out`, `gate/up/down`, `lm_head`) reads model weights **once** for all `B`
+    /// tokens, while QK-norm/RoPE/KV-append and Flash-Decoding target each slot's own
+    /// `CudaKvCache` and independent `positions[slot_i]`.
+    ///
+    /// Returns `Ok(false)` when preconditions are not met so callers can fall back to
+    /// sequential `step_token_gpu`.
+    pub fn batch_step_tokens_gpu(
+        sessions: &mut [&mut CudaSession],
+        tokens: &[u32],
+        positions: &[usize],
+        out_logits: &mut [&mut [f32]],
+    ) -> Result<bool> {
+        let b = sessions.len();
+        if b != tokens.len() || b != positions.len() || b != out_logits.len() {
+            return Err(AppError::InvalidInput(
+                "CudaSession::batch_step_tokens_gpu: kích thước batch không khớp".into(),
+            ));
+        }
+        if !(2..=MAX_VERIFY_BATCH).contains(&b) {
+            return Ok(false);
+        }
+        let kv_type = sessions[0].kv.kv_type;
+        let n_gpu_layers = sessions[0].n_gpu_layers;
+        let cfg = sessions[0].cfg.clone();
+        if !sessions[0].has_output_head || n_gpu_layers != cfg.n_layers {
+            return Ok(false);
+        }
+        for s in sessions.iter().skip(1) {
+            if !Arc::ptr_eq(&s.shared, &sessions[0].shared)
+                || !s.has_output_head
+                || s.n_gpu_layers != n_gpu_layers
+                || s.kv.kv_type != kv_type
+            {
+                return Ok(false);
+            }
+        }
+
+        let shared = Arc::clone(&sessions[0].shared);
+        let _guard = shared.exec_mu.lock().unwrap_or_else(|e| e.into_inner());
+        Self::run_batched_decode_core(
+            sessions,
+            &shared,
+            tokens,
+            positions,
+            kv_type,
+            n_gpu_layers,
+            &cfg,
+        )?;
+
+        let vocab = cfg.vocab;
         let n_bytes = b * vocab * 4;
         sessions[0].host_bytes.resize(n_bytes, 0);
         shared
@@ -4086,6 +4108,60 @@ impl CudaSession {
             let start = slot_i * row_bytes;
             bytes_to_f32_slice(&sessions[0].host_bytes[start..start + row_bytes], out_row)?;
             sessions[slot_i].kv.kv_len = positions[slot_i] + 1;
+        }
+        Ok(true)
+    }
+
+    /// Greedy batched GPU decode for `B = 2..=16` cloned CUDA sessions: executes the
+    /// exact same shared-weight forward pass as `batch_step_tokens_gpu`, then runs
+    /// `acme_batch_argmax` on GPU and downloads **only `B × 4` bytes** instead of
+    /// `B × vocab × 4` bytes of logits.
+    pub fn batch_step_tokens_gpu_argmax(
+        sessions: &mut [&mut CudaSession],
+        tokens: &[u32],
+        positions: &[usize],
+        out_argmax: &mut [u32],
+    ) -> Result<bool> {
+        let b = sessions.len();
+        if b != tokens.len() || b != positions.len() || b != out_argmax.len() {
+            return Err(AppError::InvalidInput(
+                "CudaSession::batch_step_tokens_gpu_argmax: kích thước batch không khớp".into(),
+            ));
+        }
+        if !(2..=MAX_VERIFY_BATCH).contains(&b) {
+            return Ok(false);
+        }
+        let kv_type = sessions[0].kv.kv_type;
+        let n_gpu_layers = sessions[0].n_gpu_layers;
+        let cfg = sessions[0].cfg.clone();
+        if !sessions[0].has_output_head || n_gpu_layers != cfg.n_layers {
+            return Ok(false);
+        }
+        for s in sessions.iter().skip(1) {
+            if !Arc::ptr_eq(&s.shared, &sessions[0].shared)
+                || !s.has_output_head
+                || s.n_gpu_layers != n_gpu_layers
+                || s.kv.kv_type != kv_type
+            {
+                return Ok(false);
+            }
+        }
+
+        let shared = Arc::clone(&sessions[0].shared);
+        let _guard = shared.exec_mu.lock().unwrap_or_else(|e| e.into_inner());
+        Self::run_batched_decode_core(
+            sessions,
+            &shared,
+            tokens,
+            positions,
+            kv_type,
+            n_gpu_layers,
+            &cfg,
+        )?;
+        sessions[0].run_batch_argmax(b, out_argmax)?;
+
+        for (slot_i, &pos) in positions.iter().enumerate() {
+            sessions[slot_i].kv.kv_len = pos + 1;
         }
         Ok(true)
     }

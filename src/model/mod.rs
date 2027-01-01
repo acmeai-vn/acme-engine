@@ -8,6 +8,8 @@ pub mod scratch;
 pub mod weights;
 
 pub use config::ModelConfig;
-pub use forward::{batched_decode_step, Model, Session, SessionOptions};
+pub use forward::{
+    batched_decode_step, batched_decode_step_argmax, Model, Session, SessionOptions,
+};
 pub use scratch::{BatchScratch, Scratch};
 pub use weights::{LayerWeights, Weights};

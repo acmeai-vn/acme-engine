@@ -13,7 +13,9 @@ use crate::gguf::GgufFile;
 use crate::gpu_config::{DeviceMode, GpuOffload};
 use crate::grammar::{compile_json_object, CompiledGrammar, Grammar, GrammarMatcher, VocabTrie};
 use crate::kv_cache::KvMode;
-use crate::model::{batched_decode_step, BatchScratch, Model, Session, SessionOptions};
+use crate::model::{
+    batched_decode_step, batched_decode_step_argmax, BatchScratch, Model, Session, SessionOptions,
+};
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::server::metrics::ServerMetrics;
 use crate::server::sse::StopStreamBuffer;
@@ -294,6 +296,7 @@ struct ActiveTask {
     first_tok_recorded: bool,
     last_tok_at: Option<Instant>,
     last_logits: Vec<f32>,
+    last_argmax_tok: Option<u32>,
     pending_input_tok: Option<u32>,
     speculative_done: bool,
 }
@@ -601,6 +604,7 @@ fn run_worker(
                             if task.prefill_pos == task.prompt_tokens.len() {
                                 task.last_logits.clear();
                                 task.last_logits.extend_from_slice(logits);
+                                task.last_argmax_tok = None;
                                 slot.phase = SlotPhase::Decoding;
                             }
                             if slot.session.shift_count() > 0 {
@@ -942,17 +946,27 @@ fn run_worker(
                 continue;
             }
 
-            let sample_res = match task.matcher.as_mut() {
-                Some(gm) => match gm.compute_mask(&trie) {
-                    Ok(mask) => {
-                        task.sampler
-                            .sample_with_mask(&task.last_logits, &task.generated, mask)
-                    }
-                    Err(e) => Err(e),
-                },
-                None => task
-                    .sampler
-                    .sample_with_mask(&task.last_logits, &task.generated, None),
+            let sample_res = if task.matcher.is_none() && task.sampler.is_greedy() {
+                if let Some(tok) = task.last_argmax_tok.take() {
+                    Ok(tok)
+                } else {
+                    task.sampler
+                        .sample_with_mask(&task.last_logits, &task.generated, None)
+                }
+            } else {
+                task.last_argmax_tok = None;
+                match task.matcher.as_mut() {
+                    Some(gm) => match gm.compute_mask(&trie) {
+                        Ok(mask) => {
+                            task.sampler
+                                .sample_with_mask(&task.last_logits, &task.generated, mask)
+                        }
+                        Err(e) => Err(e),
+                    },
+                    None => task
+                        .sampler
+                        .sample_with_mask(&task.last_logits, &task.generated, None),
+                }
             };
 
             let tok = match sample_res {
@@ -1037,52 +1051,149 @@ fn run_worker(
             step_tokens.push(tok);
         }
 
-        // 6) Gộp lô `batched_decode_step` cho tất cả slot vừa sinh token & cần logits bước kế tiếp
+        // 6) Gộp lô `batched_decode_step` (ưu tiên GPU Argmax fast path khi mọi slot greedy & không grammar)
         if !step_indices.is_empty() {
-            let mut session_refs: Vec<&mut Session<'_, '_>> =
-                Vec::with_capacity(step_indices.len());
-            let mut idx_pos = 0usize;
-            for (s_idx, slot) in slots.iter_mut().enumerate() {
-                if idx_pos < step_indices.len() && step_indices[idx_pos] == s_idx {
-                    session_refs.push(&mut slot.session);
-                    idx_pos += 1;
+            let all_greedy_unmasked = step_indices.iter().all(|&s_idx| {
+                slots[s_idx]
+                    .active
+                    .as_ref()
+                    .is_some_and(|t| t.matcher.is_none() && t.sampler.is_greedy())
+            });
+
+            let mut handled_argmax = false;
+            if all_greedy_unmasked
+                && step_indices.len() == 1
+                && slots[step_indices[0]].session.is_full_gpu()
+            {
+                let s_idx = step_indices[0];
+                let tok = step_tokens[0];
+                let slot = &mut slots[s_idx];
+                if let Some(mut task) = slot.active.take() {
+                    match slot.session.step_sample(
+                        tok,
+                        &mut task.sampler,
+                        &task.generated,
+                        None,
+                        false,
+                    ) {
+                        Ok(next_tok) => {
+                            if slot.session.shift_count() > 0 {
+                                slot.cached_tokens.clear();
+                            } else if slot.cached_tokens.len() < slot_ctx {
+                                slot.cached_tokens.push(tok);
+                            }
+                            task.last_argmax_tok = Some(next_tok);
+                            task.pending_input_tok = None;
+                            slot.active = Some(task);
+                        }
+                        Err(e) => {
+                            let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
+                            slot.phase = SlotPhase::Idle;
+                            slot.last_idle_tick = tick;
+                        }
+                    }
+                    handled_argmax = true;
+                }
+            } else if all_greedy_unmasked && step_indices.len() >= 2 {
+                let mut session_refs: Vec<&mut Session<'_, '_>> =
+                    Vec::with_capacity(step_indices.len());
+                let mut idx_pos = 0usize;
+                for (s_idx, slot) in slots.iter_mut().enumerate() {
+                    if idx_pos < step_indices.len() && step_indices[idx_pos] == s_idx {
+                        session_refs.push(&mut slot.session);
+                        idx_pos += 1;
+                    }
+                }
+                let mut argmax_out = vec![0u32; step_indices.len()];
+                match batched_decode_step_argmax(
+                    &target_model,
+                    &mut session_refs,
+                    &step_tokens,
+                    &mut argmax_out,
+                ) {
+                    Ok(true) => {
+                        drop(session_refs);
+                        for (k_i, &s_idx) in step_indices.iter().enumerate() {
+                            let slot = &mut slots[s_idx];
+                            let tok = step_tokens[k_i];
+                            if slot.session.shift_count() > 0 {
+                                slot.cached_tokens.clear();
+                            } else if slot.cached_tokens.len() < slot_ctx {
+                                slot.cached_tokens.push(tok);
+                            }
+                            if let Some(ref mut task) = slot.active {
+                                task.last_argmax_tok = Some(argmax_out[k_i]);
+                                task.pending_input_tok = None;
+                            }
+                        }
+                        handled_argmax = true;
+                    }
+                    Ok(false) => {
+                        drop(session_refs);
+                    }
+                    Err(e) => {
+                        drop(session_refs);
+                        let msg = e.to_string();
+                        for &s_idx in &step_indices {
+                            let slot = &mut slots[s_idx];
+                            if let Some(task) = slot.active.take() {
+                                let _ = task.event_tx.send(StreamEvent::Error(msg.clone()));
+                            }
+                            slot.phase = SlotPhase::Idle;
+                            slot.last_idle_tick = tick;
+                        }
+                        handled_argmax = true;
+                    }
                 }
             }
 
-            match batched_decode_step(
-                &target_model,
-                &mut session_refs,
-                &step_tokens,
-                &mut batch_scratch,
-                &batch_pool,
-            ) {
-                Ok(()) => {
-                    drop(session_refs);
-                    for (k_i, &s_idx) in step_indices.iter().enumerate() {
-                        let slot = &mut slots[s_idx];
-                        let tok = step_tokens[k_i];
-                        if slot.session.shift_count() > 0 {
-                            slot.cached_tokens.clear();
-                        } else if slot.cached_tokens.len() < slot_ctx {
-                            slot.cached_tokens.push(tok);
-                        }
-                        if let Some(ref mut task) = slot.active {
-                            task.last_logits.clear();
-                            task.last_logits.extend_from_slice(slot.session.logits());
-                            task.pending_input_tok = None;
-                        }
+            if !handled_argmax {
+                let mut session_refs: Vec<&mut Session<'_, '_>> =
+                    Vec::with_capacity(step_indices.len());
+                let mut idx_pos = 0usize;
+                for (s_idx, slot) in slots.iter_mut().enumerate() {
+                    if idx_pos < step_indices.len() && step_indices[idx_pos] == s_idx {
+                        session_refs.push(&mut slot.session);
+                        idx_pos += 1;
                     }
                 }
-                Err(e) => {
-                    drop(session_refs);
-                    let msg = e.to_string();
-                    for &s_idx in &step_indices {
-                        let slot = &mut slots[s_idx];
-                        if let Some(task) = slot.active.take() {
-                            let _ = task.event_tx.send(StreamEvent::Error(msg.clone()));
+
+                match batched_decode_step(
+                    &target_model,
+                    &mut session_refs,
+                    &step_tokens,
+                    &mut batch_scratch,
+                    &batch_pool,
+                ) {
+                    Ok(()) => {
+                        drop(session_refs);
+                        for (k_i, &s_idx) in step_indices.iter().enumerate() {
+                            let slot = &mut slots[s_idx];
+                            let tok = step_tokens[k_i];
+                            if slot.session.shift_count() > 0 {
+                                slot.cached_tokens.clear();
+                            } else if slot.cached_tokens.len() < slot_ctx {
+                                slot.cached_tokens.push(tok);
+                            }
+                            if let Some(ref mut task) = slot.active {
+                                task.last_logits.clear();
+                                task.last_logits.extend_from_slice(slot.session.logits());
+                                task.last_argmax_tok = None;
+                                task.pending_input_tok = None;
+                            }
                         }
-                        slot.phase = SlotPhase::Idle;
-                        slot.last_idle_tick = tick;
+                    }
+                    Err(e) => {
+                        drop(session_refs);
+                        let msg = e.to_string();
+                        for &s_idx in &step_indices {
+                            let slot = &mut slots[s_idx];
+                            if let Some(task) = slot.active.take() {
+                                let _ = task.event_tx.send(StreamEvent::Error(msg.clone()));
+                            }
+                            slot.phase = SlotPhase::Idle;
+                            slot.last_idle_tick = tick;
+                        }
                     }
                 }
             }
@@ -1259,6 +1370,7 @@ fn admit_request(
         first_tok_recorded: false,
         last_tok_at: None,
         last_logits: Vec::new(),
+        last_argmax_tok: None,
         pending_input_tok: None,
         speculative_done: false,
     });

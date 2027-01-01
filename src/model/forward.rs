@@ -2525,6 +2525,90 @@ pub fn batched_decode_step(
     Ok(())
 }
 
+/// Gộp 1 bước decode greedy trên GPU cho `B >= 2` slot CUDA dùng chung trọng số,
+/// chỉ tải `B × 4` byte token id (`acme_batch_argmax`) thay vì `B × vocab × 4` byte logits.
+/// Trả về `Ok(false)` nếu backend không hỗ trợ để caller fallback sang `batched_decode_step`.
+pub fn batched_decode_step_argmax(
+    model: &Model<'_>,
+    sessions: &mut [&mut Session<'_, '_>],
+    tokens: &[u32],
+    out_argmax: &mut [u32],
+) -> Result<bool> {
+    if sessions.len() != tokens.len() || sessions.len() != out_argmax.len() || sessions.is_empty() {
+        return Err(AppError::InvalidInput(
+            "batched_decode_step_argmax: kích thước sessions/tokens/out_argmax không khớp".into(),
+        ));
+    }
+
+    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
+    if sessions.len() >= 2 && sessions.iter().all(|s| s.is_cuda_full_gpu()) {
+        const MAX_GPU_BATCH: usize = 16;
+        let vocab = model.cfg.vocab;
+        let mut offset = 0usize;
+        while offset < sessions.len() {
+            let end = (offset + MAX_GPU_BATCH).min(sessions.len());
+            let chunk = &mut sessions[offset..end];
+            let tok_chunk = &tokens[offset..end];
+            let arg_chunk = &mut out_argmax[offset..end];
+            if chunk.len() == 1 {
+                let mut greedy = Sampler::new(vocab, crate::sampler::SamplerConfig::greedy());
+                let next_tok = chunk[0].step_sample(tok_chunk[0], &mut greedy, &[], None, false)?;
+                arg_chunk[0] = next_tok;
+                offset = end;
+                continue;
+            }
+            let mut positions = Vec::with_capacity(chunk.len());
+            for (sess, &tok) in chunk.iter_mut().zip(tok_chunk.iter()) {
+                if tok as usize >= vocab {
+                    return Err(AppError::Tokenizer(format!(
+                        "token id {tok} vượt bảng từ (V={vocab})"
+                    )));
+                }
+                sess.ensure_slot_full_gpu()?;
+                positions.push(sess.pos);
+            }
+            let mut backends: Vec<&mut BackendSession> = Vec::with_capacity(chunk.len());
+            for sess in chunk.iter_mut() {
+                let gpu = sess
+                    .gpu
+                    .as_mut()
+                    .ok_or_else(|| AppError::Gpu("GPU runtime bị thiếu".into()))?;
+                backends.push(&mut gpu.session);
+            }
+            let ran = BackendSession::batch_step_tokens_gpu_argmax(
+                &mut backends,
+                tok_chunk,
+                &positions,
+                arg_chunk,
+            )?;
+            drop(backends);
+            if !ran {
+                if offset == 0 {
+                    return Ok(false);
+                }
+                for ((sess, &tok), out_slot) in chunk
+                    .iter_mut()
+                    .zip(tok_chunk.iter())
+                    .zip(arg_chunk.iter_mut())
+                {
+                    let mut greedy = Sampler::new(vocab, crate::sampler::SamplerConfig::greedy());
+                    *out_slot = sess.step_sample(tok, &mut greedy, &[], None, false)?;
+                }
+            } else {
+                for (sess, &pos) in chunk.iter_mut().zip(positions.iter()) {
+                    sess.pos = pos + 1;
+                    sess.total_tokens_processed += 1;
+                }
+            }
+            offset = end;
+        }
+        return Ok(true);
+    }
+
+    let _ = (model, sessions, tokens, out_argmax);
+    Ok(false)
+}
+
 #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
 fn init_gpu_runtime(
     model: &Model<'_>,

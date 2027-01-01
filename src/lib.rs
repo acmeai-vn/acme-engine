@@ -51,7 +51,9 @@ pub use kv_cache::{
     kv_q8_group_size, kv_q8_groups_per_head, KvCache, KvMode, KvType, DEFAULT_SINK_TOKENS,
 };
 pub use kvbits::{KvBitsLayer, KvBitsWeights};
-pub use model::{batched_decode_step, Model, ModelConfig, Session, SessionOptions};
+pub use model::{
+    batched_decode_step, batched_decode_step_argmax, Model, ModelConfig, Session, SessionOptions,
+};
 pub use parity::{
     classify_stage, compare_traces, compute_logits_metrics, compute_stage_metrics,
     run_parity_check, DivergenceCategory, ForwardTrace, LayerTrace, LogitsMetrics, ParityConfig,

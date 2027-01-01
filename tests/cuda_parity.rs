@@ -501,15 +501,110 @@ mod cuda_hw_tests {
             }
         }
 
+        // Verify vectorized mmq_small_q4_k_dp4a (uint4), mmq_small_q6_k_dp4a (SWAR),
+        // and batched GPU argmax on real hd=128 Q4_K_M weights (4 cloned slots, mismatched prompts).
+        {
+            use acme_engine::model::BatchScratch;
+            use acme_engine::{batched_decode_step, batched_decode_step_argmax, ThreadPool};
+
+            let prompts: [&[u32]; 4] = [
+                &[1, 2, 3],
+                &[4, 5, 6, 7, 8, 9, 10],
+                &[2, 4, 6, 8, 10],
+                &[3, 6, 9, 12],
+            ];
+            let opts = SessionOptions {
+                device: DeviceMode::Gpu,
+                gpu_backend: GpuBackend::Cuda,
+                gpu_offload: GpuOffload::All,
+                gpu_min_prompt: 1,
+                kv_type: KvType::Q8,
+                ..Default::default()
+            };
+            let s0 = Session::with_options(&model, 128, opts.clone()).unwrap();
+            let s1 = Session::with_shared_slot(&s0, &model, 128, opts.clone()).unwrap();
+            let s2 = Session::with_shared_slot(&s0, &model, 128, opts.clone()).unwrap();
+            let s3 = Session::with_shared_slot(&s0, &model, 128, opts.clone()).unwrap();
+            let mut batched = [s0, s1, s2, s3];
+            let mut refs: Vec<Session<'_, '_>> = (0..4)
+                .map(|_| Session::with_options(&model, 128, opts.clone()).unwrap())
+                .collect();
+            for i in 0..4 {
+                let _ = batched[i].prefill(prompts[i]).unwrap();
+                let _ = refs[i].prefill(prompts[i]).unwrap();
+            }
+            let allocs_before = batched[0].gpu_decode_allocs();
+            let mut bs = BatchScratch::new(&model.cfg, 4);
+            let pool = ThreadPool::new(2);
+            for round in 0..4u32 {
+                let step_toks = [1 + round, 3 + round, 5 + round, 7 + round];
+                let mut s_refs: Vec<&mut Session<'_, '_>> = batched.iter_mut().collect();
+                batched_decode_step(&model, &mut s_refs, &step_toks, &mut bs, &pool).unwrap();
+                for i in 0..4 {
+                    let exp = refs[i].step(step_toks[i]).unwrap();
+                    let got = batched[i].logits();
+                    let mut dot = 0.0f64;
+                    let mut na = 0.0f64;
+                    let mut nb = 0.0f64;
+                    let mut top_a = (0usize, f32::NEG_INFINITY);
+                    let mut top_b = (0usize, f32::NEG_INFINITY);
+                    for (v, (&a, &b)) in got.iter().zip(exp.iter()).enumerate() {
+                        dot += (a as f64) * (b as f64);
+                        na += (a as f64) * (a as f64);
+                        nb += (b as f64) * (b as f64);
+                        if a > top_a.1 {
+                            top_a = (v, a);
+                        }
+                        if b > top_b.1 {
+                            top_b = (v, b);
+                        }
+                    }
+                    let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+                    assert!(
+                        cos >= 0.999 && top_a.0 == top_b.0,
+                        "Q4_K_M mmq_small parity failed round={round} slot={i}: cos={cos:.6} top1={} vs {}",
+                        top_a.0,
+                        top_b.0
+                    );
+                }
+            }
+            for round in 0..4u32 {
+                let step_toks = [2 + round, 4 + round, 6 + round, 8 + round];
+                let mut got_argmax = [0u32; 4];
+                let mut s_refs: Vec<&mut Session<'_, '_>> = batched.iter_mut().collect();
+                let ran =
+                    batched_decode_step_argmax(&model, &mut s_refs, &step_toks, &mut got_argmax)
+                        .unwrap();
+                assert!(ran, "Q4_K_M batched_decode_step_argmax should run on CUDA");
+                for i in 0..4 {
+                    let exp = refs[i].step(step_toks[i]).unwrap();
+                    let mut exp_top = (0usize, f32::NEG_INFINITY);
+                    for (v, &val) in exp.iter().enumerate() {
+                        if val > exp_top.1 {
+                            exp_top = (v, val);
+                        }
+                    }
+                    assert_eq!(
+                        got_argmax[i], exp_top.0 as u32,
+                        "Q4_K_M batched argmax mismatch round={round} slot={i}"
+                    );
+                }
+            }
+            assert_eq!(
+                batched[0].gpu_decode_allocs(),
+                allocs_before,
+                "Q4_K_M CUDA batched decode + argmax must perform 0 GPU allocs"
+            );
+        }
+
         let _ = std::fs::remove_file(&f32_path);
         let _ = std::fs::remove_file(&q4km_path);
     }
 
     #[test]
     fn test_cuda_batched_decode_multi_slot_parity() {
-        use acme_engine::batched_decode_step;
         use acme_engine::model::BatchScratch;
-        use acme_engine::ThreadPool;
+        use acme_engine::{batched_decode_step, batched_decode_step_argmax, ThreadPool};
 
         if !has_supported_cuda() {
             return;
@@ -594,6 +689,29 @@ mod cuda_hw_tests {
                         "kv={kv_type:?} round={round} slot={i}: cos={cos:.6} max_abs={max_abs:.4} top1={} vs {}",
                         top_a.0,
                         top_b.0
+                    );
+                }
+            }
+            // Also verify greedy GPU batched argmax (B×4 B DtoH fast path) matches single-slot step.
+            for round in 0..4u32 {
+                let step_toks = [2 + round, 4 + round, 6 + round, 8 + round];
+                let mut got_argmax = [0u32; 4];
+                let mut s_refs: Vec<&mut Session<'_, '_>> = batched.iter_mut().collect();
+                let ran =
+                    batched_decode_step_argmax(&model, &mut s_refs, &step_toks, &mut got_argmax)
+                        .unwrap();
+                assert!(ran, "CUDA batched_decode_step_argmax should return true");
+                for i in 0..4 {
+                    let exp = refs[i].step(step_toks[i]).unwrap();
+                    let mut exp_top = (0usize, f32::NEG_INFINITY);
+                    for (v, &val) in exp.iter().enumerate() {
+                        if val > exp_top.1 {
+                            exp_top = (v, val);
+                        }
+                    }
+                    assert_eq!(
+                        got_argmax[i], exp_top.0 as u32,
+                        "kv={kv_type:?} argmax round={round} slot={i}"
                     );
                 }
             }

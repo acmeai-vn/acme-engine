@@ -1228,4 +1228,35 @@ impl BackendSession {
         let _ = (backends, tokens, positions, out_logits);
         Ok(false)
     }
+
+    /// Runs a greedy GPU batched decode step across `B = 2..=16` cloned CUDA sessions,
+    /// downloading only `B × 4` bytes of argmax token IDs.
+    pub fn batch_step_tokens_gpu_argmax(
+        backends: &mut [&mut Self],
+        tokens: &[u32],
+        positions: &[usize],
+        out_argmax: &mut [u32],
+    ) -> Result<bool> {
+        #[cfg(feature = "gpu-cuda")]
+        {
+            if backends.iter().all(|b| matches!(b, Self::Cuda(_))) {
+                let mut cuda_sessions: Vec<&mut crate::gpu_cuda::CudaSession> =
+                    Vec::with_capacity(backends.len());
+                for b in backends.iter_mut() {
+                    #[allow(irrefutable_let_patterns)]
+                    if let Self::Cuda(s) = b {
+                        cuda_sessions.push(s.as_mut());
+                    }
+                }
+                return crate::gpu_cuda::CudaSession::batch_step_tokens_gpu_argmax(
+                    &mut cuda_sessions,
+                    tokens,
+                    positions,
+                    out_argmax,
+                );
+            }
+        }
+        let _ = (backends, tokens, positions, out_argmax);
+        Ok(false)
+    }
 }
