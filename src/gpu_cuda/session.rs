@@ -3,6 +3,7 @@
 //! prefill (`B>=10`), XGrammar GPU masked Top-K, `NumericBridge` tracing,
 //! GPU EAGLE-3 draft, and **CUDA Graphs (`cuGraphLaunch`)** for `B=1` decode.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
@@ -180,6 +181,7 @@ struct CudaShared {
     batch_argmax_buf: CudaBuffer,
     batch_slot_meta: CudaBuffer,
     grammar_mask_buf: CudaBuffer,
+    batched_graphs: Mutex<HashMap<(usize, u32, bool), CudaGraphExec>>,
 }
 
 pub struct CudaSession {
@@ -610,6 +612,7 @@ impl CudaSession {
             batch_argmax_buf,
             batch_slot_meta,
             grammar_mask_buf,
+            batched_graphs: Mutex::new(HashMap::new()),
         });
 
         Ok(Self {
@@ -986,7 +989,7 @@ impl CudaSession {
             &mut ty2_u as *mut _ as *mut c_void,
         ];
         let total_out = o0_u + o1_u + o2_u;
-        let gx = total_out.div_ceil(4).max(1);
+        let gx = total_out.div_ceil(8).max(1);
         // SAFETY: Args match `acme_mmq_small_q4_k_multi_dp4a`.
         unsafe {
             launch_kernel(
@@ -1085,7 +1088,8 @@ impl CudaSession {
                 &mut b_u as *mut _ as *mut c_void,
                 &mut acc_u as *mut _ as *mut c_void,
             ];
-            let gx = (mat.out_dim as u32).div_ceil(4).max(1);
+            let rows_per_blk = CudaModules::mmq_small_rows_per_block(mat.ty);
+            let gx = (mat.out_dim as u32).div_ceil(rows_per_blk).max(1);
             // SAFETY: Args match `acme_mmq_small_*`.
             return unsafe {
                 launch_kernel(
@@ -3042,7 +3046,7 @@ impl CudaSession {
         Ok(())
     }
 
-    fn run_batch_argmax(&mut self, batch: usize, out_argmax: &mut [u32]) -> Result<()> {
+    fn launch_batch_argmax(&self, batch: usize) -> Result<()> {
         let mut l_p = self.shared.logits_buf.ptr();
         let mut o_p = self.shared.batch_argmax_buf.ptr();
         let mut v_u = self.cfg.vocab as u32;
@@ -3062,8 +3066,11 @@ impl CudaSession {
                 (256, 1, 1),
                 &mut params,
                 "acme_batch_argmax",
-            )?;
+            )
         }
+    }
+
+    fn download_batch_argmax(&mut self, batch: usize, out_argmax: &mut [u32]) -> Result<()> {
         self.shared.batch_argmax_buf.download_bytes(
             &self.shared.stream,
             0,
@@ -3079,6 +3086,11 @@ impl CudaSession {
             ]);
         }
         Ok(())
+    }
+
+    fn run_batch_argmax(&mut self, batch: usize, out_argmax: &mut [u32]) -> Result<()> {
+        self.launch_batch_argmax(batch)?;
+        self.download_batch_argmax(batch, out_argmax)
     }
 
     pub fn verify_tokens_batch_argmax_with_features(
@@ -3679,48 +3691,25 @@ impl CudaSession {
         })
     }
 
-    fn run_batched_decode_core(
-        sessions: &mut [&mut CudaSession],
+    #[allow(clippy::too_many_arguments)]
+    fn launch_batched_decode_kernels(
+        sessions: &[&mut CudaSession],
         shared: &Arc<CudaShared>,
-        tokens: &[u32],
         positions: &[usize],
-        kv_type: KvType,
+        kv_ty: u32,
+        is_kvbits: bool,
+        splitk_enabled: bool,
+        ilv_flag: u32,
         n_gpu_layers: usize,
         cfg: &ModelConfig,
+        with_argmax: bool,
     ) -> Result<()> {
         let b = sessions.len();
-        let kv_ty = kv_type_code(kv_type)?;
-        let is_kvbits = kv_type == KvType::KvBits;
         let q_w = cfg.q_width();
         let kv_w = cfg.kv_width();
         let scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
         let q8_row_bytes = (q_w / 32) * Q8_1_BLOCK_BYTES;
-        let splitk_enabled = sessions[0].splitk_enabled;
-        let rope_layout = sessions[0].rope_layout;
-        let ilv_flag = u32::from(rope_layout == RopeLayout::Interleaved);
 
-        // 1) Embed all B tokens & upload per-slot KV descriptors ONCE per step.
-        u32_slice_to_bytes(tokens, &mut sessions[0].tok_bytes);
-        shared
-            .tokens_dev
-            .upload_bytes(&shared.stream, 0, &sessions[0].tok_bytes)?;
-        let mut meta = std::mem::take(&mut sessions[0].slot_meta_bytes);
-        meta.clear();
-        for (slot_i, sess) in sessions.iter().enumerate() {
-            meta.extend_from_slice(&sess.kv.k_buf.ptr().to_le_bytes());
-            meta.extend_from_slice(&sess.kv.v_buf.ptr().to_le_bytes());
-            meta.extend_from_slice(&sess.kv.k_scales.ptr().to_le_bytes());
-            meta.extend_from_slice(&sess.kv.v_scales.ptr().to_le_bytes());
-            meta.extend_from_slice(&(positions[slot_i] as u32).to_le_bytes());
-            meta.extend_from_slice(&(sess.kv.n_ctx as u32).to_le_bytes());
-            meta.extend_from_slice(&(sess.kv.q8_group_size as u32).to_le_bytes());
-            meta.extend_from_slice(&0u32.to_le_bytes());
-        }
-        let upload_res = shared
-            .batch_slot_meta
-            .upload_bytes(&shared.stream, 0, &meta);
-        sessions[0].slot_meta_bytes = meta;
-        upload_res?;
         sessions[0].launch_embed(true, 0, b, shared.tokens_dev.ptr())?;
 
         // 2) Transformer layers: batched projections + batched KV-append & Split-K attention.
@@ -4186,9 +4175,101 @@ impl CudaSession {
             }
         }
 
-        // 3) Batched lm_head for all B tokens.
+        // 3) Batched lm_head (+ optional GPU batched argmax) for all B tokens.
         sessions[0].launch_lm_head(b, LmHeadMode::AllTokens)?;
+        if with_argmax {
+            sessions[0].launch_batch_argmax(b)?;
+        }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_batched_decode_core(
+        sessions: &mut [&mut CudaSession],
+        shared: &Arc<CudaShared>,
+        tokens: &[u32],
+        positions: &[usize],
+        kv_type: KvType,
+        n_gpu_layers: usize,
+        cfg: &ModelConfig,
+        with_argmax: bool,
+    ) -> Result<()> {
+        let b = sessions.len();
+        let kv_ty = kv_type_code(kv_type)?;
+        let is_kvbits = kv_type == KvType::KvBits;
+        let splitk_enabled = sessions[0].splitk_enabled;
+        let ilv_flag = u32::from(sessions[0].rope_layout == RopeLayout::Interleaved);
+
+        // Upload tokens & per-slot KV descriptors OUTSIDE CUDA Graph capture (once per step).
+        u32_slice_to_bytes(tokens, &mut sessions[0].tok_bytes);
+        shared
+            .tokens_dev
+            .upload_bytes(&shared.stream, 0, &sessions[0].tok_bytes)?;
+        let mut meta = std::mem::take(&mut sessions[0].slot_meta_bytes);
+        meta.clear();
+        for (slot_i, sess) in sessions.iter().enumerate() {
+            meta.extend_from_slice(&sess.kv.k_buf.ptr().to_le_bytes());
+            meta.extend_from_slice(&sess.kv.v_buf.ptr().to_le_bytes());
+            meta.extend_from_slice(&sess.kv.k_scales.ptr().to_le_bytes());
+            meta.extend_from_slice(&sess.kv.v_scales.ptr().to_le_bytes());
+            meta.extend_from_slice(&(positions[slot_i] as u32).to_le_bytes());
+            meta.extend_from_slice(&(sess.kv.n_ctx as u32).to_le_bytes());
+            meta.extend_from_slice(&(sess.kv.q8_group_size as u32).to_le_bytes());
+            meta.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let upload_res = shared
+            .batch_slot_meta
+            .upload_bytes(&shared.stream, 0, &meta);
+        sessions[0].slot_meta_bytes = meta;
+        upload_res?;
+
+        let use_graph =
+            sessions[0].graphs_enabled && (2..=9).contains(&b) && !is_kvbits && splitk_enabled;
+        if use_graph {
+            let key = (b, kv_ty, with_argmax);
+            let mut graphs = shared
+                .batched_graphs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let std::collections::hash_map::Entry::Vacant(e) = graphs.entry(key) {
+                shared.stream.begin_capture()?;
+                let cap_res = Self::launch_batched_decode_kernels(
+                    sessions,
+                    shared,
+                    positions,
+                    kv_ty,
+                    is_kvbits,
+                    splitk_enabled,
+                    ilv_flag,
+                    n_gpu_layers,
+                    cfg,
+                    with_argmax,
+                );
+                if let Err(err) = cap_res {
+                    shared.stream.abort_capture();
+                    return Err(err);
+                }
+                let exec = shared.stream.end_capture_instantiate()?;
+                e.insert(exec);
+            }
+            if let Some(exec) = graphs.get(&key) {
+                shared.stream.launch_graph(exec)?;
+            }
+            Ok(())
+        } else {
+            Self::launch_batched_decode_kernels(
+                sessions,
+                shared,
+                positions,
+                kv_ty,
+                is_kvbits,
+                splitk_enabled,
+                ilv_flag,
+                n_gpu_layers,
+                cfg,
+                with_argmax,
+            )
+        }
     }
 
     /// Executes a true batched GPU decode step for `B = 2..=16` cloned CUDA sessions
@@ -4240,6 +4321,7 @@ impl CudaSession {
             kv_type,
             n_gpu_layers,
             &cfg,
+            false,
         )?;
 
         let vocab = cfg.vocab;
@@ -4304,8 +4386,9 @@ impl CudaSession {
             kv_type,
             n_gpu_layers,
             &cfg,
+            true,
         )?;
-        sessions[0].run_batch_argmax(b, out_argmax)?;
+        sessions[0].download_batch_argmax(b, out_argmax)?;
 
         for (slot_i, &pos) in positions.iter().enumerate() {
             sessions[slot_i].kv.kv_len = pos + 1;

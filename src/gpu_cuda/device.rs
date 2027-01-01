@@ -30,7 +30,7 @@ use crate::gpu_cuda::ffi::{
     CUDA_R_16F, CUDA_R_32F, CUDA_SUCCESS, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
-    CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_STREAM_CAPTURE_MODE_GLOBAL,
+    CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
     CU_STREAM_NON_BLOCKING,
 };
 
@@ -290,9 +290,20 @@ impl CudaStream {
         self.ctx.make_current()?;
         // SAFETY: `self.raw` is a non-blocking stream owned by `self`.
         check_cu(
-            unsafe { cuStreamBeginCapture_v2(self.raw, CU_STREAM_CAPTURE_MODE_GLOBAL) },
+            unsafe { cuStreamBeginCapture_v2(self.raw, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) },
             "cuStreamBeginCapture_v2",
         )
+    }
+
+    pub fn abort_capture(&self) {
+        let mut graph: CUgraph = ptr::null_mut();
+        // SAFETY: Best-effort cleanup if an error occurred while capturing.
+        unsafe {
+            let _ = cuStreamEndCapture(self.raw, &mut graph);
+            if !graph.is_null() {
+                let _ = cuGraphDestroy(graph);
+            }
+        }
     }
 
     pub fn end_capture_instantiate(&self) -> Result<CudaGraphExec> {
@@ -1029,6 +1040,13 @@ impl CudaModules {
     pub fn matvec_rows_per_block(ty: GgmlType) -> u32 {
         match ty {
             GgmlType::Q4_K => 8,
+            _ => 4,
+        }
+    }
+
+    pub fn mmq_small_rows_per_block(ty: GgmlType) -> u32 {
+        match ty {
+            GgmlType::Q4_K | GgmlType::Q6_K => 8,
             _ => 4,
         }
     }
