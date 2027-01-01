@@ -82,6 +82,8 @@ struct PoolInner {
     remaining: AtomicUsize,
     sleeping: AtomicUsize,
     shutdown: AtomicBool,
+    has_panic: AtomicBool,
+    worker_panic: Mutex<Option<Box<dyn std::any::Any + Send + 'static>>>,
     park_lock: Mutex<usize>,
     park_cv: Condvar,
     dispatch_lock: Mutex<()>,
@@ -192,6 +194,8 @@ impl ThreadPool {
             remaining: AtomicUsize::new(0),
             sleeping: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
+            has_panic: AtomicBool::new(false),
+            worker_panic: Mutex::new(None),
             park_lock: Mutex::new(0),
             park_cv: Condvar::new(),
             dispatch_lock: Mutex::new(()),
@@ -345,6 +349,19 @@ impl ThreadPool {
         // SAFETY: `ctx_ptr` và `run` hợp lệ cho phần việc của `worker_id = 0`.
         unsafe {
             run(ctx_ptr, 0);
+        }
+        drop(_self_done);
+        drop(_wait_guard);
+        if self.inner.has_panic.swap(false, Ordering::AcqRel) {
+            let payload = self
+                .inner
+                .worker_panic
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some(p) = payload {
+                std::panic::resume_unwind(p);
+            }
         }
     }
 
@@ -736,9 +753,20 @@ fn worker_loop(inner: Arc<PoolInner>, worker_id: usize) {
         // coordinator và giữ nguyên cho tới khi `remaining` giảm về 0.
         let job = unsafe { *inner.job.get() };
         let _done = RemainingGuard(&inner.remaining);
-        // SAFETY: `job.ctx` sống ít nhất tới sau khi `_done` giảm `remaining`.
-        unsafe {
-            (job.run)(job.ctx, worker_id);
+        // Bắt panic trên worker để tránh luồng chết làm deadlock các lần dispatch sau,
+        // đồng thời chuyển tiếp payload panic về luồng coordinator.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `job.ctx` sống ít nhất tới sau khi `_done` giảm `remaining`.
+            unsafe {
+                (job.run)(job.ctx, worker_id);
+            }
+        }));
+        if let Err(payload) = res {
+            let mut slot = inner.worker_panic.lock().unwrap_or_else(|p| p.into_inner());
+            if slot.is_none() {
+                *slot = Some(payload);
+            }
+            inner.has_panic.store(true, Ordering::Release);
         }
     }
 }
