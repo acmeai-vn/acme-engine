@@ -68,6 +68,7 @@
 ## Key Features
 
 - **Zero-bloat pure Rust architecture**: Rust 2021 (`rust-version = 1.89`), strictly **0 proc-macro crates** across both default (`memmap2`, `half`) and `--features gpu-vulkan` (`ash` loaded dynamically at runtime). Built-in `std`-only HTTP/1.1 + SSE server, JSON parser, CLI parser, GGUF reader/writer, and BPE tokenizer.
+- **Shared-weight multi-slot CUDA & true GPU batched decode (`B=2..16`)**: `Arc<CudaShared>` shares model weights, `CUcontext`, `CUstream`, `CUmodule`s, `cuBLASLt`, and scratch buffers across `--parallel N` slots via `CudaSession::clone_slot` (zero weight VRAM duplication), and `batched_decode_step` batches `B=2..16` active decode tokens into one weight read with per-slot `CudaKvCache` attention (`0` new CUDA kernels, `63/63`).
 - **Native Vulkan 1.3 backend (`56` SPIR-V shaders)**:
   - `coopmat` prefill GEMMs and `dp4a` quantized matvec decode (`Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `Q5_0`, `IQ4_NL`, `F16`).
   - **Small-Batch `dp4a` Verify (`B_TILE=9`)**: `mmq_small_{q4_k,q6_k,q4_0,q8_0}_dp4a.spv` with `0` shared memory and `0` register spill—cuts 5-token prefill latency from `47.9 → 18.2 ms` (`2.6×`).

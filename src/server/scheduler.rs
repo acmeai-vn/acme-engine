@@ -391,8 +391,18 @@ fn run_worker(
     }
 
     let mut slots: Vec<Slot<'_, '_>> = Vec::with_capacity(cfg.parallel);
-    for _ in 0..cfg.parallel {
-        match Session::with_options(&target_model, slot_ctx, cfg.session_opts.clone()) {
+    for slot_idx in 0..cfg.parallel {
+        let sess_res = if slot_idx == 0 {
+            Session::with_options(&target_model, slot_ctx, cfg.session_opts.clone())
+        } else {
+            Session::with_shared_slot(
+                &slots[0].session,
+                &target_model,
+                slot_ctx,
+                cfg.session_opts.clone(),
+            )
+        };
+        match sess_res {
             Ok(session) => slots.push(Slot {
                 session,
                 cached_tokens: Vec::with_capacity(slot_ctx),

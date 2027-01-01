@@ -1,12 +1,11 @@
 //! RAII wrappers for CUDA contexts, streams, device buffers, `cuBLASLt`,
 //! embedded `.fatbin` modules, and **CUDA Graphs**.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::cuda_build_spec::MIN_SUPPORTED_SM;
 use crate::error::{AppError, Result};
@@ -255,8 +254,9 @@ pub struct CudaStream {
     ctx: Arc<CudaContext>,
 }
 
-// SAFETY: Exclusive `&mut` usage inside `CudaSession`.
+// SAFETY: Access to the stream is serialized by `CudaShared::exec_mu`.
 unsafe impl Send for CudaStream {}
+unsafe impl Sync for CudaStream {}
 
 impl CudaStream {
     pub fn new(ctx: Arc<CudaContext>) -> Result<Self> {
@@ -371,8 +371,9 @@ pub struct CudaBuffer {
     ctx: Arc<CudaContext>,
 }
 
-// SAFETY: Exclusive ownership via `CudaSession`.
+// SAFETY: Shared read-only weights or scratch serialized by `CudaShared::exec_mu`.
 unsafe impl Send for CudaBuffer {}
+unsafe impl Sync for CudaBuffer {}
 
 impl CudaBuffer {
     pub fn alloc(ctx: Arc<CudaContext>, bytes: usize) -> Result<Self> {
@@ -530,12 +531,13 @@ pub struct CudaCublasLt {
     desc: CublasLtMatmulDesc,
     pref: CublasLtMatmulPreference,
     workspace: CudaBuffer,
-    algo_cache: RefCell<HashMap<CublasAlgoKey, CublasAlgoEntry>>,
+    algo_cache: Mutex<HashMap<CublasAlgoKey, CublasAlgoEntry>>,
     ctx: Arc<CudaContext>,
 }
 
-// SAFETY: Exclusive `&mut` usage inside `CudaSession`.
+// SAFETY: Access is serialized by `CudaShared::exec_mu`, and `algo_cache` is guarded by `Mutex`.
 unsafe impl Send for CudaCublasLt {}
+unsafe impl Sync for CudaCublasLt {}
 
 impl CudaCublasLt {
     pub const WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
@@ -583,7 +585,7 @@ impl CudaCublasLt {
             desc,
             pref,
             workspace,
-            algo_cache: RefCell::new(HashMap::new()),
+            algo_cache: Mutex::new(HashMap::new()),
             ctx,
         })
     }
@@ -705,7 +707,7 @@ impl CudaCublasLt {
 
             let key = (m, n, k, map.cm_ld, out_dtype);
             let cached = {
-                let mut cache = self.algo_cache.borrow_mut();
+                let mut cache = self.algo_cache.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(&entry) = cache.get(&key) {
                     entry
                 } else {
@@ -891,8 +893,9 @@ pub struct CudaModules {
     pub kvbits_attn_prefill: CUfunction,
 }
 
-// SAFETY: Exclusive `&mut` usage inside `CudaSession`.
+// SAFETY: Immutable `CUfunction` handles after load; kernel launches are serialized by `CudaShared::exec_mu`.
 unsafe impl Send for CudaModules {}
+unsafe impl Sync for CudaModules {}
 
 impl CudaModules {
     pub fn load(ctx: Arc<CudaContext>) -> Result<Self> {

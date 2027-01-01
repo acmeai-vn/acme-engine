@@ -94,6 +94,64 @@ fn cuda_feature_keeps_zero_proc_macros() {
     );
 }
 
+#[test]
+fn shared_slot_cpu_fallback_and_batched_decode() {
+    use acme_engine::gguf::GgufFile;
+    use acme_engine::model::BatchScratch;
+    use acme_engine::testkit::write_selftest_gguf;
+    use acme_engine::{batched_decode_step, Model, Session, SessionOptions, ThreadPool};
+
+    let path =
+        std::env::temp_dir().join(format!("acme_shared_slot_cpu_{}.gguf", std::process::id()));
+    write_selftest_gguf(&path).unwrap();
+    let gguf = GgufFile::open(&path).unwrap();
+    let model = Model::load(&gguf).unwrap();
+
+    let prompts: [&[u32]; 4] = [
+        &[1, 2, 3],
+        &[4, 5, 6, 7, 8, 9, 10],
+        &[2, 4, 6, 8, 10],
+        &[3, 6, 9, 12],
+    ];
+    let opts = SessionOptions {
+        device: DeviceMode::Cpu,
+        ..Default::default()
+    };
+
+    let s0 = Session::with_options(&model, 64, opts.clone()).unwrap();
+    let s1 = Session::with_shared_slot(&s0, &model, 64, opts.clone()).unwrap();
+    let s2 = Session::with_shared_slot(&s0, &model, 64, opts.clone()).unwrap();
+    let s3 = Session::with_shared_slot(&s0, &model, 64, opts.clone()).unwrap();
+    let mut batched = [s0, s1, s2, s3];
+    let mut refs: Vec<Session<'_, '_>> = (0..4)
+        .map(|_| Session::with_options(&model, 64, opts.clone()).unwrap())
+        .collect();
+
+    for i in 0..4 {
+        let _ = batched[i].prefill(prompts[i]).unwrap();
+        let _ = refs[i].prefill(prompts[i]).unwrap();
+    }
+
+    let mut bs = BatchScratch::new(&model.cfg, 4);
+    let pool = ThreadPool::new(2);
+    for round in 0..4u32 {
+        let step_toks = [1 + round, 3 + round, 5 + round, 7 + round];
+        let mut s_refs: Vec<&mut Session<'_, '_>> = batched.iter_mut().collect();
+        batched_decode_step(&model, &mut s_refs, &step_toks, &mut bs, &pool).unwrap();
+        for i in 0..4 {
+            let exp = refs[i].step(step_toks[i]).unwrap();
+            let got = batched[i].logits();
+            for (v, (&a, &b)) in got.iter().zip(exp.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "round={round} slot={i} vocab={v}: {a} vs {b}"
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
 #[cfg(feature = "gpu-cuda")]
 mod cuda_hw_tests {
     use std::path::PathBuf;
@@ -445,5 +503,107 @@ mod cuda_hw_tests {
 
         let _ = std::fs::remove_file(&f32_path);
         let _ = std::fs::remove_file(&q4km_path);
+    }
+
+    #[test]
+    fn test_cuda_batched_decode_multi_slot_parity() {
+        use acme_engine::batched_decode_step;
+        use acme_engine::model::BatchScratch;
+        use acme_engine::ThreadPool;
+
+        if !has_supported_cuda() {
+            return;
+        }
+        let path = temp_selftest_path("multi_slot_batch");
+        write_selftest_gguf(&path).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+        let model = Model::load(&gguf).unwrap();
+
+        let prompts: [&[u32]; 4] = [
+            &[1, 2, 3],
+            &[4, 5, 6, 7, 8, 9, 10],
+            &[2, 4, 6, 8, 10],
+            &[3, 6, 9, 12],
+        ];
+
+        for kv_type in [KvType::Q8, KvType::F16] {
+            let opts = SessionOptions {
+                device: DeviceMode::Gpu,
+                gpu_backend: GpuBackend::Cuda,
+                gpu_offload: GpuOffload::All,
+                gpu_min_prompt: 1,
+                kv_type,
+                ..Default::default()
+            };
+
+            let s0 = Session::with_options(&model, 64, opts.clone()).unwrap();
+            let s1 = Session::with_shared_slot(&s0, &model, 64, opts.clone()).unwrap();
+            let s2 = Session::with_shared_slot(&s0, &model, 64, opts.clone()).unwrap();
+            let s3 = Session::with_shared_slot(&s0, &model, 64, opts.clone()).unwrap();
+            // Cloning 3 extra slots must NOT re-upload model weights (only KV cache + 8B graph meta each).
+            let clone_allocs = s0.gpu_decode_allocs();
+            assert!(
+                clone_allocs <= 24,
+                "expected shared-weight cloning for 3 slots <= 24 GPU allocs, got {clone_allocs}"
+            );
+
+            let mut batched = [s0, s1, s2, s3];
+            let mut refs: Vec<Session<'_, '_>> = (0..4)
+                .map(|_| Session::with_options(&model, 64, opts.clone()).unwrap())
+                .collect();
+
+            for i in 0..4 {
+                let _ = batched[i].prefill(prompts[i]).unwrap();
+                let _ = refs[i].prefill(prompts[i]).unwrap();
+            }
+
+            let allocs_before = batched[0].gpu_decode_allocs();
+            let mut bs = BatchScratch::new(&model.cfg, 4);
+            let pool = ThreadPool::new(2);
+            for round in 0..4u32 {
+                let step_toks = [1 + round, 3 + round, 5 + round, 7 + round];
+                let mut s_refs: Vec<&mut Session<'_, '_>> = batched.iter_mut().collect();
+                batched_decode_step(&model, &mut s_refs, &step_toks, &mut bs, &pool).unwrap();
+                for i in 0..4 {
+                    let exp = refs[i].step(step_toks[i]).unwrap();
+                    let got = batched[i].logits();
+                    let mut dot = 0.0f64;
+                    let mut na = 0.0f64;
+                    let mut nb = 0.0f64;
+                    let mut max_abs = 0.0f32;
+                    let mut top_a = (0usize, f32::NEG_INFINITY);
+                    let mut top_b = (0usize, f32::NEG_INFINITY);
+                    for (v, (&a, &b)) in got.iter().zip(exp.iter()).enumerate() {
+                        dot += (a as f64) * (b as f64);
+                        na += (a as f64) * (a as f64);
+                        nb += (b as f64) * (b as f64);
+                        let diff = (a - b).abs();
+                        if diff > max_abs {
+                            max_abs = diff;
+                        }
+                        if a > top_a.1 {
+                            top_a = (v, a);
+                        }
+                        if b > top_b.1 {
+                            top_b = (v, b);
+                        }
+                    }
+                    let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+                    assert!(
+                        cos >= 0.999 && max_abs <= 5e-2 && top_a.0 == top_b.0,
+                        "kv={kv_type:?} round={round} slot={i}: cos={cos:.6} max_abs={max_abs:.4} top1={} vs {}",
+                        top_a.0,
+                        top_b.0
+                    );
+                }
+            }
+            assert_eq!(
+                batched[0].gpu_decode_allocs(),
+                allocs_before,
+                "CUDA batched decode must perform 0 GPU allocs (kv={kv_type:?})"
+            );
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 }

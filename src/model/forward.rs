@@ -291,6 +291,121 @@ impl<'m, 'g> Session<'m, 'g> {
         })
     }
 
+    /// Tạo thêm 1 `Session` dùng chung trọng số GPU với `base` (nếu backend hỗ trợ, ví dụ CUDA `Arc<CudaShared>`).
+    /// Tự fallback về `with_options` trên CPU / Vulkan / `wgpu` hoặc khi offload không khớp.
+    pub fn with_shared_slot(
+        base: &Session<'m, 'g>,
+        model: &'m Model<'g>,
+        max_ctx: usize,
+        opts: SessionOptions,
+    ) -> Result<Self> {
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
+        if opts.device != DeviceMode::Cpu {
+            let cfg = &model.cfg;
+            if max_ctx == 0 {
+                return Err(AppError::InvalidInput("ctx phải lớn hơn 0".into()));
+            }
+            if max_ctx > cfg.n_ctx {
+                return Err(AppError::ContextOverflow {
+                    pos: max_ctx,
+                    ctx: cfg.n_ctx,
+                });
+            }
+            if let Some(0) = opts.threads {
+                return Err(AppError::InvalidInput("threads phải lớn hơn 0".into()));
+            }
+            if opts.prefill_batch == 0 || opts.prefill_batch > MAX_PREFILL_BATCH {
+                return Err(AppError::InvalidInput(format!(
+                    "prefill_batch phải nằm trong 1..={MAX_PREFILL_BATCH} (nhận {})",
+                    opts.prefill_batch
+                )));
+            }
+            if opts.gpu_prefill_chunk == 0 || opts.gpu_prefill_chunk > MAX_GPU_PREFILL_CHUNK {
+                return Err(AppError::InvalidInput(format!(
+                    "gpu_prefill_chunk phải nằm trong 1..={MAX_GPU_PREFILL_CHUNK} (nhận {})",
+                    opts.gpu_prefill_chunk
+                )));
+            }
+            check_backend_compile_support(opts.device, opts.gpu_backend)?;
+
+            if let Some(ref base_gpu) = base.gpu {
+                let backend_compatible = opts.gpu_backend == GpuBackend::Auto
+                    || (opts.gpu_backend == GpuBackend::Cuda && base_gpu.session.is_cuda());
+                if backend_compatible && base_gpu.offload == opts.gpu_offload {
+                    let kvbits = if let Some(ref arc) = opts.kvbits {
+                        Some(std::sync::Arc::clone(arc))
+                    } else if let Some(ref path) = opts.kvbits_path {
+                        Some(std::sync::Arc::new(KvBitsWeights::load(path, cfg)?))
+                    } else {
+                        None
+                    };
+                    let eff_kv_type = if kvbits.is_some() {
+                        KvType::KvBits
+                    } else {
+                        opts.kv_type
+                    };
+                    let mut opts_eff = opts.clone();
+                    opts_eff.kv_type = eff_kv_type;
+                    opts_eff.kvbits = kvbits.clone();
+                    if let Some(cloned) = base_gpu.session.clone_slot(max_ctx, &opts_eff)? {
+                        let cli_kernel = match opts_eff.kernel {
+                            KernelKind::Auto => None,
+                            other => Some(other),
+                        };
+                        let kernels = KernelTable::resolve(cli_kernel)?;
+                        let n_threads = opts_eff.threads.unwrap_or_else(default_threads);
+                        let pool = ThreadPool::with_options(n_threads, opts_eff.pin_threads);
+                        let kv = if let Some(ref kb) = kvbits {
+                            KvCache::with_kvbits(
+                                cfg,
+                                max_ctx,
+                                kb.rank,
+                                opts_eff.kv_mode,
+                                opts_eff.large_pages,
+                            )?
+                        } else {
+                            KvCache::with_options(
+                                cfg,
+                                max_ctx,
+                                eff_kv_type,
+                                opts_eff.kv_mode,
+                                opts_eff.large_pages,
+                            )?
+                        };
+                        return Ok(Self {
+                            model,
+                            kv,
+                            pos: 0,
+                            scratch: Scratch::new(cfg, max_ctx),
+                            batch_scratch: None,
+                            kernels,
+                            pool,
+                            rope_layout: opts_eff.rope_layout,
+                            prefill_batch: opts_eff.prefill_batch,
+                            total_tokens_processed: 0,
+                            shift_count: 0,
+                            gpu: Some(GpuRuntime {
+                                session: cloned,
+                                offload: base_gpu.offload,
+                                min_prompt: base_gpu.min_prompt,
+                                chunk_size: base_gpu.chunk_size,
+                            }),
+                            gpu_cand_buf: Vec::with_capacity(GPU_TOPK_MAX),
+                            gpu_synced_pos: 0,
+                            gpu_synced_shifts: 0,
+                            gpu_fallback_reason: None,
+                            device_mode: opts_eff.device,
+                            no_repack: opts_eff.no_repack,
+                            kvbits,
+                        });
+                    }
+                }
+            }
+        }
+        let _ = base;
+        Self::with_options(model, max_ctx, opts)
+    }
+
     pub fn kernel_kind(&self) -> KernelKind {
         self.kernels.kind
     }
@@ -325,6 +440,14 @@ impl<'m, 'g> Session<'m, 'g> {
         #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
         if let Some(ref g) = self.gpu {
             return matches!(g.offload, GpuOffload::All);
+        }
+        false
+    }
+
+    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
+    fn is_cuda_full_gpu(&self) -> bool {
+        if let Some(ref g) = self.gpu {
+            return matches!(g.offload, GpuOffload::All) && g.session.is_cuda();
         }
         false
     }
@@ -2223,6 +2346,64 @@ pub fn batched_decode_step(
             "batched_decode_step: số sessions và tokens không khớp".into(),
         ));
     }
+
+    #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
+    if sessions.len() >= 2 && sessions.iter().all(|s| s.is_cuda_full_gpu()) {
+        const MAX_GPU_BATCH: usize = 16;
+        let vocab = model.cfg.vocab;
+        let mut offset = 0usize;
+        while offset < sessions.len() {
+            let end = (offset + MAX_GPU_BATCH).min(sessions.len());
+            let chunk = &mut sessions[offset..end];
+            let tok_chunk = &tokens[offset..end];
+            if chunk.len() == 1 {
+                chunk[0].step(tok_chunk[0])?;
+                offset = end;
+                continue;
+            }
+            let mut positions = Vec::with_capacity(chunk.len());
+            for (sess, &tok) in chunk.iter_mut().zip(tok_chunk.iter()) {
+                if tok as usize >= vocab {
+                    return Err(AppError::Tokenizer(format!(
+                        "token id {tok} vượt bảng từ (V={vocab})"
+                    )));
+                }
+                sess.ensure_slot_full_gpu()?;
+                positions.push(sess.pos);
+            }
+            let mut backends: Vec<&mut BackendSession> = Vec::with_capacity(chunk.len());
+            let mut out_logits: Vec<&mut [f32]> = Vec::with_capacity(chunk.len());
+            for sess in chunk.iter_mut() {
+                let gpu = sess
+                    .gpu
+                    .as_mut()
+                    .ok_or_else(|| AppError::Gpu("GPU runtime bị thiếu".into()))?;
+                backends.push(&mut gpu.session);
+                out_logits.push(sess.scratch.logits.as_mut_slice());
+            }
+            let ran = BackendSession::batch_step_tokens_gpu(
+                &mut backends,
+                tok_chunk,
+                &positions,
+                &mut out_logits,
+            )?;
+            drop(backends);
+            drop(out_logits);
+            if ran {
+                for (sess, &pos) in chunk.iter_mut().zip(positions.iter()) {
+                    sess.pos = pos + 1;
+                    sess.total_tokens_processed += 1;
+                }
+            } else {
+                for (sess, &tok) in chunk.iter_mut().zip(tok_chunk.iter()) {
+                    sess.step(tok)?;
+                }
+            }
+            offset = end;
+        }
+        return Ok(());
+    }
+
     if sessions.len() == 1 || sessions.iter().any(|s| s.is_full_gpu()) {
         for (sess, &tok) in sessions.iter_mut().zip(tokens.iter()) {
             sess.step(tok)?;

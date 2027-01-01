@@ -1165,4 +1165,67 @@ impl BackendSession {
             Self::Wgpu(s) => s.read_hidden_range(start_tok, count, out),
         }
     }
+
+    pub fn is_cuda(&self) -> bool {
+        #[cfg(feature = "gpu-cuda")]
+        {
+            matches!(self, Self::Cuda(_))
+        }
+        #[cfg(not(feature = "gpu-cuda"))]
+        false
+    }
+
+    /// Creates a shared-weight concurrent slot when supported by the backend (`CUDA`).
+    /// Returns `Ok(None)` for backends that do not yet support shared-weight cloning.
+    pub fn clone_slot(&self, max_ctx: usize, opts: &SessionOptions) -> Result<Option<Self>> {
+        match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => Ok(Some(Self::Cuda(Box::new(s.clone_slot(
+                max_ctx,
+                opts.kv_type,
+                opts.kv_mode,
+            )?)))),
+            #[cfg(feature = "gpu-vulkan")]
+            Self::Vulkan(_) => {
+                let _ = (max_ctx, opts);
+                Ok(None)
+            }
+            #[cfg(feature = "gpu-wgpu")]
+            Self::Wgpu(_) => {
+                let _ = (max_ctx, opts);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Runs a true GPU batched decode step across `B = 2..=16` cloned CUDA sessions.
+    /// Returns `Ok(false)` when any session is non-CUDA or does not share weights.
+    pub fn batch_step_tokens_gpu(
+        backends: &mut [&mut Self],
+        tokens: &[u32],
+        positions: &[usize],
+        out_logits: &mut [&mut [f32]],
+    ) -> Result<bool> {
+        #[cfg(feature = "gpu-cuda")]
+        {
+            if backends.iter().all(|b| matches!(b, Self::Cuda(_))) {
+                let mut cuda_sessions: Vec<&mut crate::gpu_cuda::CudaSession> =
+                    Vec::with_capacity(backends.len());
+                for b in backends.iter_mut() {
+                    #[allow(irrefutable_let_patterns)]
+                    if let Self::Cuda(s) = b {
+                        cuda_sessions.push(s.as_mut());
+                    }
+                }
+                return crate::gpu_cuda::CudaSession::batch_step_tokens_gpu(
+                    &mut cuda_sessions,
+                    tokens,
+                    positions,
+                    out_logits,
+                );
+            }
+        }
+        let _ = (backends, tokens, positions, out_logits);
+        Ok(false)
+    }
 }
