@@ -490,6 +490,19 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` (units: `tok/s`, `pp / tg`). Full per-release br
 
 *(`v0.11.4` `Qwen3-0.6B` 5-run: `18,230.0 ± 386.0 / 265.4 ± 14.1 tok/s`, peak **`280.6`**, `tpot p50 = 3.53 ms`; `serve 1/4/8`: **`241.2 / 221.3 / 246.4 tok/s`**, `0` `503`; `6/6` `cuda_parity` PASS in `2.32s`.)*
 
+**Verified PagedAttention CUDA (`--kv-paged` vs `--no-kv-paged`, Colab T4, `Qwen3-0.6B-Q4_K_M`, `kv=q8`, `10/10` `cuda_parity` PASS in `12.28s`):**
+
+| Concurrency / Check (`--parallel 8 --ctx-size 16384`) | `--kv-paged` (ON) | `--no-kv-paged` (OFF) | Delta / Notes |
+|---|---:|---:|---|
+| **`c=1` (`Agg tok/s` / `TTFT p95` / `TPOT p95`)** | `234.2` / `48.8 ms` / `3.62 ms` | **`287.4`** / **`8.5 ms`** / **`3.41 ms`** | **`-18.5%`** |
+| **`c=4` (`Agg tok/s` / `TTFT p95` / `TPOT p95`)** | `457.7` / `145.3 ms` / `8.07 ms` | **`611.0`** / **`68.9 ms`** / **`6.89 ms`** | **`-25.1%`** |
+| **`c=8` (`Agg tok/s` / `TTFT p95` / `TPOT p95`)** | `562.3` / `343.1 ms` / `13.28 ms` | **`799.4`** / **`131.7 ms`** / **`10.27 ms`** | **`-29.7%`** (`ready in 2.02s` vs `1.51s`) |
+| **Prefix cache hits (`74` total req)** | **`73/74` (`98.6%`, `22,192` tok, `315` blocks)** | `66/74` (`89.2%`, `20,724` tok) | Cross-slot sharing, `kv_blocks_used=0` |
+| **Dynamic long context (`--parallel 4 --ctx-size 4096`)** | **HTTP `200`, `1,548` tok** | blocked (`1,024` slice) | `4`-slot prefix sharing: `3` hits / `1,536` tok |
+| **Tight-pool preemption (`8` blocks, `A=54, B=57` tok)** | **HTTP `(200, 200)`, `preemptions=1`** | — | **`exact_match_A=True, exact_match_B=True`**, `0` leaked blocks |
+
+> Trade-off note: `--kv-paged` currently disables the fused `QKV`/`Direct-F16` prefill path and runs 1-head paged Split-K decode (`acme_flash_attn_decode_splitk_part_paged_batched`), trading **`-18.5%..-29.7%` peak throughput** for cross-slot prefix sharing (`98.6%` hits), dynamic long contexts beyond `total_ctx / parallel`, and invisible preemption. Pass `--no-kv-paged` when fixed-slice peak throughput is the top priority.
+
 ```bash
 # Build & verify on any NVIDIA sm_75+ host (or run notebooks/acme_engine_cuda_colab.ipynb on Colab)
 ./scripts/build_cuda.sh

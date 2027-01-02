@@ -117,7 +117,9 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 | **`v0.14.0`** | **SentencePiece BPE (`llama`/`spm`) & Unigram Viterbi (`t5`/`unigram`) (`<0xHH>` fallback, XGrammar `VocabTrie`) + pure NDJSON `slot_ctx_clamped` warning** | `d9861df` | Verified |
 | **`v0.15.0`** | **`llama2` / `mistral` / `gemma` chat templates + `--template auto` GGUF auto-detection + modular `src/gpu_cuda/session/` (6 modules) & `src/cli/` (6 modules)** | Colab T4 verified (**`8/8` parity**, 60s soak **`0%` err / `+0.11%` RSS**, **`Mistral-7B` `1,409.0 / 40.9 tok/s`**) | Done |
 | **`v0.16.0`** | **PagedAttention (`KV_BLOCK_SIZE = 16`)**: shared `CpuPagedKvPool` / `CudaKvPool`, 4 new CUDA paged kernels (**`71/71`**), 128-bit chained prefix hashing, cross-slot sharing, LRU eviction, invisible preemption, `--kv-paged` / `--no-kv-paged` (default on), 4 `acme_kv_*` Prometheus metrics | CPU/server verified (`tests/paged_kv.rs` **`4/4`** PASS incl. tight 4-block preemption recovery & bit-exact parity) | Done |
-| **`v0.16.1`** | **Patch**: `cuda/ops.cu` `kv_pos` fix inside `qk_norm_rope_kv_append_impl`, `OPS_KV_POS_CHECK` static guard in `check_cuda_abi.py`, Colab T4 Section 12 PagedAttention verification suite | Pending Colab T4 run (`v0.16.1` Release builds triggered) | **Current** |
+| **`v0.16.1`** | **Patch**: `cuda/ops.cu` `kv_pos` fix inside `qk_norm_rope_kv_append_impl`, `OPS_KV_POS_CHECK` static guard, Colab T4 Section 12 | `62596db` (`ptxas -v`: `0 B` spill on all 4 paged kernels) | Done |
+| **`v0.16.2`** | **Patch**: `acme_flash_attn_prefill_paged` generic `t_base = blockIdx.y * blockDim.y`, `batch == 1` paged descriptor upload, `PAGED_PREFILL_TBASE_CHECK` | `91bff33` (CI & Release green) | Done |
+| **`v0.16.3`** | **Patch**: eliminate odd-batch `__shfl_sync` warp deadlock + `sS`/`sP` union race in `flash_attn_prefill_wmma_paged`, `PAGED_WMMA_SYNC_CHECK`, `head_dim=128` odd-batch test (#10) | **Colab T4 verified** (`10/10` `cuda_parity` `12.28s`, Cell 12 PASS: `73/74` hits, `1,548`-tok ctx, `exact_match` preemption) | **Current** |
 
 ---
 
@@ -356,13 +358,16 @@ flowchart TD
 
 | Workload | ACME Engine (CUDA) | `llama.cpp` (CUDA) | Notes |
 |---|---:|---:|---|
-| **`kv=q8` (`pp512 / tg128`)** | **`18,458.4 / 259.2 tok/s`** *(`cuBLASLt`; No-Graphs: `17,743.1 / 259.9`)* | `10,020.9 / 252.8 tok/s` *(`-d 512`; `-d 0`: `278.8`)* | **`+84.2%` (`1.84×`) pp / `+2.5%` fair-depth tg**; `6/6` parity PASS (`2.37s`) |
-| **`kv=f16` (`pp512 / tg128`)** | **`18,227.0 / 259.4 tok/s`** | `11,130.0 / 267.6 tok/s` *(`-d 512`; `-d 0`: `282.6`)* | **`+63.8%` (`1.64×`) faster prefill** |
-| **`kv=q8` (`pp2048 / tg128`)** | **`16,162.7 / 225.0 tok/s`** | `8,759.9 / 215.6 tok/s` *(`-d 2048`; `-d 0`: `277.2`)* | **`+84.5%` (`1.85×`) pp / `+4.4%` fair-depth tg** (`0 B` stack frame) |
-| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`415.0 tok/s`** *(`94.1%` accept)* | `252.8 tok/s` *(`-d 512`)* | **`1.64×` faster** (`100%` at `K=4`: `379.0`) |
-| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,753.2 / 128.6 tok/s`** | — | **`56.9×` KV compression** (`v0.10.8` decode peak: `131.0`) |
+| **`kv=q8` (`pp512 / tg128`)** | **`19,645.8 / 292.6 tok/s`** *(Auto; `MMQ`: `3,754.0 / 294.8`; `cuBLASLt`: `19,688.4 / 291.5`)* | `10,158.6 / 256.6 tok/s` *(`-d 512`; `-d 0`: `284.2`)* | **`+93.4%` pp / `+14.0%` `-d 512` / `+3.0%` `-d 0`** |
+| **`kv=f16` (`pp512 / tg128`)** | **`20,326.4 / 293.6 tok/s`** | `11,454.9 / 285.9 tok/s` *(`-d 0`; `-d 512`: `272.8`)* | **`+77.4%` pp / `+7.6%` `-d 512` / `+2.7%` `-d 0`** |
+| **`kv=q8` (`pp2048 / tg128`)** | **`16,647.8 / 253.5 tok/s`** | `9,027.7 / 222.8 tok/s` *(`-d 2048`; `-d 0`: `280.4`)* | **`+84.4%` pp / `+13.8%` `-d 2048`** |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`588.1 tok/s`** *(`89.7%` accept)* | `256.6 tok/s` *(`-d 512`)* | **`2.29×` faster** (`K=4` `96%`: `530.4`) |
+| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,753.3 / 135.7 tok/s`** | — | **`56.9×` KV compression** |
+| **Serve `--parallel 8` (`--no-kv-paged`, `c=1/4/8`)** | **`287.4 / 611.0 / 799.4 tok/s`** *(`v0.12.4` peak `c=8`: `809.0`)* | — | `66/74` (`89.2%`) prefix hits, `ready in 1.51s` |
+| **PagedAttention (`--kv-paged`, `--parallel 8`, `c=1/4/8`)** | **`234.2 / 457.7 / 562.3 tok/s`** | — | **`73/74` (`98.6%`) cross-slot hits**, `1,548`-tok ctx, `exact_match` preemption (`-18.5%..-29.7%` vs `OFF`) |
+| **`Mistral-7B-Instruct-v0.3-Q4_K_M` (`kv=q8`, 3 runs)** | **`1,409.0 ± 2.7 / 40.9 ± 0.1 tok/s`** | — | SentencePiece BPE + `[INST]` auto-detect |
 
-*(See [`changelog.md`](changelog.md) and [`manual.md §6`](manual.md) for full historical comparisons; `v0.10.10` confirmed `0 B stack frame / 0 B spill` via `ptxas -v`, `6/6` parity PASS in `2.37s`, and a **6/6 fair-depth sweep**.)*
+*(See [`changelog.md`](changelog.md) and [`manual.md §6`](manual.md) for full historical comparisons; verified **`10/10` `cuda_parity` PASS (`12.28s`)**, `0 B stack frame / 0 B spill` across all paged & FA2 kernels, and 60s soak **`0%` err / `+0.11%` RSS**.)*
 
 ---
 
@@ -384,10 +389,10 @@ flowchart TD
 |---|---|---|
 | **Model Architectures** | **MoE**, Encoder-Decoder, Vision/Multimodal, `value_length != key_length` | Extend `ModelConfig` & router |
 | **GGUF & Quantization** | **`Q2_K`, `Q3_K`, `Q5_K`, `IQ1..IQ3`**; automatic `Wq`/`Wk` permutation for all external `llama.cpp` GGUFs | Additional block decoders & converter map |
-| **Tokenizer & Templates** | **SentencePiece / Unigram / BPE-dropout**, **Full Jinja2 engine** | Pluggable tokenizer & template engine |
-| **GPU & Scaling** | ROCm, **Multi-GPU / Tensor Parallel**, SSD streaming, CUDA `KVBits` `shift` mode | Multi-GPU backend & CUDA `shift` support |
-| **KV Cache & Serving** | **PagedAttention** 16-token blocks, built-in **HTTP/2 / gRPC / TLS**, `Connection: keep-alive`, **Dynamic LoRA**, **Tree-attention verify** | Reverse-proxy TLS; extend scheduler & batched speculative verify |
-| **Grammar & EAGLE-3** | Full JSON Schema `pattern` regex / `maximum`; speculative flags not yet wired into `chat` CLI; per-slot sequential speculative in `serve` | Expand schema compiler & CLI/scheduler wiring |
+| **Tokenizer & Templates** | **BPE-dropout**, **Full Jinja2 engine** | Pluggable template engine |
+| **GPU & Scaling** | ROCm, **Multi-GPU / Tensor Parallel**, SSD streaming, CUDA `KVBits` `shift` mode, Vulkan/`wgpu` PagedAttention | Multi-GPU backend & Vulkan paged KV |
+| **KV Cache & Serving** | Built-in **HTTP/2 / gRPC / TLS**, **Dynamic LoRA**, **Tree-attention verify**, CUDA fused paged prefill / 2-head GQA paged Split-K | Reverse-proxy TLS; optimize paged CUDA throughput |
+| **Grammar & EAGLE-3** | Full JSON Schema `pattern` regex / `maximum`; speculative flags not yet wired into `chat` CLI | Expand schema compiler & CLI wiring |
 
 ---
 

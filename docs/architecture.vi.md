@@ -117,7 +117,9 @@ Ngoài lượng tử hóa cố định (`acme-engine quantize --type ...`), bộ
 | **`v0.14.0`** | **SentencePiece BPE (`llama`/`spm`) & Unigram Viterbi (`t5`/`unigram`) (`<0xHH>` fallback, XGrammar `VocabTrie`) + cảnh báo `slot_ctx_clamped` NDJSON** | `d9861df` | Đã kiểm chứng |
 | **`v0.15.0`** | **Chat template `llama2` / `mistral` / `gemma` + `--template auto` tự nhận diện từ GGUF + tách `src/gpu_cuda/session/` (6 module) & `src/cli/` (6 module)** | Đã kiểm chứng Colab T4 (**`8/8` parity**, soak 60s **`0%` lỗi / `+0.11%` RSS**, **`Mistral-7B` `1,409.0 / 40.9 tok/s`**) | Xong |
 | **`v0.16.0`** | **PagedAttention (`KV_BLOCK_SIZE = 16`)**: pool dùng chung `CpuPagedKvPool` / `CudaKvPool`, 4 kernel CUDA paged mới (**`71/71`**), băm chuỗi prefix 128-bit, chia sẻ xuyên slot, thu hồi LRU, preemption ẩn, `--kv-paged` / `--no-kv-paged` (mặc định bật), 4 metric Prometheus `acme_kv_*` | Đã kiểm chứng CPU/server (`tests/paged_kv.rs` **`4/4`** PASS gồm khôi phục preemption trên pool 4 block & khớp bit-exact) | Xong |
-| **`v0.16.1`** | **Bản vá**: sửa `kv_pos` trong `cuda/ops.cu` (`qk_norm_rope_kv_append_impl`), thêm guard `OPS_KV_POS_CHECK` trong `check_cuda_abi.py`, thêm Section 12 kiểm chứng PagedAttention trên Colab T4 | Chờ chạy xác thực Colab T4 (đã kích hoạt Release `v0.16.1`) | **Hiện tại** |
+| **`v0.16.1`** | **Bản vá**: sửa `kv_pos` trong `cuda/ops.cu` (`qk_norm_rope_kv_append_impl`), guard `OPS_KV_POS_CHECK`, Section 12 Colab T4 | `62596db` (`ptxas -v`: `0 B` spill cả 4 kernel paged) | Xong |
+| **`v0.16.2`** | **Bản vá**: sửa nhánh generic `acme_flash_attn_prefill_paged` (`t_base = blockIdx.y * blockDim.y`), upload descriptor `batch == 1`, `PAGED_PREFILL_TBASE_CHECK` | `91bff33` (CI & Release xanh) | Xong |
+| **`v0.16.3`** | **Bản vá**: xóa deadlock `__shfl_sync` batch lẻ + xung đột union `sS`/`sP` trong `flash_attn_prefill_wmma_paged`, `PAGED_WMMA_SYNC_CHECK`, test `head_dim=128` batch lẻ (#10) | **Đã kiểm chứng Colab T4** (`10/10` `cuda_parity` `12.28s`, Cell 12 PASS: `73/74` hits, ctx `1.548` tok, preemption `exact_match`) | **Hiện tại** |
 
 ---
 
@@ -356,13 +358,16 @@ flowchart TD
 
 | Kịch bản đo | ACME Engine (CUDA) | `llama.cpp` (CUDA) | Ghi chú |
 |---|---:|---:|---|
-| **`kv=q8` (`pp512 / tg128`)** | **`18,458.4 / 259.2 tok/s`** *(`cuBLASLt`; No-Graphs: `17,743.1 / 259.9`)* | `10,020.9 / 252.8 tok/s` *(`-d 512`; `-d 0`: `278.8`)* | **`+84.2%` (`1.84×`) pp / `+2.5%` tg đúng độ sâu KV**; `6/6` parity PASS (`2.37s`) |
-| **`kv=f16` (`pp512 / tg128`)** | **`18,227.0 / 259.4 tok/s`** | `11,130.0 / 267.6 tok/s` *(`-d 512`; `-d 0`: `282.6`)* | **Prefill nhanh hơn `+63.8%` (`1.64×`)** |
-| **`kv=q8` (`pp2048 / tg128`)** | **`16,162.7 / 225.0 tok/s`** | `8,759.9 / 215.6 tok/s` *(`-d 2048`; `-d 0`: `277.2`)* | **`+84.5%` (`1.85×`) pp / `+4.4%` tg đúng độ sâu KV** (`0 B` stack frame) |
-| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`415.0 tok/s`** *(`94.1%` accept)* | `252.8 tok/s` *(`-d 512`)* | **Nhanh hơn `1.64×`** (`100%` ở `K=4`: `379.0`) |
-| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,753.2 / 128.6 tok/s`** | — | **Nén KV `56.9×`** (`v0.10.8` decode peak: `131.0`) |
+| **`kv=q8` (`pp512 / tg128`)** | **`19,645.8 / 292.6 tok/s`** *(Auto; `MMQ`: `3,754.0 / 294.8`; `cuBLASLt`: `19,688.4 / 291.5`)* | `10,158.6 / 256.6 tok/s` *(`-d 512`; `-d 0`: `284.2`)* | **`+93.4%` pp / `+14.0%` `-d 512` / `+3.0%` `-d 0`** |
+| **`kv=f16` (`pp512 / tg128`)** | **`20,326.4 / 293.6 tok/s`** | `11,454.9 / 285.9 tok/s` *(`-d 0`; `-d 512`: `272.8`)* | **`+77.4%` pp / `+7.6%` `-d 512` / `+2.7%` `-d 0`** |
+| **`kv=q8` (`pp2048 / tg128`)** | **`16,647.8 / 253.5 tok/s`** | `9,027.7 / 222.8 tok/s` *(`-d 2048`; `-d 0`: `280.4`)* | **`+84.4%` pp / `+13.8%` `-d 2048`** |
+| **`--draft-ngram 3 -k 8 --draft-adaptive`** | **`588.1 tok/s`** *(`89.7%` accept)* | `256.6 tok/s` *(`-d 512`)* | **Nhanh hơn `2.29×`** (`K=4` `96%`: `530.4`) |
+| **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,753.3 / 135.7 tok/s`** | — | **Nén KV `56.9×`** |
+| **Serve `--parallel 8` (`--no-kv-paged`, `c=1/4/8`)** | **`287.4 / 611.0 / 799.4 tok/s`** *(`v0.12.4` đỉnh `c=8`: `809.0`)* | — | `66/74` (`89.2%`) prefix hits, `ready in 1.51s` |
+| **PagedAttention (`--kv-paged`, `--parallel 8`, `c=1/4/8`)** | **`234.2 / 457.7 / 562.3 tok/s`** | — | **`73/74` (`98.6%`) hits xuyên slot**, ctx `1.548` tok, preemption `exact_match` (`-18.5%..-29.7%` vs `OFF`) |
+| **`Mistral-7B-Instruct-v0.3-Q4_K_M` (`kv=q8`, 3 lượt)** | **`1,409.0 ± 2.7 / 40.9 ± 0.1 tok/s`** | — | SentencePiece BPE + tự nhận diện `[INST]` |
 
-*(Chi tiết số đo từng mốc xem tại [`changelog.vi.md`](changelog.vi.md) và [`manual.vi.md §6`](manual.vi.md); bản `v0.10.10` xác nhận `0 B stack frame / 0 B spill` qua `ptxas -v`, `6/6` parity PASS `2.37s` và **thắng trọn 6/6 mốc fair-depth**.)*
+*(Chi tiết số đo từng mốc xem tại [`changelog.vi.md`](changelog.vi.md) và [`manual.vi.md §6`](manual.vi.md); đã xác nhận **`10/10` `cuda_parity` PASS (`12.28s`)**, `0 B stack frame / 0 B spill` trên mọi kernel paged & FA2, và soak test 60s **`0%` lỗi / `+0.11%` RSS**.)*
 
 ---
 
@@ -384,10 +389,10 @@ flowchart TD
 |---|---|---|
 | **Kiến trúc model** | **MoE**, Encoder-Decoder, Vision/Multimodal, `value_length != key_length` | Mở rộng `ModelConfig` & router |
 | **GGUF & Quant** | **`Q2_K`, `Q3_K`, `Q5_K`, `IQ1..IQ3`**; chưa tự đảo hoán vị `Wq`/`Wk` của mọi GGUF `llama.cpp` | Thêm block decode & converter map |
-| **Tokenizer & Template** | **SentencePiece / Unigram / BPE-dropout**, **Full Jinja2 template** | Nạp thêm tokenizer model & template engine |
-| **GPU & Phân tán** | ROCm, **Multi-GPU / Tensor Parallel**, SSD streaming, `KVBits` chế độ `shift` trên CUDA | Mở rộng backend đa GPU & `shift` CUDA |
-| **KV Cache & Serving** | **PagedAttention** 16-token, **HTTP/2 / gRPC / TLS nội tại**, `Connection: keep-alive`, **Dynamic LoRA**, **Tree-attention verify** | Dùng Nginx/Caddy cho TLS; mở rộng scheduler & speculative batch |
-| **Grammar & EAGLE-3** | JSON Schema `pattern` regex / `maximum` đầy đủ; `chat` CLI chưa nối speculative; `serve` chạy speculative theo từng slot | Mở rộng compiler schema & nối CLI/scheduler |
+| **Tokenizer & Template** | **BPE-dropout**, **Full Jinja2 template** | Mở rộng template engine |
+| **GPU & Phân tán** | ROCm, **Multi-GPU / Tensor Parallel**, SSD streaming, `KVBits` chế độ `shift` trên CUDA, PagedAttention Vulkan/`wgpu` | Mở rộng backend đa GPU & paged KV Vulkan |
+| **KV Cache & Serving** | **HTTP/2 / gRPC / TLS nội tại**, **Dynamic LoRA**, **Tree-attention verify**, tối ưu prefill paged CUDA fused & Split-K paged 2-head GQA | Dùng Nginx/Caddy cho TLS; tối ưu thông lượng paged CUDA |
+| **Grammar & EAGLE-3** | JSON Schema `pattern` regex / `maximum` đầy đủ; `chat` CLI chưa nối speculative | Mở rộng compiler schema & nối CLI |
 
 ---
 

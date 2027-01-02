@@ -552,6 +552,19 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` (đơn vị: `tok/s`, `pp / tg`). Số đo chi t
 
 *(`v0.11.4` `Qwen3-0.6B` 5-run: `18,230.0 ± 386.0 / 265.4 ± 14.1 tok/s`, peak **`280.6`**, `tpot p50 = 3.53 ms`; `serve 1/4/8`: **`241.2 / 221.3 / 246.4 tok/s`**, `0` `503`; `6/6` `cuda_parity` PASS trong `2.32s`.)*
 
+**Kiểm chứng PagedAttention CUDA (`--kv-paged` vs `--no-kv-paged`, Colab T4, `Qwen3-0.6B-Q4_K_M`, `kv=q8`, `10/10` `cuda_parity` PASS trong `12.28s`):**
+
+| Mức đồng thời / Kịch bản (`--parallel 8 --ctx-size 16384`) | `--kv-paged` (ON) | `--no-kv-paged` (OFF) | Chênh lệch / Ghi chú |
+|---|---:|---:|---|
+| **`c=1` (`Agg tok/s` / `TTFT p95` / `TPOT p95`)** | `234.2` / `48.8 ms` / `3.62 ms` | **`287.4`** / **`8.5 ms`** / **`3.41 ms`** | **`-18.5%`** |
+| **`c=4` (`Agg tok/s` / `TTFT p95` / `TPOT p95`)** | `457.7` / `145.3 ms` / `8.07 ms` | **`611.0`** / **`68.9 ms`** / **`6.89 ms`** | **`-25.1%`** |
+| **`c=8` (`Agg tok/s` / `TTFT p95` / `TPOT p95`)** | `562.3` / `343.1 ms` / `13.28 ms` | **`799.4`** / **`131.7 ms`** / **`10.27 ms`** | **`-29.7%`** (`ready in 2.02s` vs `1.51s`) |
+| **Prefix cache hits (`74` req)** | **`73/74` (`98.6%`, `22.192` tok, `315` blocks)** | `66/74` (`89.2%`, `20.724` tok) | Chia sẻ xuyên slot, `kv_blocks_used=0` |
+| **Dynamic long context (`--parallel 4 --ctx-size 4096`)** | **HTTP `200`, `1.548` tok** | bị chặn (`1.024`/slot) | Chia sẻ prefix 4 slot: `3` hits / `1.536` tok |
+| **Preemption pool chặt (`8` block, `A=54, B=57` tok)** | **HTTP `(200, 200)`, `preemptions=1`** | — | **`exact_match_A=True, exact_match_B=True`**, `0` block rò rỉ |
+
+> Lưu ý đánh đổi: `--kv-paged` hiện chưa bật đường prefill `QKV`/`Direct-F16` đã fuse và dùng kernel Split-K paged 1-head (`acme_flash_attn_decode_splitk_part_paged_batched`), nên đổi **`-18.5%..-29.7%` thông lượng đỉnh** lấy chia sẻ prefix xuyên slot (`98.6%` hits), context động vượt `total_ctx / parallel` và preemption ẩn không lặp token. Có thể truyền `--no-kv-paged` khi ưu tiên thông lượng đỉnh theo lát cố định.
+
 ```bash
 # Build & chạy thử trên máy NVIDIA sm_75+ (hoặc mở notebooks/acme_engine_cuda_colab.ipynb trên Colab)
 ./scripts/build_cuda.sh
