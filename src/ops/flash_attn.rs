@@ -7,10 +7,22 @@
 //! - Prefill (`flash_attention_prefill`): chia token truy vấn song song trên `ThreadPool`, giữ mặt nạ nhân quả.
 
 use crate::error::{AppError, Result};
-use crate::kv_cache::{kv_q8_group_size, quantize_head_q8, KvCache, KvLayerView};
+use crate::kv_cache::{kv_q8_group_size, quantize_head_q8, CpuPagedKvPool, KvCache, KvLayerView};
+use crate::kv_paged::KV_BLOCK_SIZE;
 use crate::model::ModelConfig;
 use crate::ops::simd::KernelTable;
 use crate::thread_pool::ThreadPool;
+
+#[inline(always)]
+fn map_kv_pos(logical_pos: usize, block_table: Option<&[u32]>) -> usize {
+    match block_table {
+        None => logical_pos,
+        Some(bt) => {
+            (bt[logical_pos / KV_BLOCK_SIZE] as usize) * KV_BLOCK_SIZE
+                + (logical_pos % KV_BLOCK_SIZE)
+        }
+    }
+}
 
 /// Kích thước tile khoá (K/V) trên CPU.
 pub const FLASH_BK: usize = 64;
@@ -25,6 +37,7 @@ fn flash_kv_group_online(
     q_heads: &[f32],
     group: usize,
     view: &KvLayerView<'_>,
+    block_table: Option<&[u32]>,
     kv_head: usize,
     n_kv: usize,
     kv_width: usize,
@@ -77,7 +90,8 @@ fn flash_kv_group_online(
         match view {
             KvLayerView::F32 { k, .. } => {
                 for dt in 0..len {
-                    let off = (t0 + dt) * kv_width + kv_head * hd;
+                    let t = map_kv_pos(t0 + dt, block_table);
+                    let off = t * kv_width + kv_head * hd;
                     let k_vec = &k[off..off + hd];
                     for g_idx in 0..group {
                         let s = dot_f32(&q_heads[g_idx * hd..(g_idx + 1) * hd], k_vec) * scale;
@@ -90,7 +104,8 @@ fn flash_kv_group_online(
             }
             KvLayerView::F16 { k, .. } => {
                 for dt in 0..len {
-                    let off = ((t0 + dt) * kv_width + kv_head * hd) * 2;
+                    let t = map_kv_pos(t0 + dt, block_table);
+                    let off = (t * kv_width + kv_head * hd) * 2;
                     let k_bytes = &k[off..off + hd * 2];
                     cvt_f16(k_bytes, &mut kv_f32_stack[..hd]);
                     let k_vec = &kv_f32_stack[..hd];
@@ -105,7 +120,7 @@ fn flash_kv_group_online(
             }
             KvLayerView::Q8 { k_q, k_s, .. } => {
                 for dt in 0..len {
-                    let t = t0 + dt;
+                    let t = map_kv_pos(t0 + dt, block_table);
                     let off = t * kv_width + kv_head * hd;
                     let s_base = (t * n_kv_heads + kv_head) * n_grp;
                     for g in 0..n_grp {
@@ -165,7 +180,8 @@ fn flash_kv_group_online(
         match view {
             KvLayerView::F32 { v, .. } => {
                 for dt in 0..len {
-                    let off = (t0 + dt) * kv_width + kv_head * hd;
+                    let t = map_kv_pos(t0 + dt, block_table);
+                    let off = t * kv_width + kv_head * hd;
                     let v_vec = &v[off..off + hd];
                     for g_idx in 0..group {
                         if !active[g_idx] {
@@ -192,7 +208,8 @@ fn flash_kv_group_online(
                     if !any_active {
                         continue;
                     }
-                    let off = ((t0 + dt) * kv_width + kv_head * hd) * 2;
+                    let t = map_kv_pos(t0 + dt, block_table);
+                    let off = (t * kv_width + kv_head * hd) * 2;
                     let v_bytes = &v[off..off + hd * 2];
                     cvt_f16(v_bytes, &mut kv_f32_stack[..hd]);
                     let v_vec = &kv_f32_stack[..hd];
@@ -209,7 +226,7 @@ fn flash_kv_group_online(
             }
             KvLayerView::Q8 { v_q, v_s, .. } => {
                 for dt in 0..len {
-                    let t = t0 + dt;
+                    let t = map_kv_pos(t0 + dt, block_table);
                     let off = t * kv_width + kv_head * hd;
                     let s_base = (t * n_kv_heads + kv_head) * n_grp;
                     let mut p_g = [0.0f32; MAX_GQA_STACK_GROUP];
@@ -266,6 +283,7 @@ fn flash_kv_group_online(
 fn flash_head_online(
     q_head: &[f32],
     view: &KvLayerView<'_>,
+    block_table: Option<&[u32]>,
     kv_head: usize,
     n_kv: usize,
     kv_width: usize,
@@ -332,7 +350,8 @@ fn flash_head_online(
         match view {
             KvLayerView::F32 { k, .. } => {
                 for (dt, sc) in tile_scores[..len].iter_mut().enumerate() {
-                    let off = (t0 + dt) * kv_width + kv_head * hd;
+                    let t = map_kv_pos(t0 + dt, block_table);
+                    let off = t * kv_width + kv_head * hd;
                     let s = dot_f32(q_head, &k[off..off + hd]) * scale;
                     *sc = s;
                     if s > m_tile {
@@ -342,7 +361,8 @@ fn flash_head_online(
             }
             KvLayerView::F16 { k, .. } => {
                 for (dt, sc) in tile_scores[..len].iter_mut().enumerate() {
-                    let off = ((t0 + dt) * kv_width + kv_head * hd) * 2;
+                    let t = map_kv_pos(t0 + dt, block_table);
+                    let off = (t * kv_width + kv_head * hd) * 2;
                     let s = dot_f16(&k[off..off + hd * 2], q_head) * scale;
                     *sc = s;
                     if s > m_tile {
@@ -352,7 +372,7 @@ fn flash_head_online(
             }
             KvLayerView::Q8 { k_q, k_s, .. } => {
                 for (dt, sc) in tile_scores[..len].iter_mut().enumerate() {
-                    let t = t0 + dt;
+                    let t = map_kv_pos(t0 + dt, block_table);
                     let off = t * kv_width + kv_head * hd;
                     let s_base = (t * n_kv_heads + kv_head) * n_grp;
                     let mut s = 0.0f32;
@@ -393,7 +413,8 @@ fn flash_head_online(
                 for (dt, &sc) in tile_scores[..len].iter().enumerate() {
                     let p = (sc - m_new).exp();
                     l_tile += p;
-                    let off = (t0 + dt) * kv_width + kv_head * hd;
+                    let t = map_kv_pos(t0 + dt, block_table);
+                    let off = t * kv_width + kv_head * hd;
                     axpy_f32(out_head, p, &v[off..off + hd]);
                 }
             }
@@ -401,7 +422,8 @@ fn flash_head_online(
                 for (dt, &sc) in tile_scores[..len].iter().enumerate() {
                     let p = (sc - m_new).exp();
                     l_tile += p;
-                    let off = ((t0 + dt) * kv_width + kv_head * hd) * 2;
+                    let t = map_kv_pos(t0 + dt, block_table);
+                    let off = (t * kv_width + kv_head * hd) * 2;
                     axpy_f16(out_head, p, &v[off..off + hd * 2]);
                 }
             }
@@ -409,7 +431,7 @@ fn flash_head_online(
                 for (dt, &sc) in tile_scores[..len].iter().enumerate() {
                     let p = (sc - m_new).exp();
                     l_tile += p;
-                    let t = t0 + dt;
+                    let t = map_kv_pos(t0 + dt, block_table);
                     let off = t * kv_width + kv_head * hd;
                     let s_base = (t * n_kv_heads + kv_head) * n_grp;
                     for g in 0..n_grp {
@@ -503,6 +525,7 @@ pub fn flash_attention_decode_with_pool(
                             &q[kv_head * g_stride..(kv_head + 1) * g_stride],
                             group,
                             &view,
+                            None,
                             kv_head,
                             n_kv,
                             kvw,
@@ -523,6 +546,7 @@ pub fn flash_attention_decode_with_pool(
                 &q[off_h..off_h + g_stride],
                 group,
                 &view,
+                None,
                 kv_head,
                 n_kv,
                 kvw,
@@ -547,7 +571,8 @@ pub fn flash_attention_decode_with_pool(
                     let kv_head = head / group;
                     let q_head = &q[head * hd..(head + 1) * hd];
                     flash_head_online(
-                        q_head, &view, kv_head, n_kv, kvw, n_kvh, hd, scale, kernels, out_head,
+                        q_head, &view, None, kv_head, n_kv, kvw, n_kvh, hd, scale, kernels,
+                        out_head,
                     );
                 }
             });
@@ -560,7 +585,7 @@ pub fn flash_attention_decode_with_pool(
         let q_head = &q[head * hd..(head + 1) * hd];
         let out_head = &mut out[head * hd..(head + 1) * hd];
         flash_head_online(
-            q_head, &view, kv_head, n_kv, kvw, n_kvh, hd, scale, kernels, out_head,
+            q_head, &view, None, kv_head, n_kv, kvw, n_kvh, hd, scale, kernels, out_head,
         );
     }
     Ok(())
@@ -626,6 +651,7 @@ pub fn flash_attention_prefill(
                         &q_tok[off_h..off_h + g_stride],
                         group,
                         &view,
+                        None,
                         kv_head,
                         n_kv,
                         kvw,
@@ -642,13 +668,235 @@ pub fn flash_attention_prefill(
                     let q_head = &q_tok[head * hd..(head + 1) * hd];
                     let out_head = &mut out_tok[head * hd..(head + 1) * hd];
                     flash_head_online(
-                        q_head, &view, kv_head, n_kv, kvw, n_kvh, hd, scale, kernels, out_head,
+                        q_head, &view, None, kv_head, n_kv, kvw, n_kvh, hd, scale, kernels,
+                        out_head,
                     );
                 }
             }
         }
     });
 
+    Ok(())
+}
+
+/// Paged Flash-Attention decode over a shared `CpuPagedKvPool` (0 heap alloc, bit-exact with contiguous).
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attention_decode_paged(
+    cfg: &ModelConfig,
+    pool_kv: &CpuPagedKvPool,
+    block_table: &[u32],
+    layer: usize,
+    n_kv: usize,
+    q: &[f32],
+    out: &mut [f32],
+    kernels: &KernelTable,
+    pool: Option<&ThreadPool>,
+) -> Result<()> {
+    let hd = cfg.head_dim;
+    let qw = cfg.q_width();
+    if q.len() != qw || out.len() != qw {
+        return Err(AppError::ShapeMismatch {
+            tensor: format!("flash_attn_paged.layer.{layer}"),
+            expected: vec![qw],
+            got: vec![q.len()],
+        });
+    }
+    let need_blocks = n_kv.div_ceil(KV_BLOCK_SIZE);
+    if block_table.len() < need_blocks {
+        return Err(AppError::InvalidInput(format!(
+            "paged block_table quá ngắn: có {}, cần {need_blocks} cho n_kv={n_kv}",
+            block_table.len()
+        )));
+    }
+    let guard = pool_kv.read_guard();
+    let view = guard.full_layer_view(layer)?;
+    let group = cfg.group_size();
+    let kvw = cfg.kv_width();
+    let n_kvh = cfg.n_kv_heads;
+    let scale = 1.0 / (hd as f32).sqrt();
+
+    let use_group = (2..=MAX_GQA_STACK_GROUP).contains(&group) && hd <= STACK_HEAD_CAP;
+    if use_group {
+        let g_stride = group * hd;
+        if let Some(p) = pool {
+            if p.num_threads() > 1 && n_kvh >= 2 && n_kv >= 64 {
+                p.parallel_for_mut(out, g_stride, |elem_off, out_slice| {
+                    let kvh_base = elem_off / g_stride;
+                    for (local_kvh, out_group) in out_slice.chunks_exact_mut(g_stride).enumerate() {
+                        let kv_head = kvh_base + local_kvh;
+                        flash_kv_group_online(
+                            &q[kv_head * g_stride..(kv_head + 1) * g_stride],
+                            group,
+                            &view,
+                            Some(block_table),
+                            kv_head,
+                            n_kv,
+                            kvw,
+                            n_kvh,
+                            hd,
+                            scale,
+                            kernels,
+                            out_group,
+                        );
+                    }
+                });
+                return Ok(());
+            }
+        }
+        for kv_head in 0..n_kvh {
+            let off_h = kv_head * g_stride;
+            flash_kv_group_online(
+                &q[off_h..off_h + g_stride],
+                group,
+                &view,
+                Some(block_table),
+                kv_head,
+                n_kv,
+                kvw,
+                n_kvh,
+                hd,
+                scale,
+                kernels,
+                &mut out[off_h..off_h + g_stride],
+            );
+        }
+        return Ok(());
+    }
+
+    if let Some(p) = pool {
+        if p.num_threads() > 1 && cfg.n_heads >= 4 && n_kv >= 64 {
+            p.parallel_for_mut(out, hd, |elem_off, out_slice| {
+                let head_base = elem_off / hd;
+                for (local_h, out_head) in out_slice.chunks_exact_mut(hd).enumerate() {
+                    let head = head_base + local_h;
+                    let kv_head = head / group;
+                    flash_head_online(
+                        &q[head * hd..(head + 1) * hd],
+                        &view,
+                        Some(block_table),
+                        kv_head,
+                        n_kv,
+                        kvw,
+                        n_kvh,
+                        hd,
+                        scale,
+                        kernels,
+                        out_head,
+                    );
+                }
+            });
+            return Ok(());
+        }
+    }
+
+    for head in 0..cfg.n_heads {
+        let kv_head = head / group;
+        flash_head_online(
+            &q[head * hd..(head + 1) * hd],
+            &view,
+            Some(block_table),
+            kv_head,
+            n_kv,
+            kvw,
+            n_kvh,
+            hd,
+            scale,
+            kernels,
+            &mut out[head * hd..(head + 1) * hd],
+        );
+    }
+    Ok(())
+}
+
+/// Paged Flash-Attention causal prefill over a shared `CpuPagedKvPool`.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attention_prefill_paged(
+    cfg: &ModelConfig,
+    pool_kv: &CpuPagedKvPool,
+    block_table: &[u32],
+    layer: usize,
+    start_pos: usize,
+    n_tokens: usize,
+    q_batch: &[f32],
+    out_batch: &mut [f32],
+    kernels: &KernelTable,
+    pool: &ThreadPool,
+) -> Result<()> {
+    if n_tokens == 0 {
+        return Ok(());
+    }
+    let qw = cfg.q_width();
+    let need = n_tokens * qw;
+    if q_batch.len() != need || out_batch.len() != need {
+        return Err(AppError::ShapeMismatch {
+            tensor: format!("flash_attn_prefill_paged.layer.{layer}"),
+            expected: vec![need],
+            got: vec![q_batch.len()],
+        });
+    }
+    let total_kv = start_pos + n_tokens;
+    let need_blocks = total_kv.div_ceil(KV_BLOCK_SIZE);
+    if block_table.len() < need_blocks {
+        return Err(AppError::InvalidInput(format!(
+            "paged block_table quá ngắn: có {}, cần {need_blocks} cho total_kv={total_kv}",
+            block_table.len()
+        )));
+    }
+    let guard = pool_kv.read_guard();
+    let view = guard.full_layer_view(layer)?;
+    let hd = cfg.head_dim;
+    let group = cfg.group_size();
+    let kvw = cfg.kv_width();
+    let n_kvh = cfg.n_kv_heads;
+    let scale = 1.0 / (hd as f32).sqrt();
+
+    pool.parallel_for_mut(out_batch, qw, |elem_off, out_slice| {
+        let tok_base = elem_off / qw;
+        for (local_i, (q_tok, out_tok)) in q_batch[elem_off..elem_off + out_slice.len()]
+            .chunks_exact(qw)
+            .zip(out_slice.chunks_exact_mut(qw))
+            .enumerate()
+        {
+            let n_kv = start_pos + tok_base + local_i + 1;
+            if (2..=MAX_GQA_STACK_GROUP).contains(&group) && hd <= STACK_HEAD_CAP {
+                let g_stride = group * hd;
+                for kv_head in 0..n_kvh {
+                    let off_h = kv_head * g_stride;
+                    flash_kv_group_online(
+                        &q_tok[off_h..off_h + g_stride],
+                        group,
+                        &view,
+                        Some(block_table),
+                        kv_head,
+                        n_kv,
+                        kvw,
+                        n_kvh,
+                        hd,
+                        scale,
+                        kernels,
+                        &mut out_tok[off_h..off_h + g_stride],
+                    );
+                }
+            } else {
+                for head in 0..cfg.n_heads {
+                    let kv_head = head / group;
+                    flash_head_online(
+                        &q_tok[head * hd..(head + 1) * hd],
+                        &view,
+                        Some(block_table),
+                        kv_head,
+                        n_kv,
+                        kvw,
+                        n_kvh,
+                        hd,
+                        scale,
+                        kernels,
+                        &mut out_tok[head * hd..(head + 1) * hd],
+                    );
+                }
+            }
+        }
+    });
     Ok(())
 }
 

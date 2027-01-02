@@ -68,6 +68,7 @@ pub struct ServerConfig {
     pub guardrail_path: Option<PathBuf>,
     pub template: Template,
     pub default_max_tokens: Option<usize>,
+    pub kv_paged: bool,
     pub session_opts: SessionOptions,
 }
 
@@ -102,6 +103,7 @@ impl ServerConfig {
             guardrail_path: None,
             template: Template::Auto,
             default_max_tokens: None,
+            kv_paged: true,
             session_opts: SessionOptions::default(),
         }
     }
@@ -210,6 +212,7 @@ pub fn start_server(cfg: ServerConfig) -> Result<RunningServer> {
         total_ctx: cfg.total_ctx,
         prefill_chunk: cfg.prefill_chunk,
         max_queue: cfg.max_queue,
+        kv_paged: cfg.kv_paged,
         session_opts: cfg.session_opts,
     })?;
 

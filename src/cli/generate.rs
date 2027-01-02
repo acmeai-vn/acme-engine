@@ -623,19 +623,26 @@ pub fn cmd_serve(opts: &Options) -> Result<ExitCode> {
     cfg.guardrail_path = opts.guardrail.as_ref().map(PathBuf::from);
     cfg.template = opts.template;
     cfg.default_max_tokens = opts.max_new_tokens;
+    cfg.kv_paged = opts.kv_paged;
     cfg.session_opts = opts.session_options();
 
     let log_json = opts.log_json;
     let server = start_server(cfg)?;
     if !log_json {
         let active_tpl = opts.template.resolve(server.summary.detected_template);
+        let paged_label = if server.summary.paged_kv {
+            format!("on ({} blocks)", server.summary.kv_blocks_total)
+        } else {
+            "off".to_string()
+        };
         eprintln!(
-            "engine serve v{VERSION}: đang lắng nghe tại http://{} [model={}, backend={}, slots={}, slot_ctx={}, template={}]",
+            "engine serve v{VERSION}: đang lắng nghe tại http://{} [model={}, backend={}, slots={}, slot_ctx={}, paged={}, template={}]",
             server.addr,
             server.summary.model_name,
             server.summary.device_label,
             server.summary.parallel,
             server.summary.slot_ctx,
+            paged_label,
             active_tpl.as_str()
         );
     }

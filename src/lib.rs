@@ -18,6 +18,7 @@ pub mod gpu_vk;
 pub mod grammar;
 pub mod json;
 pub mod kv_cache;
+pub mod kv_paged;
 pub mod kvbits;
 pub mod model;
 pub mod ops;
@@ -49,7 +50,11 @@ pub use grammar::{
 };
 pub use json::{parse_json, JsonValue, MAX_JSON_DEPTH};
 pub use kv_cache::{
-    kv_q8_group_size, kv_q8_groups_per_head, KvCache, KvMode, KvType, DEFAULT_SINK_TOKENS,
+    kv_q8_group_size, kv_q8_groups_per_head, CpuPagedKvPool, KvCache, KvMode, KvType,
+    DEFAULT_SINK_TOKENS,
+};
+pub use kv_paged::{
+    compute_block_hashes, hash_kv_block, BlockHash, KvBlockAllocator, SlotBlockTable, KV_BLOCK_SIZE,
 };
 pub use kvbits::{KvBitsLayer, KvBitsWeights};
 pub use model::{

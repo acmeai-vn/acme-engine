@@ -10,7 +10,7 @@
 | Giấy phép | **`AGPL-3.0-only`** ([`LICENSE`](../LICENSE)) |
 | Toolchain tối thiểu | Rust **`1.89+`** ([`rust-toolchain.toml`](../rust-toolchain.toml), Edition 2021) |
 | Phụ thuộc mặc định, CUDA & Vulkan | **0 crate proc-macro** (`memmap2`, `half`; **`gpu-cuda = []` 0 crate thêm**; `ash` nạp động khi bật `gpu-vulkan`) |
-| Mục tiêu | Engine suy luận LLM GGUF tự chủ, gọn nhẹ, tốc độ cao trên CPU (`AVX-512 VNNI`), **Native CUDA `sm_75+`** (`6` `.cu` / `67` kernel), **Native Vulkan 1.3** (`56` SPIR-V) và fallback **`wgpu`** (`35` WGSL) |
+| Mục tiêu | Engine suy luận LLM GGUF tự chủ, gọn nhẹ, tốc độ cao trên CPU (`AVX-512 VNNI`), **Native CUDA `sm_75+`** (`6` `.cu` / `71` kernel, PagedAttention), **Native Vulkan 1.3** (`56` SPIR-V) và fallback **`wgpu`** (`35` WGSL) |
 | Tài liệu liên quan | [Sổ tay kỹ thuật](manual.vi.md) · [Lịch sử phiên bản](changelog.vi.md) · [Tiêu chuẩn code](../CODING_STANDARDS.md) · [README (VI)](../README.vi.md) |
 | Đặc tả từng phiên bản (lưu trữ) | [`B-v0`](specs/B-v0-spec.md) · [`B-v1`](specs/B-v1-spec.md) · [`B-v2`](specs/B-v2-spec.md) · [`B-v3`](specs/B-v3-spec.md) · [`B-v4`](specs/B-v4-spec.md) · [`B-v5`](specs/B-v5-spec.md) · [`B-v6`](specs/B-v6-spec.md) · [`B-v7`](specs/B-v7-spec.md) · [`B-ilp-quant`](specs/B-ilp-quant-spec.md) |
 
@@ -115,7 +115,8 @@ Ngoài lượng tử hóa cố định (`acme-engine quantize --type ...`), bộ
 | **`v0.12.6`** | **Speculative streaming không chặn theo từng vòng (`start_session` + `step_round` cho `--draft-model`/`--draft-ngram`/`--eagle3`, huỷ sớm & xen kẽ slot) + vá `STORE_TILE` Vulkan & `ThreadPool` panic propagation** | Đã kiểm chứng CPU/CI (`tests/server_hardening.rs` 10/10) | Đã kiểm chứng |
 | **`v0.13.0`** | **HTTP/1.1 Keep-Alive + per-request inference timeout (`504`) + structured NDJSON logs (`--log-json`) + metrics `keepalive`/`timed_out` + [`tools/soak_serve.py`](../tools/soak_serve.py)** | Đã kiểm chứng CPU/local (`tests/server_hardening.rs` 13/13) | Đã kiểm chứng |
 | **`v0.14.0`** | **SentencePiece BPE (`llama`/`spm`) & Unigram Viterbi (`t5`/`unigram`) (`<0xHH>` fallback, XGrammar `VocabTrie`) + cảnh báo `slot_ctx_clamped` NDJSON** | `d9861df` | Đã kiểm chứng |
-| **`v0.15.0`** | **Chat template `llama2` / `mistral` / `gemma` + `--template auto` tự nhận diện từ GGUF + tách `src/gpu_cuda/session/` (6 module) & `src/cli/` (6 module)** | Đã kiểm chứng Colab T4 (**`8/8` parity**, soak 60s **`0%` lỗi / `+0.11%` RSS**, **`Mistral-7B` `1,409.0 / 40.9 tok/s`**) | **Hiện tại** |
+| **`v0.15.0`** | **Chat template `llama2` / `mistral` / `gemma` + `--template auto` tự nhận diện từ GGUF + tách `src/gpu_cuda/session/` (6 module) & `src/cli/` (6 module)** | Đã kiểm chứng Colab T4 (**`8/8` parity**, soak 60s **`0%` lỗi / `+0.11%` RSS**, **`Mistral-7B` `1,409.0 / 40.9 tok/s`**) | Xong |
+| **`v0.16.0`** | **PagedAttention (`KV_BLOCK_SIZE = 16`)**: pool dùng chung `CpuPagedKvPool` / `CudaKvPool`, 4 kernel CUDA paged mới (**`71/71`**), băm chuỗi prefix 128-bit, chia sẻ xuyên slot, thu hồi LRU, preemption ẩn, `--kv-paged` / `--no-kv-paged` (mặc định bật), 4 metric Prometheus `acme_kv_*` | Đã kiểm chứng CPU/server (`tests/paged_kv.rs` **`4/4`** PASS gồm khôi phục preemption trên pool 4 block & khớp bit-exact); chờ chạy CUDA parity trên T4 | **Hiện tại** |
 
 ---
 

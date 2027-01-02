@@ -39,7 +39,8 @@ impl CudaSession {
         buf[0..4].copy_from_slice(&token.to_le_bytes());
         buf[4..8].copy_from_slice(&(pos as u32).to_le_bytes());
         self.graph_meta_dev
-            .upload_bytes(&self.shared.stream, 0, &buf)
+            .upload_bytes(&self.shared.stream, 0, &buf)?;
+        self.upload_paged_slot_desc(pos)
     }
 
     pub fn shift_kv_if_full(&mut self, current_len: usize) -> Result<usize> {
@@ -124,6 +125,7 @@ impl CudaSession {
             .exec_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.upload_paged_slot_desc(pos)?;
         f32_slice_to_bytes(embd_row, &mut self.host_bytes);
         self.shared
             .x_buf
@@ -228,6 +230,7 @@ impl CudaSession {
         if let Some(m) = mask {
             self.upload_mask(m)?;
         }
+        self.upload_paged_slot_desc(pos)?;
         f32_slice_to_bytes(embd_row, &mut self.host_bytes);
         self.shared
             .x_buf
@@ -670,6 +673,7 @@ impl CudaSession {
             .exec_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.upload_paged_slot_desc(pos)?;
         f32_slice_to_bytes(embd_row, &mut self.host_bytes);
         self.shared
             .x_buf
@@ -710,6 +714,7 @@ impl CudaSession {
             .exec_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.upload_paged_slot_desc(pos)?;
         self.launch_embed(false, token, 1, 0)?;
         let mut eb = vec![0u8; self.cfg.d_model * 4];
         self.shared

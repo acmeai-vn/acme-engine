@@ -16,7 +16,7 @@ use crate::gpu_cuda::device::{
     CudaBuffer, CudaContext, CudaCublasLt, CudaGraphExec, CudaModules, CudaStream,
 };
 use crate::gpu_cuda::eagle::CudaEagleDraft;
-use crate::gpu_cuda::kv_cache::{kv_type_code, CudaKvCache};
+use crate::gpu_cuda::kv_cache::{kv_type_code, CudaKvCache, CudaKvPool};
 use crate::kv_cache::{KvCache, KvMode, KvType};
 use crate::kvbits::KvBitsWeights;
 use crate::model::{Model, ModelConfig};
@@ -30,6 +30,7 @@ mod single;
 
 pub(super) const MAX_VERIFY_BATCH: usize = 16;
 pub(super) const SLOT_KV_DESC_BYTES: usize = 48;
+pub(super) const PAGED_SLOT_DESC_BYTES: usize = 32;
 pub(super) const FA_MAX_SPLITS: usize = 16;
 const CUDA_DEFAULT_PREFILL_BATCH_CAP: usize = 2048;
 
@@ -184,7 +185,9 @@ pub(super) struct CudaShared {
     pub(super) batch_argmax_buf: CudaBuffer,
     pub(super) batch_slot_meta: CudaBuffer,
     pub(super) grammar_mask_buf: CudaBuffer,
-    pub(super) batched_graphs: Mutex<HashMap<(usize, u32, bool), CudaGraphExec>>,
+    pub(super) kv_pool: Option<CudaKvPool>,
+    /// Key: `(batch, kv_type_code, with_argmax, is_paged)`.
+    pub(super) batched_graphs: Mutex<HashMap<(usize, u32, bool, bool), CudaGraphExec>>,
 }
 
 pub struct CudaSession {
@@ -203,6 +206,10 @@ pub struct CudaSession {
 
     /// `[token_id: u32, pos: u32]` updated before `cuGraphLaunch` (per slot).
     pub(super) graph_meta_dev: CudaBuffer,
+    /// Per-slot paged block table (CPU mirror + fixed-address GPU buffer + 32-byte descriptor).
+    pub(super) paged_blocks: Vec<u32>,
+    pub(super) paged_block_table_dev: Option<CudaBuffer>,
+    pub(super) paged_slot_desc_dev: Option<CudaBuffer>,
     pub(super) tap_buf: Option<CudaBuffer>,
     pub(super) tap_max_batch: usize,
     pub(super) eagle_draft: Option<CudaEagleDraft>,
@@ -260,6 +267,63 @@ impl CudaSession {
         rope_layout: RopeLayout,
         gpu_adapter: Option<&str>,
         kvbits: Option<&KvBitsWeights>,
+    ) -> Result<Self> {
+        Self::from_model_inner(
+            model,
+            n_gpu_layers,
+            upload_output,
+            max_ctx,
+            kv_type,
+            kv_mode,
+            max_batch,
+            rope_layout,
+            gpu_adapter,
+            kvbits,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_model_paged(
+        model: &Model<'_>,
+        n_gpu_layers: usize,
+        upload_output: bool,
+        pool_tokens: usize,
+        max_slot_ctx: usize,
+        kv_type: KvType,
+        kv_mode: KvMode,
+        max_batch: usize,
+        rope_layout: RopeLayout,
+        gpu_adapter: Option<&str>,
+    ) -> Result<Self> {
+        Self::from_model_inner(
+            model,
+            n_gpu_layers,
+            upload_output,
+            max_slot_ctx,
+            kv_type,
+            kv_mode,
+            max_batch,
+            rope_layout,
+            gpu_adapter,
+            None,
+            Some(pool_tokens),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_model_inner(
+        model: &Model<'_>,
+        n_gpu_layers: usize,
+        upload_output: bool,
+        max_ctx: usize,
+        kv_type: KvType,
+        kv_mode: KvMode,
+        max_batch: usize,
+        rope_layout: RopeLayout,
+        gpu_adapter: Option<&str>,
+        kvbits: Option<&KvBitsWeights>,
+        paged_pool_tokens: Option<usize>,
     ) -> Result<Self> {
         let _ = kv_type_code(kv_type)?;
         let cfg = model.cfg.clone();
@@ -374,16 +438,44 @@ impl CudaSession {
             (None, None)
         };
 
-        let kv = CudaKvCache::new_with_kvbits(
-            Arc::clone(&ctx),
-            &stream,
-            &cfg,
-            take_layers.max(1),
-            max_ctx,
-            kv_type,
-            kv_mode,
-            kvbits_rank,
-        )?;
+        let (kv, kv_pool, paged_block_table_dev, paged_slot_desc_dev) = if let Some(pool_tokens) =
+            paged_pool_tokens
+        {
+            let pool = CudaKvPool::new(
+                Arc::clone(&ctx),
+                &stream,
+                &cfg,
+                take_layers.max(1),
+                pool_tokens,
+                max_ctx,
+                kv_type,
+            )?;
+            let bt_dev =
+                CudaBuffer::zeroed(Arc::clone(&ctx), &stream, pool.max_blocks_per_slot * 4)?;
+            let desc_dev = CudaBuffer::zeroed(Arc::clone(&ctx), &stream, PAGED_SLOT_DESC_BYTES)?;
+            let placeholder = CudaKvCache::placeholder(
+                Arc::clone(&ctx),
+                &stream,
+                &cfg,
+                take_layers.max(1),
+                max_ctx,
+                kv_type,
+                kv_mode,
+            )?;
+            (placeholder, Some(pool), Some(bt_dev), Some(desc_dev))
+        } else {
+            let c = CudaKvCache::new_with_kvbits(
+                Arc::clone(&ctx),
+                &stream,
+                &cfg,
+                take_layers.max(1),
+                max_ctx,
+                kv_type,
+                kv_mode,
+                kvbits_rank,
+            )?;
+            (c, None, None, None)
+        };
 
         let d = cfg.d_model;
         let q_w = cfg.q_width();
@@ -615,6 +707,7 @@ impl CudaSession {
             batch_argmax_buf,
             batch_slot_meta,
             grammar_mask_buf,
+            kv_pool,
             batched_graphs: Mutex::new(HashMap::new()),
         });
 
@@ -632,6 +725,9 @@ impl CudaSession {
             graphs_enabled,
             fp16_inter_enabled,
             graph_meta_dev,
+            paged_blocks: Vec::new(),
+            paged_block_table_dev,
+            paged_slot_desc_dev,
             tap_buf: None,
             tap_max_batch: 0,
             eagle_draft: None,
@@ -766,6 +862,163 @@ impl CudaSession {
         Arc::ptr_eq(&self.shared, &other.shared)
     }
 
+    pub fn is_paged(&self) -> bool {
+        self.shared.kv_pool.is_some() && self.paged_block_table_dev.is_some()
+    }
+
+    pub fn paged_pool_blocks(&self) -> Option<usize> {
+        self.shared.kv_pool.as_ref().map(|p| p.num_blocks)
+    }
+
+    pub fn kv_bytes_used(&self) -> u64 {
+        if let Some(ref pool) = self.shared.kv_pool {
+            pool.total_bytes
+        } else {
+            self.kv.total_bytes
+        }
+    }
+
+    pub(super) fn encode_paged_slot_desc(&self, pos: usize, dst: &mut Vec<u8>) -> Result<()> {
+        let pool = self
+            .shared
+            .kv_pool
+            .as_ref()
+            .ok_or_else(|| AppError::Gpu("CUDA session không ở chế độ paged KV".into()))?;
+        let bt_dev = self
+            .paged_block_table_dev
+            .as_ref()
+            .ok_or_else(|| AppError::Gpu("paged_block_table_dev chưa khởi tạo".into()))?;
+        dst.extend_from_slice(&bt_dev.ptr().to_le_bytes());
+        dst.extend_from_slice(&(pos as u32).to_le_bytes());
+        dst.extend_from_slice(&(pool.num_blocks as u32).to_le_bytes());
+        dst.extend_from_slice(&(pool.max_blocks_per_slot as u32).to_le_bytes());
+        dst.extend_from_slice(&(pool.q8_group_size as u32).to_le_bytes());
+        dst.extend_from_slice(&0u32.to_le_bytes());
+        dst.extend_from_slice(&0u32.to_le_bytes());
+        Ok(())
+    }
+
+    pub(super) fn upload_paged_slot_desc(&self, pos: usize) -> Result<()> {
+        if !self.is_paged() {
+            return Ok(());
+        }
+        let desc_dev = self
+            .paged_slot_desc_dev
+            .as_ref()
+            .ok_or_else(|| AppError::Gpu("paged_slot_desc_dev chưa khởi tạo".into()))?;
+        let mut buf = Vec::with_capacity(PAGED_SLOT_DESC_BYTES);
+        self.encode_paged_slot_desc(pos, &mut buf)?;
+        desc_dev.upload_bytes(&self.shared.stream, 0, &buf)
+    }
+
+    pub fn set_paged_block_table(&mut self, blocks: &[u32]) -> Result<()> {
+        let _shared_lock = Arc::clone(&self.shared);
+        let _guard = _shared_lock
+            .exec_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pool = self
+            .shared
+            .kv_pool
+            .as_ref()
+            .ok_or_else(|| AppError::Gpu("CUDA session không ở chế độ paged KV".into()))?;
+        if blocks.len() > pool.max_blocks_per_slot {
+            return Err(AppError::InvalidInput(format!(
+                "paged block table dài {} vượt giới hạn max_blocks_per_slot {}",
+                blocks.len(),
+                pool.max_blocks_per_slot
+            )));
+        }
+        for &b in blocks {
+            if (b as usize) >= pool.num_blocks {
+                return Err(AppError::InvalidInput(format!(
+                    "physical block id {b} vượt num_blocks {}",
+                    pool.num_blocks
+                )));
+            }
+        }
+        let bt_dev = self
+            .paged_block_table_dev
+            .as_ref()
+            .ok_or_else(|| AppError::Gpu("paged_block_table_dev chưa khởi tạo".into()))?;
+        self.paged_blocks.clear();
+        self.paged_blocks.extend_from_slice(blocks);
+        if !blocks.is_empty() {
+            let mut raw = Vec::with_capacity(blocks.len() * 4);
+            for &b in blocks {
+                raw.extend_from_slice(&b.to_le_bytes());
+            }
+            bt_dev.upload_bytes(&self.shared.stream, 0, &raw)?;
+        }
+        Ok(())
+    }
+
+    /// Creates an additional concurrent inference slot drawing KV blocks from the shared `CudaKvPool`.
+    pub fn clone_paged_slot(&self, max_slot_ctx: usize) -> Result<Self> {
+        let _shared_lock = Arc::clone(&self.shared);
+        let _guard = _shared_lock
+            .exec_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pool = self.shared.kv_pool.as_ref().ok_or_else(|| {
+            AppError::Gpu("clone_paged_slot yêu cầu session gốc có CudaKvPool".into())
+        })?;
+        let bt_dev = CudaBuffer::zeroed(
+            Arc::clone(&self.shared.ctx),
+            &self.shared.stream,
+            pool.max_blocks_per_slot * 4,
+        )?;
+        let desc_dev = CudaBuffer::zeroed(
+            Arc::clone(&self.shared.ctx),
+            &self.shared.stream,
+            PAGED_SLOT_DESC_BYTES,
+        )?;
+        let placeholder = CudaKvCache::placeholder(
+            Arc::clone(&self.shared.ctx),
+            &self.shared.stream,
+            &self.cfg,
+            self.n_gpu_layers.max(1),
+            max_slot_ctx,
+            pool.kv_type,
+            self.kv.kv_mode,
+        )?;
+        let graph_meta_dev =
+            CudaBuffer::zeroed(Arc::clone(&self.shared.ctx), &self.shared.stream, 8)?;
+        let mask_words = self.cfg.vocab.div_ceil(64).max(1);
+        let baseline_allocs = self.shared.ctx.alloc_count();
+        let d = self.cfg.d_model;
+        Ok(Self {
+            shared: Arc::clone(&self.shared),
+            cfg: self.cfg.clone(),
+            kv: placeholder,
+            rope_layout: self.rope_layout,
+            prefill_mode: self.prefill_mode,
+            splitk_enabled: self.splitk_enabled,
+            max_batch: self.max_batch,
+            n_gpu_layers: self.n_gpu_layers,
+            has_output_head: self.has_output_head,
+            baseline_allocs,
+            graphs_enabled: self.graphs_enabled,
+            fp16_inter_enabled: self.fp16_inter_enabled,
+            graph_meta_dev,
+            paged_blocks: Vec::new(),
+            paged_block_table_dev: Some(bt_dev),
+            paged_slot_desc_dev: Some(desc_dev),
+            tap_buf: None,
+            tap_max_batch: 0,
+            eagle_draft: None,
+            graph_full_logits: None,
+            graph_topk_nomask: None,
+            host_bytes: Vec::with_capacity((self.cfg.vocab * 4).max(self.max_batch * d * 4)),
+            mask_bytes: Vec::with_capacity(mask_words * 8),
+            cand_idx_bytes: vec![0u8; GPU_TOPK_MAX * 4],
+            cand_val_bytes: vec![0u8; GPU_TOPK_MAX * 4],
+            batch_argmax_bytes: vec![0u8; MAX_VERIFY_BATCH * 4],
+            slot_meta_bytes: Vec::with_capacity(MAX_VERIFY_BATCH * SLOT_KV_DESC_BYTES),
+            tok_bytes: Vec::with_capacity(self.max_batch * 4),
+        })
+    }
+
     /// Creates an additional concurrent inference slot sharing ALL model weights,
     /// `CUcontext`, `CUstream`, `CUmodule`s, `cuBLASLt` handle, and activation scratch
     /// buffers with `self`. Only a new per-slot `CudaKvCache` and 8-byte graph metadata
@@ -816,6 +1069,9 @@ impl CudaSession {
             graphs_enabled: self.graphs_enabled,
             fp16_inter_enabled: self.fp16_inter_enabled,
             graph_meta_dev,
+            paged_blocks: Vec::new(),
+            paged_block_table_dev: None,
+            paged_slot_desc_dev: None,
             tap_buf: None,
             tap_max_batch: 0,
             eagle_draft: None,

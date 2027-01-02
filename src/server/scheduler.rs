@@ -12,7 +12,10 @@ use crate::error::{AppError, Result};
 use crate::gguf::GgufFile;
 use crate::gpu_config::{DeviceMode, GpuOffload};
 use crate::grammar::{compile_json_object, CompiledGrammar, Grammar, GrammarMatcher, VocabTrie};
-use crate::kv_cache::KvMode;
+use crate::kv_cache::{KvMode, KvType};
+use crate::kv_paged::{
+    compute_block_hashes, hash_kv_block, KvBlockAllocator, SlotBlockTable, KV_BLOCK_SIZE,
+};
 use crate::model::{
     batched_decode_step, batched_decode_step_argmax, BatchScratch, Model, Session, SessionOptions,
 };
@@ -89,6 +92,8 @@ pub struct ModelSummary {
     pub clamped_from_slot_ctx: Option<usize>,
     pub parallel: usize,
     pub detected_template: Template,
+    pub paged_kv: bool,
+    pub kv_blocks_total: usize,
 }
 
 /// Ngữ pháp đính kèm mỗi request (đã biên dịch trước ở HTTP handler để trả 400 sớm).
@@ -144,6 +149,7 @@ pub struct SchedulerConfig {
     pub total_ctx: usize,
     pub prefill_chunk: usize,
     pub max_queue: usize,
+    pub kv_paged: bool,
     pub session_opts: SessionOptions,
 }
 
@@ -301,6 +307,7 @@ enum SlotSpecState {
 
 struct ActiveTask {
     prompt_tokens: Vec<u32>,
+    orig_prompt_len: usize,
     prefill_pos: usize,
     prefilled_new_tokens: usize,
     max_tokens: usize,
@@ -331,9 +338,98 @@ struct Slot<'g, 'm> {
     session: Session<'g, 'm>,
     draft_session: Option<Session<'g, 'm>>,
     cached_tokens: Vec<u32>,
+    block_table: SlotBlockTable,
     phase: SlotPhase,
     last_idle_tick: u64,
     active: Option<ActiveTask>,
+}
+
+struct PreemptedTask {
+    resume_tokens: Vec<u32>,
+    orig_prompt_len: usize,
+    prefilled_new_tokens: usize,
+    max_tokens: usize,
+    generated: Vec<u32>,
+    sampler: Sampler,
+    matcher: Option<GrammarMatcher>,
+    stop_buf: StopStreamBuffer,
+    raw_text: String,
+    cancel_flag: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+    event_tx: mpsc::Sender<StreamEvent>,
+    started_at: Instant,
+    first_tok_recorded: bool,
+    last_tok_at: Option<Instant>,
+}
+
+#[inline]
+fn sync_kv_metrics(alloc: Option<&KvBlockAllocator>, metrics: &ServerMetrics) {
+    if let Some(a) = alloc {
+        metrics
+            .kv_blocks_used
+            .store(a.used_blocks() as u64, Ordering::Relaxed);
+        metrics
+            .kv_blocks_cached_prefix
+            .store(a.cached_prefix_blocks() as u64, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn release_slot_blocks(
+    slot: &mut Slot<'_, '_>,
+    kv_alloc: &mut Option<KvBlockAllocator>,
+    tick: u64,
+) {
+    if let Some(ref mut alloc) = kv_alloc {
+        if !slot.block_table.blocks.is_empty() {
+            alloc.release_blocks(&slot.block_table.blocks, tick);
+            slot.block_table.clear();
+            let _ = slot.session.set_paged_block_table(&[]);
+        }
+    }
+}
+
+#[inline]
+fn task_token_at(task: &ActiveTask, pos: usize) -> Option<u32> {
+    if pos < task.prompt_tokens.len() {
+        task.prompt_tokens.get(pos).copied()
+    } else {
+        task.generated.get(pos - task.prompt_tokens.len()).copied()
+    }
+}
+
+fn seal_completed_blocks(
+    block_table: &mut SlotBlockTable,
+    task: &ActiveTask,
+    kv_len: usize,
+    alloc: &mut KvBlockAllocator,
+) {
+    let full_blocks = (kv_len / KV_BLOCK_SIZE).min(block_table.blocks.len());
+    if block_table.sealed_blocks >= full_blocks {
+        return;
+    }
+    let mut parent = block_table.last_sealed_hash;
+    let mut chunk = [0u32; KV_BLOCK_SIZE];
+    for blk_idx in block_table.sealed_blocks..full_blocks {
+        let base = blk_idx * KV_BLOCK_SIZE;
+        let mut complete = true;
+        for (i, dst) in chunk.iter_mut().enumerate() {
+            if let Some(t) = task_token_at(task, base + i) {
+                *dst = t;
+            } else {
+                complete = false;
+                break;
+            }
+        }
+        if !complete {
+            break;
+        }
+        let h = hash_kv_block(parent, &chunk);
+        alloc.seal_block(block_table.blocks[blk_idx], h);
+        parent = Some(h);
+        block_table.sealed_blocks = blk_idx + 1;
+        block_table.last_sealed_hash = parent;
+    }
 }
 
 fn run_worker(
@@ -405,16 +501,43 @@ fn run_worker(
         None => None,
     };
 
-    let raw_slot_ctx = (cfg.total_ctx / cfg.parallel).max(1);
+    let speculative_mode =
+        draft_model.is_some() || cfg.draft_ngram.is_some() || cfg.eagle3_path.is_some();
+    let want_paged = cfg.kv_paged
+        && !speculative_mode
+        && cfg.session_opts.kv_type != KvType::KvBits
+        && cfg.session_opts.kv_mode == KvMode::Strict;
+    let raw_slot_ctx = if want_paged && cfg.parallel > 1 {
+        cfg.total_ctx
+    } else {
+        (cfg.total_ctx / cfg.parallel).max(1)
+    };
     let (slot_ctx, clamped_from_slot_ctx) = if raw_slot_ctx > target_model.cfg.n_ctx {
         (target_model.cfg.n_ctx, Some(raw_slot_ctx))
     } else {
         (raw_slot_ctx, None)
     };
+    let pool_tokens = cfg.total_ctx.max(KV_BLOCK_SIZE);
 
     let mut slots: Vec<Slot<'_, '_>> = Vec::with_capacity(cfg.parallel);
     for slot_idx in 0..cfg.parallel {
-        let sess_res = if slot_idx == 0 {
+        let sess_res = if want_paged {
+            if slot_idx == 0 {
+                Session::with_paged_pool(
+                    &target_model,
+                    pool_tokens,
+                    slot_ctx,
+                    cfg.session_opts.clone(),
+                )
+            } else {
+                Session::with_shared_paged_slot(
+                    &slots[0].session,
+                    &target_model,
+                    slot_ctx,
+                    cfg.session_opts.clone(),
+                )
+            }
+        } else if slot_idx == 0 {
             Session::with_options(&target_model, slot_ctx, cfg.session_opts.clone())
         } else {
             Session::with_shared_slot(
@@ -451,6 +574,7 @@ fn run_worker(
                 session,
                 draft_session,
                 cached_tokens: Vec::with_capacity(slot_ctx),
+                block_table: SlotBlockTable::new(),
                 phase: SlotPhase::Idle,
                 last_idle_tick: 0,
                 active: None,
@@ -461,6 +585,16 @@ fn run_worker(
             }
         }
     }
+
+    let mut kv_alloc: Option<KvBlockAllocator> = slots[0]
+        .session
+        .paged_pool_blocks()
+        .map(KvBlockAllocator::new);
+    let kv_blocks_total = kv_alloc.as_ref().map_or(0, |a| a.total_blocks());
+    metrics
+        .kv_blocks_total
+        .store(kv_blocks_total as u64, Ordering::Relaxed);
+    sync_kv_metrics(kv_alloc.as_ref(), &metrics);
 
     if slots.len() >= 2 && slots[0].session.is_full_gpu() {
         let mut s_refs: Vec<&mut Session<'_, '_>> =
@@ -534,6 +668,8 @@ fn run_worker(
         clamped_from_slot_ctx,
         parallel: cfg.parallel,
         detected_template: bpe.detected_template(),
+        paged_kv: kv_alloc.is_some(),
+        kv_blocks_total,
     };
     let _ = init_tx.send(Ok(summary));
 
@@ -545,6 +681,7 @@ fn run_worker(
     );
     let mut waiting: std::collections::VecDeque<(GenerationRequest, Instant)> =
         std::collections::VecDeque::new();
+    let mut preempted: VecDeque<PreemptedTask> = VecDeque::new();
     let mut round_out: Vec<u32> = Vec::with_capacity(MAX_DRAFT_TOKENS + 1);
     let mut tick: u64 = 0;
 
@@ -552,7 +689,7 @@ fn run_worker(
         tick = tick.wrapping_add(1);
         let any_busy = slots.iter().any(|s| !matches!(s.phase, SlotPhase::Idle));
 
-        if !any_busy && waiting.is_empty() {
+        if !any_busy && waiting.is_empty() && preempted.is_empty() {
             match cmd_rx.recv() {
                 Ok(WorkerCmd::Submit(req, enq_at)) => {
                     waiting.push_back((*req, enq_at));
@@ -593,15 +730,115 @@ fn run_worker(
                 }
             }
             if release {
+                release_slot_blocks(slot, &mut kv_alloc, tick);
                 slot.phase = SlotPhase::Idle;
                 slot.last_idle_tick = tick;
                 slot.active = None;
             }
         }
 
-        // 2) Nhận request từ hàng đợi vào slot Idle có Prefix dài nhất
+        // 2) Nhận request từ hàng đợi preempted trước, sau đó đến hàng đợi chờ
         let speculative_mode =
             spec_runner.is_some() || prompt_lookup_runner.is_some() || eagle3_runner.is_some();
+        while let Some(pt) = preempted.front() {
+            if pt.cancel_flag.load(Ordering::Relaxed) {
+                let _ = preempted.pop_front();
+                continue;
+            }
+            if pt.deadline.is_some_and(|d| Instant::now() >= d) {
+                if let Some(expired) = preempted.pop_front() {
+                    metrics
+                        .requests_timed_out_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    let _ = expired.event_tx.send(StreamEvent::Timeout);
+                }
+                continue;
+            }
+            let Some(idle_idx) = slots
+                .iter()
+                .position(|s| matches!(s.phase, SlotPhase::Idle))
+            else {
+                break;
+            };
+            let Some(ref mut alloc) = kv_alloc else {
+                break;
+            };
+            let hashes = compute_block_hashes(&pt.resume_tokens);
+            let max_prefix_blocks = pt.resume_tokens.len().saturating_sub(1) / KV_BLOCK_SIZE;
+            let mut matched = alloc.match_prefix(&hashes);
+            if matched.len() > max_prefix_blocks {
+                matched.truncate(max_prefix_blocks);
+            }
+            let total_blocks_needed = pt.resume_tokens.len().div_ceil(KV_BLOCK_SIZE);
+            let new_needed = total_blocks_needed.saturating_sub(matched.len());
+            if total_blocks_needed > alloc.total_blocks() {
+                if let Some(too_big) = preempted.pop_front() {
+                    let _ = too_big.event_tx.send(StreamEvent::Error(format!(
+                        "sequence ({} token / {total_blocks_needed} blocks) vượt dung lượng KV pool ({} blocks)",
+                        too_big.resume_tokens.len(),
+                        alloc.total_blocks()
+                    )));
+                }
+                continue;
+            }
+            if !alloc.can_admit(&matched, new_needed) {
+                break;
+            }
+            let Some(pt) = preempted.pop_front() else {
+                break;
+            };
+            let last_sealed_hash = if !matched.is_empty() {
+                Some(hashes[matched.len() - 1])
+            } else {
+                None
+            };
+            alloc.pin_blocks(&matched);
+            let Some(new_blocks) = alloc.alloc_blocks(new_needed, tick) else {
+                alloc.release_blocks(&matched, tick);
+                preempted.push_front(pt);
+                break;
+            };
+            let keep = matched.len() * KV_BLOCK_SIZE;
+            let slot = &mut slots[idle_idx];
+            slot.block_table.clear();
+            slot.block_table.blocks.extend_from_slice(&matched);
+            slot.block_table.blocks.extend_from_slice(&new_blocks);
+            slot.block_table.sealed_blocks = matched.len();
+            slot.block_table.last_sealed_hash = last_sealed_hash;
+            slot.session.reset();
+            if let Err(e) = slot
+                .session
+                .set_paged_block_table(&slot.block_table.blocks)
+                .and_then(|()| slot.session.set_paged_pos(keep))
+            {
+                release_slot_blocks(slot, &mut kv_alloc, tick);
+                let _ = pt.event_tx.send(StreamEvent::Error(e.to_string()));
+                continue;
+            }
+            slot.phase = SlotPhase::Prefilling;
+            slot.active = Some(ActiveTask {
+                prompt_tokens: pt.resume_tokens,
+                orig_prompt_len: pt.orig_prompt_len,
+                prefill_pos: keep,
+                prefilled_new_tokens: pt.prefilled_new_tokens,
+                max_tokens: pt.max_tokens,
+                generated: pt.generated,
+                sampler: pt.sampler,
+                matcher: pt.matcher,
+                stop_buf: pt.stop_buf,
+                raw_text: pt.raw_text,
+                cancel_flag: pt.cancel_flag,
+                deadline: pt.deadline,
+                event_tx: pt.event_tx,
+                started_at: pt.started_at,
+                first_tok_recorded: pt.first_tok_recorded,
+                last_tok_at: pt.last_tok_at,
+                last_logits: Vec::new(),
+                last_argmax_tok: None,
+                pending_input_tok: None,
+                spec_state: None,
+            });
+        }
         while waiting.front().is_some() {
             if waiting
                 .front()
@@ -627,14 +864,18 @@ fn run_worker(
             if !slots.iter().any(|s| matches!(s.phase, SlotPhase::Idle)) {
                 break;
             }
+            if !preempted.is_empty() {
+                break;
+            }
             let Some((req, enqueued_at)) = waiting.pop_front() else {
                 break;
             };
             pending_queue.fetch_sub(1, Ordering::Relaxed);
-            admit_request(
+            if let Some(deferred) = admit_request(
                 req,
                 enqueued_at,
                 &mut slots,
+                &mut kv_alloc,
                 &bpe,
                 &trie,
                 &mut grammar_cache,
@@ -642,7 +883,12 @@ fn run_worker(
                 slot_ctx,
                 &metrics,
                 speculative_mode,
-            );
+                tick,
+            ) {
+                waiting.push_front(deferred);
+                pending_queue.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
         }
         metrics
             .queue_depth
@@ -677,9 +923,18 @@ fn run_worker(
                             } else {
                                 slot.cached_tokens.extend_from_slice(chunk);
                             }
+                            if let Some(ref mut alloc) = kv_alloc {
+                                seal_completed_blocks(
+                                    &mut slot.block_table,
+                                    task,
+                                    slot.session.pos(),
+                                    alloc,
+                                );
+                            }
                         }
                         Err(e) => {
                             let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
+                            release_slot_blocks(slot, &mut kv_alloc, tick);
                             slot.phase = SlotPhase::Idle;
                             slot.last_idle_tick = tick;
                             slot.active = None;
@@ -942,6 +1197,7 @@ fn run_worker(
                     continue;
                 };
                 if task.cancel_flag.load(Ordering::Relaxed) {
+                    release_slot_blocks(slot, &mut kv_alloc, tick);
                     slot.phase = SlotPhase::Idle;
                     slot.last_idle_tick = tick;
                     continue;
@@ -949,11 +1205,12 @@ fn run_worker(
                 if task.max_tokens == 0 {
                     let _ = task.event_tx.send(StreamEvent::Done {
                         finish_reason: "length",
-                        prompt_tokens: task.prompt_tokens.len(),
+                        prompt_tokens: task.orig_prompt_len,
                         completion_tokens: 0,
                         prefilled_tokens: task.prefilled_new_tokens,
                         raw_text: String::new(),
                     });
+                    release_slot_blocks(slot, &mut kv_alloc, tick);
                     slot.phase = SlotPhase::Idle;
                     slot.last_idle_tick = tick;
                     continue;
@@ -988,6 +1245,7 @@ fn run_worker(
                     Ok(t) => t,
                     Err(e) => {
                         let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
+                        release_slot_blocks(slot, &mut kv_alloc, tick);
                         slot.phase = SlotPhase::Idle;
                         slot.last_idle_tick = tick;
                         continue;
@@ -997,6 +1255,7 @@ fn run_worker(
                 if let Some(gm) = task.matcher.as_mut() {
                     if let Err(e) = gm.advance_token(&bpe, tok) {
                         let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
+                        release_slot_blocks(slot, &mut kv_alloc, tick);
                         slot.phase = SlotPhase::Idle;
                         slot.last_idle_tick = tick;
                         continue;
@@ -1050,11 +1309,12 @@ fn run_worker(
                 if let Some(reason) = finish_reason {
                     let _ = task.event_tx.send(StreamEvent::Done {
                         finish_reason: reason,
-                        prompt_tokens: task.prompt_tokens.len(),
+                        prompt_tokens: task.orig_prompt_len,
                         completion_tokens: task.generated.len(),
                         prefilled_tokens: task.prefilled_new_tokens,
                         raw_text: task.raw_text,
                     });
+                    release_slot_blocks(slot, &mut kv_alloc, tick);
                     slot.phase = SlotPhase::Idle;
                     slot.last_idle_tick = tick;
                     continue;
@@ -1064,6 +1324,108 @@ fn run_worker(
                 slot.active = Some(task);
                 step_indices.push(idx);
                 step_tokens.push(tok);
+            }
+        }
+
+        // 5b) PagedAttention: cấp thêm block khi decode vượt ranh giới 16 token,
+        //     và tự động preempt slot mới nhất nếu pool đầy (không mất/lặp token đã stream).
+        if !step_indices.is_empty() && kv_alloc.is_some() {
+            let mut k_idx = 0usize;
+            while k_idx < step_indices.len() {
+                let s_idx = step_indices[k_idx];
+                let need_blk = {
+                    let slot = &slots[s_idx];
+                    slot.session.pos() / KV_BLOCK_SIZE >= slot.block_table.blocks.len()
+                };
+                if !need_blk {
+                    k_idx += 1;
+                    continue;
+                }
+                let mut got = kv_alloc.as_mut().unwrap().alloc_one(tick);
+                while got.is_none() {
+                    // Tìm victim active mới nhất (khác s_idx) còn giữ block để preempt
+                    let victim = slots
+                        .iter()
+                        .enumerate()
+                        .filter(|(vi, s)| {
+                            *vi != s_idx
+                                && !matches!(s.phase, SlotPhase::Idle)
+                                && !s.block_table.blocks.is_empty()
+                        })
+                        .max_by_key(|(_, s)| {
+                            let is_prefill = u8::from(matches!(s.phase, SlotPhase::Prefilling));
+                            let started =
+                                s.active.as_ref().map_or(Instant::now(), |t| t.started_at);
+                            (is_prefill, started)
+                        })
+                        .map(|(vi, _)| vi);
+                    let Some(v_idx) = victim else {
+                        break;
+                    };
+                    let v_slot = &mut slots[v_idx];
+                    if let Some(mut vt) = v_slot.active.take() {
+                        let mut resume_tokens = vt.prompt_tokens;
+                        resume_tokens.extend_from_slice(&vt.generated);
+                        vt.last_logits.clear();
+                        preempted.push_front(PreemptedTask {
+                            resume_tokens,
+                            orig_prompt_len: vt.orig_prompt_len,
+                            prefilled_new_tokens: vt.prefilled_new_tokens,
+                            max_tokens: vt.max_tokens,
+                            generated: vt.generated,
+                            sampler: vt.sampler,
+                            matcher: vt.matcher,
+                            stop_buf: vt.stop_buf,
+                            raw_text: vt.raw_text,
+                            cancel_flag: vt.cancel_flag,
+                            deadline: vt.deadline,
+                            event_tx: vt.event_tx,
+                            started_at: vt.started_at,
+                            first_tok_recorded: vt.first_tok_recorded,
+                            last_tok_at: vt.last_tok_at,
+                        });
+                    }
+                    release_slot_blocks(v_slot, &mut kv_alloc, tick);
+                    v_slot.phase = SlotPhase::Idle;
+                    v_slot.last_idle_tick = tick;
+                    metrics.kv_preemptions_total.fetch_add(1, Ordering::Relaxed);
+                    if let Some(rem_pos) = step_indices.iter().position(|&x| x == v_idx) {
+                        step_indices.remove(rem_pos);
+                        step_tokens.remove(rem_pos);
+                        if rem_pos < k_idx {
+                            k_idx -= 1;
+                        }
+                    }
+                    got = kv_alloc.as_mut().unwrap().alloc_one(tick);
+                }
+                if let Some(phys) = got {
+                    let slot = &mut slots[s_idx];
+                    slot.block_table.blocks.push(phys);
+                    if let Err(e) = slot.session.set_paged_block_table(&slot.block_table.blocks) {
+                        if let Some(task) = slot.active.take() {
+                            let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
+                        }
+                        release_slot_blocks(slot, &mut kv_alloc, tick);
+                        slot.phase = SlotPhase::Idle;
+                        slot.last_idle_tick = tick;
+                        step_indices.remove(k_idx);
+                        step_tokens.remove(k_idx);
+                        continue;
+                    }
+                    k_idx += 1;
+                } else {
+                    let slot = &mut slots[s_idx];
+                    if let Some(task) = slot.active.take() {
+                        let _ = task.event_tx.send(StreamEvent::Error(
+                            "KV block pool cạn kiệt (không còn slot để preempt)".into(),
+                        ));
+                    }
+                    release_slot_blocks(slot, &mut kv_alloc, tick);
+                    slot.phase = SlotPhase::Idle;
+                    slot.last_idle_tick = tick;
+                    step_indices.remove(k_idx);
+                    step_tokens.remove(k_idx);
+                }
             }
         }
 
@@ -1100,10 +1462,19 @@ fn run_worker(
                             }
                             task.last_argmax_tok = Some(next_tok);
                             task.pending_input_tok = None;
+                            if let Some(ref mut alloc) = kv_alloc {
+                                seal_completed_blocks(
+                                    &mut slot.block_table,
+                                    &task,
+                                    slot.session.pos(),
+                                    alloc,
+                                );
+                            }
                             slot.active = Some(task);
                         }
                         Err(e) => {
                             let _ = task.event_tx.send(StreamEvent::Error(e.to_string()));
+                            release_slot_blocks(slot, &mut kv_alloc, tick);
                             slot.phase = SlotPhase::Idle;
                             slot.last_idle_tick = tick;
                         }
@@ -1140,6 +1511,14 @@ fn run_worker(
                             if let Some(ref mut task) = slot.active {
                                 task.last_argmax_tok = Some(argmax_out[k_i]);
                                 task.pending_input_tok = None;
+                                if let Some(ref mut alloc) = kv_alloc {
+                                    seal_completed_blocks(
+                                        &mut slot.block_table,
+                                        task,
+                                        slot.session.pos(),
+                                        alloc,
+                                    );
+                                }
                             }
                         }
                         handled_argmax = true;
@@ -1155,6 +1534,7 @@ fn run_worker(
                             if let Some(task) = slot.active.take() {
                                 let _ = task.event_tx.send(StreamEvent::Error(msg.clone()));
                             }
+                            release_slot_blocks(slot, &mut kv_alloc, tick);
                             slot.phase = SlotPhase::Idle;
                             slot.last_idle_tick = tick;
                         }
@@ -1196,6 +1576,14 @@ fn run_worker(
                                 task.last_logits.extend_from_slice(slot.session.logits());
                                 task.last_argmax_tok = None;
                                 task.pending_input_tok = None;
+                                if let Some(ref mut alloc) = kv_alloc {
+                                    seal_completed_blocks(
+                                        &mut slot.block_table,
+                                        task,
+                                        slot.session.pos(),
+                                        alloc,
+                                    );
+                                }
                             }
                         }
                     }
@@ -1207,6 +1595,7 @@ fn run_worker(
                             if let Some(task) = slot.active.take() {
                                 let _ = task.event_tx.send(StreamEvent::Error(msg.clone()));
                             }
+                            release_slot_blocks(slot, &mut kv_alloc, tick);
                             slot.phase = SlotPhase::Idle;
                             slot.last_idle_tick = tick;
                         }
@@ -1221,6 +1610,7 @@ fn run_worker(
             .count() as u64;
         metrics.slots_busy.store(busy_now, Ordering::Relaxed);
         metrics.requests_active.store(busy_now, Ordering::Relaxed);
+        sync_kv_metrics(kv_alloc.as_ref(), &metrics);
     }
 }
 
@@ -1327,6 +1717,7 @@ fn admit_request(
     req: GenerationRequest,
     enqueued_at: Instant,
     slots: &mut [Slot<'_, '_>],
+    kv_alloc: &mut Option<KvBlockAllocator>,
     bpe: &Bpe,
     trie: &VocabTrie,
     grammar_cache: &mut GrammarCache,
@@ -1334,12 +1725,10 @@ fn admit_request(
     slot_ctx: usize,
     metrics: &ServerMetrics,
     speculative_mode: bool,
-) {
-    metrics
-        .queue_wait_ms
-        .observe(enqueued_at.elapsed().as_millis() as u64);
+    tick: u64,
+) -> Option<(GenerationRequest, Instant)> {
     let prompt_tokens = match req.prompt_tokens {
-        Some(t) => t,
+        Some(ref t) => t.clone(),
         None => {
             let txt = req.prompt_text.as_deref().unwrap_or("");
             bpe.encode(txt)
@@ -1349,17 +1738,52 @@ fn admit_request(
         let _ = req
             .event_tx
             .send(StreamEvent::Error("prompt không được rỗng".into()));
-        return;
+        return None;
     }
     if prompt_tokens.len() > slot_ctx {
         let _ = req.event_tx.send(StreamEvent::Error(format!(
             "prompt ({} token) vượt quá ngưỡng mỗi slot ({slot_ctx})",
             prompt_tokens.len()
         )));
-        return;
+        return None;
     }
 
-    let matcher = match req.grammar {
+    // PagedAttention admission: kiểm tra prefix chung cross-slot & dung lượng pool trước khi nhận
+    let paged_plan = if let Some(ref alloc) = kv_alloc {
+        let hashes = compute_block_hashes(&prompt_tokens);
+        let max_prefix_blocks = prompt_tokens.len().saturating_sub(1) / KV_BLOCK_SIZE;
+        let mut matched = alloc.match_prefix(&hashes);
+        if matched.len() > max_prefix_blocks {
+            matched.truncate(max_prefix_blocks);
+        }
+        let total_blocks_needed = prompt_tokens.len().div_ceil(KV_BLOCK_SIZE);
+        let new_needed = total_blocks_needed.saturating_sub(matched.len());
+        if total_blocks_needed > alloc.total_blocks() {
+            let _ = req.event_tx.send(StreamEvent::Error(format!(
+                "prompt ({} token / {total_blocks_needed} blocks) vượt dung lượng KV pool ({} blocks)",
+                prompt_tokens.len(),
+                alloc.total_blocks()
+            )));
+            return None;
+        }
+        if !alloc.can_admit(&matched, new_needed) {
+            return Some((req, enqueued_at));
+        }
+        let last_hash = if !matched.is_empty() {
+            Some(hashes[matched.len() - 1])
+        } else {
+            None
+        };
+        Some((matched, new_needed, last_hash))
+    } else {
+        None
+    };
+
+    metrics
+        .queue_wait_ms
+        .observe(enqueued_at.elapsed().as_millis() as u64);
+
+    let matcher = match &req.grammar {
         RequestGrammar::None => None,
         RequestGrammar::JsonObject => {
             match grammar_cache
@@ -1369,49 +1793,47 @@ fn admit_request(
                 Ok(m) => Some(m),
                 Err(e) => {
                     let _ = req.event_tx.send(StreamEvent::Error(e.to_string()));
-                    return;
+                    return None;
                 }
             }
         }
         RequestGrammar::Compiled(g) => {
             match grammar_cache
-                .get_or_compile(g, trie)
+                .get_or_compile(g.clone(), trie)
                 .and_then(|c| GrammarMatcher::from_compiled(c, trie))
             {
                 Ok(m) => Some(m),
                 Err(e) => {
                     let _ = req.event_tx.send(StreamEvent::Error(e.to_string()));
-                    return;
+                    return None;
                 }
             }
         }
-        RequestGrammar::Tools { tools, choice } => {
-            match compile_tool_grammar_spec(&tools, &choice) {
-                Ok(None) => None,
-                Ok(Some((g, trigger))) => {
-                    let res = grammar_cache
-                        .get_or_compile(g, trie)
-                        .and_then(|c| match trigger {
-                            Some(bytes) => GrammarMatcher::from_compiled_triggered(c, bytes, trie),
-                            None => GrammarMatcher::from_compiled(c, trie),
-                        });
-                    match res {
-                        Ok(m) => Some(m),
-                        Err(e) => {
-                            let _ = req.event_tx.send(StreamEvent::Error(e.to_string()));
-                            return;
-                        }
+        RequestGrammar::Tools { tools, choice } => match compile_tool_grammar_spec(tools, choice) {
+            Ok(None) => None,
+            Ok(Some((g, trigger))) => {
+                let res = grammar_cache
+                    .get_or_compile(g, trie)
+                    .and_then(|c| match trigger {
+                        Some(bytes) => GrammarMatcher::from_compiled_triggered(c, bytes, trie),
+                        None => GrammarMatcher::from_compiled(c, trie),
+                    });
+                match res {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        let _ = req.event_tx.send(StreamEvent::Error(e.to_string()));
+                        return None;
                     }
                 }
-                Err(e) => {
-                    let _ = req.event_tx.send(StreamEvent::Error(e.to_string()));
-                    return;
-                }
             }
-        }
+            Err(e) => {
+                let _ = req.event_tx.send(StreamEvent::Error(e.to_string()));
+                return None;
+            }
+        },
     };
 
-    // Tìm slot Idle có common_prefix_len lớn nhất (Prefix Caching)
+    // Tìm slot Idle (khi không paged: ưu tiên slot có common_prefix_len lớn nhất)
     let mut best_slot = 0usize;
     let mut best_prefix = 0usize;
     let mut best_tick = u64::MAX;
@@ -1421,7 +1843,7 @@ fn admit_request(
         if !matches!(s.phase, SlotPhase::Idle) {
             continue;
         }
-        let p = if s.session.shift_count() > 0 || speculative_mode {
+        let p = if paged_plan.is_some() || s.session.shift_count() > 0 || speculative_mode {
             0
         } else {
             common_prefix_len(&s.cached_tokens, &prompt_tokens)
@@ -1434,11 +1856,45 @@ fn admit_request(
         }
     }
     if !found {
-        return;
+        return Some((req, enqueued_at));
     }
 
     let slot = &mut slots[best_slot];
-    let (keep, initial_phase) = if speculative_mode {
+    let (keep, initial_phase) = if let Some((matched, new_needed, last_hash)) = paged_plan {
+        let alloc = kv_alloc.as_mut().expect("kv_alloc checked");
+        alloc.pin_blocks(&matched);
+        let Some(new_blocks) = alloc.alloc_blocks(new_needed, tick) else {
+            alloc.release_blocks(&matched, tick);
+            return Some((req, enqueued_at));
+        };
+        let keep = matched.len() * KV_BLOCK_SIZE;
+        slot.block_table.clear();
+        slot.block_table.blocks.extend_from_slice(&matched);
+        slot.block_table.blocks.extend_from_slice(&new_blocks);
+        slot.block_table.sealed_blocks = matched.len();
+        slot.block_table.last_sealed_hash = last_hash;
+        slot.session.reset();
+        if let Err(e) = slot
+            .session
+            .set_paged_block_table(&slot.block_table.blocks)
+            .and_then(|()| slot.session.set_paged_pos(keep))
+        {
+            release_slot_blocks(slot, kv_alloc, tick);
+            let _ = req.event_tx.send(StreamEvent::Error(e.to_string()));
+            return None;
+        }
+        slot.cached_tokens.clear();
+        slot.cached_tokens.extend_from_slice(&prompt_tokens[..keep]);
+        if keep > 0 {
+            metrics
+                .prefix_cache_hits_total
+                .fetch_add(1, Ordering::Relaxed);
+            metrics
+                .prefix_cached_tokens_total
+                .fetch_add(keep as u64, Ordering::Relaxed);
+        }
+        (keep, SlotPhase::Prefilling)
+    } else if speculative_mode {
         slot.session.reset();
         slot.cached_tokens.clear();
         (0, SlotPhase::Decoding)
@@ -1453,7 +1909,7 @@ fn admit_request(
 
         if let Err(e) = slot.session.truncate(keep) {
             let _ = req.event_tx.send(StreamEvent::Error(e.to_string()));
-            return;
+            return None;
         }
         slot.cached_tokens.truncate(keep);
         if keep > 0 {
@@ -1467,9 +1923,11 @@ fn admit_request(
         (keep, SlotPhase::Prefilling)
     };
 
+    let orig_prompt_len = prompt_tokens.len();
     slot.phase = initial_phase;
     slot.active = Some(ActiveTask {
         prompt_tokens,
+        orig_prompt_len,
         prefill_pos: keep,
         prefilled_new_tokens: 0,
         max_tokens: req.max_tokens,
@@ -1489,4 +1947,5 @@ fn admit_request(
         pending_input_tok: None,
         spec_state: None,
     });
+    None
 }

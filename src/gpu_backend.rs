@@ -1175,6 +1175,131 @@ impl BackendSession {
         false
     }
 
+    pub fn init_paged_cuda(
+        model: &Model<'_>,
+        pool_tokens: usize,
+        max_slot_ctx: usize,
+        opts: &SessionOptions,
+    ) -> Result<Option<Self>> {
+        #[cfg(feature = "gpu-cuda")]
+        {
+            let upload_output = matches!(opts.gpu_offload, crate::gpu_config::GpuOffload::All);
+            let max_batch = opts.gpu_prefill_chunk.max(1);
+            let n_layers = model.cfg.n_layers;
+            let n_gpu_layers = match opts.gpu_offload {
+                crate::gpu_config::GpuOffload::Prefill | crate::gpu_config::GpuOffload::All => {
+                    n_layers
+                }
+                crate::gpu_config::GpuOffload::Layers(k) => {
+                    if k > n_layers {
+                        return Err(AppError::InvalidInput(format!(
+                            "--gpu-offload layers:{k} vượt quá số lớp của model ({n_layers})"
+                        )));
+                    }
+                    k
+                }
+            };
+            let try_cuda = matches!(opts.gpu_backend, GpuBackend::Auto | GpuBackend::Cuda);
+            if try_cuda
+                && opts.kv_type != KvType::KvBits
+                && opts.kv_mode == crate::kv_cache::KvMode::Strict
+            {
+                match crate::gpu_cuda::CudaSession::from_model_paged(
+                    model,
+                    n_gpu_layers,
+                    upload_output,
+                    pool_tokens,
+                    max_slot_ctx,
+                    opts.kv_type,
+                    opts.kv_mode,
+                    max_batch,
+                    opts.rope_layout,
+                    opts.gpu_adapter.as_deref(),
+                ) {
+                    Ok(sess) => return Ok(Some(Self::Cuda(Box::new(sess)))),
+                    Err(e) => {
+                        if opts.gpu_backend == GpuBackend::Cuda {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = (model, pool_tokens, max_slot_ctx, opts);
+        Ok(None)
+    }
+
+    pub fn is_paged_kv(&self) -> bool {
+        match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.is_paged(),
+            #[cfg(feature = "gpu-vulkan")]
+            Self::Vulkan(_) => false,
+            #[cfg(feature = "gpu-wgpu")]
+            Self::Wgpu(_) => false,
+        }
+    }
+
+    pub fn paged_pool_blocks(&self) -> Option<usize> {
+        match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.paged_pool_blocks(),
+            #[cfg(feature = "gpu-vulkan")]
+            Self::Vulkan(_) => None,
+            #[cfg(feature = "gpu-wgpu")]
+            Self::Wgpu(_) => None,
+        }
+    }
+
+    pub fn kv_bytes_used(&self) -> u64 {
+        match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.kv_bytes_used(),
+            #[cfg(feature = "gpu-vulkan")]
+            Self::Vulkan(_) => 0,
+            #[cfg(feature = "gpu-wgpu")]
+            Self::Wgpu(_) => 0,
+        }
+    }
+
+    pub fn set_paged_block_table(&mut self, blocks: &[u32]) -> Result<()> {
+        match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) => s.set_paged_block_table(blocks),
+            #[cfg(feature = "gpu-vulkan")]
+            Self::Vulkan(_) => {
+                let _ = blocks;
+                Err(AppError::Gpu("vulkan chưa hỗ trợ paged KV".into()))
+            }
+            #[cfg(feature = "gpu-wgpu")]
+            Self::Wgpu(_) => {
+                let _ = blocks;
+                Err(AppError::Gpu("wgpu chưa hỗ trợ paged KV".into()))
+            }
+        }
+    }
+
+    pub fn clone_paged_slot(&self, max_slot_ctx: usize) -> Result<Option<Self>> {
+        match self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(s) if s.is_paged() => Ok(Some(Self::Cuda(Box::new(
+                s.clone_paged_slot(max_slot_ctx)?,
+            )))),
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(_) => Ok(None),
+            #[cfg(feature = "gpu-vulkan")]
+            Self::Vulkan(_) => {
+                let _ = max_slot_ctx;
+                Ok(None)
+            }
+            #[cfg(feature = "gpu-wgpu")]
+            Self::Wgpu(_) => {
+                let _ = max_slot_ctx;
+                Ok(None)
+            }
+        }
+    }
+
     /// Creates a shared-weight concurrent slot when supported by the backend (`CUDA`).
     /// Returns `Ok(None)` for backends that do not yet support shared-weight cloning.
     pub fn clone_slot(&self, max_ctx: usize, opts: &SessionOptions) -> Result<Option<Self>> {

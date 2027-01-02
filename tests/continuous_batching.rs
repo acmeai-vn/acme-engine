@@ -118,6 +118,7 @@ fn scheduler_runs_4_concurrent_slots_reuses_prefix_and_handles_cancel() {
         total_ctx: 256,
         prefill_chunk: 8,
         max_queue: 16,
+        kv_paged: false,
         session_opts: SessionOptions {
             device: DeviceMode::Cpu,
             ..Default::default()
@@ -266,6 +267,7 @@ fn continuous_batching_throughput_on_parta_78m_if_present() {
         total_ctx: 512,
         prefill_chunk: 128,
         max_queue: 16,
+        kv_paged: true,
         session_opts: opts.clone(),
     })
     .unwrap();
@@ -313,6 +315,7 @@ fn continuous_batching_throughput_on_parta_78m_if_present() {
         total_ctx: 2048,
         prefill_chunk: 128,
         max_queue: 32,
+        kv_paged: true,
         session_opts: opts,
     })
     .unwrap();

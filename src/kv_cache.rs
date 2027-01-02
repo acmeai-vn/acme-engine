@@ -922,6 +922,80 @@ impl KvCache {
         Ok(())
     }
 
+    /// Ghi trực tiếp 1 vector k/v tại vị trí vật lý `phys_pos` mà không sửa `layer_lens` (dành cho PagedAttention).
+    pub(crate) fn write_kv_raw(
+        &mut self,
+        layer: usize,
+        phys_pos: usize,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<()> {
+        if layer >= self.n_layers {
+            return Err(AppError::InvalidInput(format!(
+                "kv: layer {layer} vượt quá {}",
+                self.n_layers
+            )));
+        }
+        if phys_pos >= self.n_ctx {
+            return Err(AppError::ContextOverflow {
+                pos: phys_pos,
+                ctx: self.n_ctx,
+            });
+        }
+        if k.len() != self.kv_width || v.len() != self.kv_width {
+            return Err(AppError::ShapeMismatch {
+                tensor: format!("kv.layer.{layer}.paged"),
+                expected: vec![self.kv_width],
+                got: vec![k.len()],
+            });
+        }
+        let elem_base = (layer * self.n_ctx + phys_pos) * self.kv_width;
+        let scales_per_tok = self.n_kv_heads * self.q8_groups_per_head;
+        let gs = self.q8_group_size;
+        match &mut self.storage {
+            KvStorage::F32 { k: k_buf, v: v_buf } => {
+                k_buf[elem_base..elem_base + self.kv_width].copy_from_slice(k);
+                v_buf[elem_base..elem_base + self.kv_width].copy_from_slice(v);
+            }
+            KvStorage::F16 { k: k_buf, v: v_buf } => {
+                let b0 = elem_base * 2;
+                let b1 = (elem_base + self.kv_width) * 2;
+                for (chunk, &val) in k_buf[b0..b1].chunks_exact_mut(2).zip(k) {
+                    chunk.copy_from_slice(&half::f16::from_f32(val).to_bits().to_le_bytes());
+                }
+                for (chunk, &val) in v_buf[b0..b1].chunks_exact_mut(2).zip(v) {
+                    chunk.copy_from_slice(&half::f16::from_f32(val).to_bits().to_le_bytes());
+                }
+            }
+            KvStorage::Q8 { k_q, k_s, v_q, v_s } => {
+                let scale_base = (layer * self.n_ctx + phys_pos) * scales_per_tok;
+                encode_groups_q8(
+                    k,
+                    gs,
+                    &mut k_q[elem_base..elem_base + self.kv_width],
+                    &mut k_s[scale_base..scale_base + scales_per_tok],
+                );
+                encode_groups_q8(
+                    v,
+                    gs,
+                    &mut v_q[elem_base..elem_base + self.kv_width],
+                    &mut v_s[scale_base..scale_base + scales_per_tok],
+                );
+            }
+            KvStorage::KvBits { .. } => {
+                return Err(AppError::Unsupported(
+                    "KvType::KvBits chưa hỗ trợ paged KV pool".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// View zero-copy toàn bộ pool `0..self.n_ctx` cho `layer` (dành cho PagedAttention).
+    pub(crate) fn full_layer_view(&self, layer: usize) -> Result<KvLayerView<'_>> {
+        self.layer_view(layer, self.n_ctx)
+    }
+
     /// Trả về view zero-copy tới dữ liệu K/V của `layer` trong khoảng `0..upto`.
     pub fn layer_view(&self, layer: usize, upto: usize) -> Result<KvLayerView<'_>> {
         let (start, end) = self.layer_span(layer, upto)?;
@@ -1206,6 +1280,91 @@ impl std::fmt::Debug for KvCache {
             .field("kv_mode", &self.kv_mode)
             .field("bytes", &self.bytes())
             .finish()
+    }
+}
+
+/// Shared thread-safe CPU physical KV pool for PagedAttention (`[n_layers, num_blocks, 16, kv_width]`).
+#[derive(Clone)]
+pub struct CpuPagedKvPool {
+    inner: std::sync::Arc<std::sync::RwLock<KvCache>>,
+    num_blocks: usize,
+    capacity_tokens: usize,
+    kv_type: KvType,
+    bytes: usize,
+}
+
+impl std::fmt::Debug for CpuPagedKvPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CpuPagedKvPool")
+            .field("num_blocks", &self.num_blocks)
+            .field("capacity_tokens", &self.capacity_tokens)
+            .field("kv_type", &self.kv_type)
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl CpuPagedKvPool {
+    pub fn new(
+        cfg: &ModelConfig,
+        num_blocks: usize,
+        kv_type: KvType,
+        large_pages: bool,
+    ) -> Result<Self> {
+        if num_blocks == 0 {
+            return Err(AppError::InvalidInput(
+                "CpuPagedKvPool yêu cầu num_blocks > 0".into(),
+            ));
+        }
+        if kv_type == KvType::KvBits {
+            return Err(AppError::Unsupported(
+                "KvType::KvBits chưa hỗ trợ PagedAttention pool".into(),
+            ));
+        }
+        let capacity_tokens = num_blocks
+            .checked_mul(crate::kv_paged::KV_BLOCK_SIZE)
+            .ok_or_else(|| AppError::InvalidInput("CpuPagedKvPool capacity tràn số".into()))?;
+        let cache =
+            KvCache::with_options(cfg, capacity_tokens, kv_type, KvMode::Strict, large_pages)?;
+        let bytes = cache.bytes();
+        Ok(Self {
+            inner: std::sync::Arc::new(std::sync::RwLock::new(cache)),
+            num_blocks,
+            capacity_tokens,
+            kv_type,
+            bytes,
+        })
+    }
+
+    pub fn num_blocks(&self) -> usize {
+        self.num_blocks
+    }
+
+    pub fn capacity_tokens(&self) -> usize {
+        self.capacity_tokens
+    }
+
+    pub fn kv_type(&self) -> KvType {
+        self.kv_type
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn append_at_physical(
+        &self,
+        layer: usize,
+        phys_pos: usize,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<()> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.write_kv_raw(layer, phys_pos, k, v)
+    }
+
+    pub fn read_guard(&self) -> std::sync::RwLockReadGuard<'_, KvCache> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
     }
 }
 

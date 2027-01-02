@@ -477,4 +477,152 @@ impl CudaKvCache {
         stream.sync()?;
         Ok(())
     }
+
+    /// Tiny 64-byte placeholder used when a `CudaSession` draws K/V from a shared `CudaKvPool`.
+    pub fn placeholder(
+        ctx: Arc<CudaContext>,
+        stream: &CudaStream,
+        cfg: &ModelConfig,
+        n_layers: usize,
+        max_slot_ctx: usize,
+        kv_type: KvType,
+        kv_mode: KvMode,
+    ) -> Result<Self> {
+        let q8_groups_per_head = if kv_type == KvType::Q8 {
+            kv_q8_groups_per_head(cfg.head_dim)
+        } else {
+            1
+        };
+        let q8_group_size = if kv_type == KvType::Q8 {
+            kv_q8_group_size(cfg.head_dim)
+        } else {
+            cfg.head_dim
+        };
+        Ok(Self {
+            k_buf: CudaBuffer::zeroed(Arc::clone(&ctx), stream, 16)?,
+            v_buf: CudaBuffer::zeroed(Arc::clone(&ctx), stream, 16)?,
+            k_scales: CudaBuffer::zeroed(Arc::clone(&ctx), stream, 16)?,
+            v_scales: CudaBuffer::zeroed(ctx, stream, 16)?,
+            n_layers,
+            n_ctx: max_slot_ctx,
+            n_kv_heads: cfg.n_kv_heads,
+            head_dim: cfg.head_dim,
+            kv_width: cfg.kv_width(),
+            q8_groups_per_head,
+            q8_group_size,
+            kvbits_rank: 0,
+            kv_type,
+            kv_mode,
+            kv_len: 0,
+            total_bytes: 0,
+        })
+    }
+}
+
+/// Shared physical KV block pool on CUDA VRAM (`[n_layers, num_blocks, 16, kv_width]`)
+/// supporting PagedAttention (`F32` / `F16` / `Q8`) across all cloned slots.
+pub struct CudaKvPool {
+    pub k_buf: CudaBuffer,
+    pub v_buf: CudaBuffer,
+    pub k_scales: CudaBuffer,
+    pub v_scales: CudaBuffer,
+    pub n_layers: usize,
+    pub num_blocks: usize,
+    pub pool_tokens: usize,
+    pub max_blocks_per_slot: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub kv_width: usize,
+    pub q8_groups_per_head: usize,
+    pub q8_group_size: usize,
+    pub kv_type: KvType,
+    pub total_bytes: u64,
+}
+
+impl CudaKvPool {
+    pub fn new(
+        ctx: Arc<CudaContext>,
+        stream: &CudaStream,
+        cfg: &ModelConfig,
+        n_layers: usize,
+        total_tokens: usize,
+        max_slot_ctx: usize,
+        kv_type: KvType,
+    ) -> Result<Self> {
+        if kv_type == KvType::KvBits {
+            return Err(AppError::InvalidInput(
+                "CudaKvPool hiện hỗ trợ kv_type F32/F16/Q8 (không hỗ trợ KvBits)".into(),
+            ));
+        }
+        let _ = kv_type_code(kv_type)?;
+        if n_layers == 0 || total_tokens == 0 {
+            return Err(AppError::InvalidInput(
+                "CudaKvPool yêu cầu n_layers > 0 và total_tokens > 0".into(),
+            ));
+        }
+        if cfg.head_dim > 256 {
+            return Err(AppError::Gpu(format!(
+                "Flash-Attention CUDA paged hiện hỗ trợ head_dim <= 256 (nhận {})",
+                cfg.head_dim
+            )));
+        }
+        let bs = crate::kv_paged::KV_BLOCK_SIZE;
+        let num_blocks = total_tokens.div_ceil(bs).max(1);
+        let pool_tokens = num_blocks * bs;
+        let max_blocks_per_slot = max_slot_ctx.div_ceil(bs).max(num_blocks).max(1);
+        let kv_width = cfg.kv_width();
+        let elem_bytes = match kv_type {
+            KvType::F32 => 4,
+            KvType::F16 => 2,
+            KvType::Q8 => 1,
+            KvType::KvBits => unreachable!(),
+        };
+        let q8_groups_per_head = if kv_type == KvType::Q8 {
+            kv_q8_groups_per_head(cfg.head_dim)
+        } else {
+            1
+        };
+        let q8_group_size = if kv_type == KvType::Q8 {
+            kv_q8_group_size(cfg.head_dim)
+        } else {
+            cfg.head_dim
+        };
+        let buf_bytes = n_layers
+            .checked_mul(pool_tokens)
+            .and_then(|x| x.checked_mul(kv_width))
+            .and_then(|x| x.checked_mul(elem_bytes))
+            .ok_or_else(|| AppError::bad_gguf("tràn kích thước CudaKvPool"))?;
+        let scale_bytes = if kv_type == KvType::Q8 {
+            n_layers
+                .checked_mul(pool_tokens)
+                .and_then(|x| x.checked_mul(cfg.n_kv_heads))
+                .and_then(|x| x.checked_mul(q8_groups_per_head))
+                .and_then(|x| x.checked_mul(4))
+                .ok_or_else(|| AppError::bad_gguf("tràn kích thước scales CudaKvPool"))?
+        } else {
+            16
+        };
+        let k_buf = CudaBuffer::zeroed(Arc::clone(&ctx), stream, buf_bytes)?;
+        let v_buf = CudaBuffer::zeroed(Arc::clone(&ctx), stream, buf_bytes)?;
+        let k_scales = CudaBuffer::zeroed(Arc::clone(&ctx), stream, scale_bytes)?;
+        let v_scales = CudaBuffer::zeroed(ctx, stream, scale_bytes)?;
+        let total_bytes = (buf_bytes * 2 + scale_bytes * 2) as u64;
+        Ok(Self {
+            k_buf,
+            v_buf,
+            k_scales,
+            v_scales,
+            n_layers,
+            num_blocks,
+            pool_tokens,
+            max_blocks_per_slot,
+            n_kv_heads: cfg.n_kv_heads,
+            head_dim: cfg.head_dim,
+            kv_width,
+            q8_groups_per_head,
+            q8_group_size,
+            kv_type,
+            total_bytes,
+        })
+    }
 }

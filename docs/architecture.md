@@ -10,7 +10,7 @@
 | License | **`AGPL-3.0-only`** ([`LICENSE`](../LICENSE)) |
 | Minimum Toolchain | Rust **`1.89+`** ([`rust-toolchain.toml`](../rust-toolchain.toml), Edition 2021) |
 | Dependencies (default, CUDA & Vulkan) | **0 proc-macro crates** (`memmap2`, `half`; **`gpu-cuda = []` 0 extra crates**; dynamically loaded `ash` for `gpu-vulkan`) |
-| Goal | Self-contained, lightweight GGUF LLM inference engine on CPU (`AVX-512 VNNI`), **Native CUDA `sm_75+`** (`6` `.cu` / `67` kernels), **Native Vulkan 1.3** (`56` SPIR-V), and **`wgpu`** fallback (`35` WGSL) |
+| Goal | Self-contained, lightweight GGUF LLM inference engine on CPU (`AVX-512 VNNI`), **Native CUDA `sm_75+`** (`6` `.cu` / `71` kernels, PagedAttention), **Native Vulkan 1.3** (`56` SPIR-V), and **`wgpu`** fallback (`35` WGSL) |
 | Related Docs | [Technical Manual](manual.md) · [Changelog](changelog.md) · [Coding Standards](../CODING_STANDARDS.md) · [README](../README.md) |
 | Version Specs (archive, VI) | [`B-v0`](specs/B-v0-spec.md) · [`B-v1`](specs/B-v1-spec.md) · [`B-v2`](specs/B-v2-spec.md) · [`B-v3`](specs/B-v3-spec.md) · [`B-v4`](specs/B-v4-spec.md) · [`B-v5`](specs/B-v5-spec.md) · [`B-v6`](specs/B-v6-spec.md) · [`B-v7`](specs/B-v7-spec.md) · [`B-ilp-quant`](specs/B-ilp-quant-spec.md) |
 
@@ -115,7 +115,8 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 | **`v0.12.6`** | **Non-blocking per-round speculative streaming (`start_session` + `step_round` for `--draft-model`/`--draft-ngram`/`--eagle3`, early cancel & multi-slot interleaving) + Vulkan `STORE_TILE` & `ThreadPool` panic propagation** | CPU/CI verified (`tests/server_hardening.rs` 10/10) | Verified |
 | **`v0.13.0`** | **HTTP/1.1 Keep-Alive + per-request inference timeout (`504`) + structured NDJSON logs (`--log-json`) + `keepalive`/`timed_out` metrics + [`tools/soak_serve.py`](../tools/soak_serve.py)** | CPU/local verified (`tests/server_hardening.rs` 13/13) | Verified |
 | **`v0.14.0`** | **SentencePiece BPE (`llama`/`spm`) & Unigram Viterbi (`t5`/`unigram`) (`<0xHH>` fallback, XGrammar `VocabTrie`) + pure NDJSON `slot_ctx_clamped` warning** | `d9861df` | Verified |
-| **`v0.15.0`** | **`llama2` / `mistral` / `gemma` chat templates + `--template auto` GGUF auto-detection + modular `src/gpu_cuda/session/` (6 modules) & `src/cli/` (6 modules)** | Colab T4 verified (**`8/8` parity**, 60s soak **`0%` err / `+0.11%` RSS**, **`Mistral-7B` `1,409.0 / 40.9 tok/s`**) | **Current** |
+| **`v0.15.0`** | **`llama2` / `mistral` / `gemma` chat templates + `--template auto` GGUF auto-detection + modular `src/gpu_cuda/session/` (6 modules) & `src/cli/` (6 modules)** | Colab T4 verified (**`8/8` parity**, 60s soak **`0%` err / `+0.11%` RSS**, **`Mistral-7B` `1,409.0 / 40.9 tok/s`**) | Done |
+| **`v0.16.0`** | **PagedAttention (`KV_BLOCK_SIZE = 16`)**: shared `CpuPagedKvPool` / `CudaKvPool`, 4 new CUDA paged kernels (**`71/71`**), 128-bit chained prefix hashing, cross-slot sharing, LRU eviction, invisible preemption, `--kv-paged` / `--no-kv-paged` (default on), 4 `acme_kv_*` Prometheus metrics | CPU/server verified (`tests/paged_kv.rs` **`4/4`** PASS incl. tight 4-block preemption recovery & bit-exact parity); CUDA T4 parity pending | **Current** |
 
 ---
 

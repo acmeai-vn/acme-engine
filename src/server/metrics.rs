@@ -79,6 +79,10 @@ pub struct ServerMetrics {
     pub queue_wait_ms: AtomicHistogram<10>,
     pub prefix_cache_hits_total: AtomicU64,
     pub prefix_cached_tokens_total: AtomicU64,
+    pub kv_blocks_total: AtomicU64,
+    pub kv_blocks_used: AtomicU64,
+    pub kv_blocks_cached_prefix: AtomicU64,
+    pub kv_preemptions_total: AtomicU64,
     pub speculative_drafted_total: AtomicU64,
     pub speculative_accepted_total: AtomicU64,
 }
@@ -104,6 +108,10 @@ impl Default for ServerMetrics {
             queue_wait_ms: AtomicHistogram::new(&QUEUE_WAIT_MS_BOUNDS),
             prefix_cache_hits_total: AtomicU64::new(0),
             prefix_cached_tokens_total: AtomicU64::new(0),
+            kv_blocks_total: AtomicU64::new(0),
+            kv_blocks_used: AtomicU64::new(0),
+            kv_blocks_cached_prefix: AtomicU64::new(0),
+            kv_preemptions_total: AtomicU64::new(0),
             speculative_drafted_total: AtomicU64::new(0),
             speculative_accepted_total: AtomicU64::new(0),
         }
@@ -187,6 +195,22 @@ impl ServerMetrics {
             s,
             "acme_prefix_cached_tokens_total {}",
             g(&self.prefix_cached_tokens_total)
+        );
+        let _ = writeln!(s, "# TYPE acme_kv_blocks_total gauge");
+        let _ = writeln!(s, "acme_kv_blocks_total {}", g(&self.kv_blocks_total));
+        let _ = writeln!(s, "# TYPE acme_kv_blocks_used gauge");
+        let _ = writeln!(s, "acme_kv_blocks_used {}", g(&self.kv_blocks_used));
+        let _ = writeln!(s, "# TYPE acme_kv_blocks_cached_prefix gauge");
+        let _ = writeln!(
+            s,
+            "acme_kv_blocks_cached_prefix {}",
+            g(&self.kv_blocks_cached_prefix)
+        );
+        let _ = writeln!(s, "# TYPE acme_kv_preemptions_total counter");
+        let _ = writeln!(
+            s,
+            "acme_kv_preemptions_total {}",
+            g(&self.kv_preemptions_total)
         );
         let _ = writeln!(s, "# TYPE acme_speculative_drafted_total counter");
         let _ = writeln!(

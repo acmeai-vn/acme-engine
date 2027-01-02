@@ -489,6 +489,7 @@ fn speculative_ngram_streams_incrementally_and_honors_cancel() {
         total_ctx: 1024,
         prefill_chunk: 32,
         max_queue: 8,
+        kv_paged: true,
         session_opts: SessionOptions {
             device: DeviceMode::Cpu,
             threads: Some(1),
@@ -592,6 +593,7 @@ fn speculative_ngram_interleaves_concurrent_slots_without_blocking() {
         total_ctx: 1024,
         prefill_chunk: 32,
         max_queue: 8,
+        kv_paged: true,
         session_opts: SessionOptions {
             device: DeviceMode::Cpu,
             threads: Some(1),

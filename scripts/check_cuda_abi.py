@@ -95,7 +95,9 @@ if unused_in_rs:
 # 5. ABI param count checks
 expected_abi = {
     "acme_qk_norm_rope_kv_append": 26,
+    "acme_qk_norm_rope_kv_append_paged": 27,
     "acme_qk_norm_rope_kv_append_batched": 18,
+    "acme_qk_norm_rope_kv_append_paged_batched": 23,
     "acme_qk_norm_rope_kv_append_packed": 23,
     "acme_qk_norm_rope_kv_append_packed_f16": 24,
     "acme_rmsnorm_f16": 6,
@@ -111,8 +113,10 @@ expected_abi = {
     "acme_kv_shift_rope": 17,
     "acme_flash_attn_prefill": 16,
     "acme_flash_attn_prefill_f16": 17,
+    "acme_flash_attn_prefill_paged": 17,
     "acme_flash_attn_decode_splitk_part": 19,
     "acme_flash_attn_decode_splitk_part_batched": 12,
+    "acme_flash_attn_decode_splitk_part_paged_batched": 17,
     "acme_flash_attn_decode_splitk_reduce": 8,
     "acme_flash_attn_decode_splitk_reduce_batched": 9,
     "acme_dequant_f16_q4_k": 5,
@@ -148,16 +152,20 @@ rust_abi_checks = [
     ("session.rs:qk_norm_rope_kv_append_packed", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_qk_norm_rope_kv_append_packed"', 23),
     ("session.rs:qk_norm_rope_kv_append_packed_f16", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_qk_norm_rope_kv_append_packed_f16"', 24),
     ("session.rs:qk_norm_rope_kv_append", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_qk_norm_rope_kv_append"', 26),
+    ("session.rs:qk_norm_rope_kv_append_paged", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_qk_norm_rope_kv_append_paged"', 27),
     ("session.rs:qk_norm_rope_kv_append_batched", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_qk_norm_rope_kv_append_batched"', 18),
+    ("session.rs:qk_norm_rope_kv_append_paged_batched", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_qk_norm_rope_kv_append_paged_batched"', 23),
     ("eagle.rs:qk_norm_rope_kv_append", eag, r'let mut inv_freq_p = 0u64;\s*let mut params:\s*\[\*mut c_void;\s*(\d+)\]', 26),
     ("session.rs:matvec_q4_k_multi", sess, r'fn launch_matvec_q4_k_multi.*?params:\s*\[\*mut c_void;\s*(\d+)\]', 12),
     ("session.rs:mmq_small_q4_k_multi", sess, r'fn launch_mmq_small_q4_k_multi.*?params:\s*\[\*mut c_void;\s*(\d+)\]', 13),
     ("session.rs:splitk_part", sess, r'let mut p1:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_flash_attn_decode_splitk_part"', 19),
     ("session.rs:splitk_part_batched", sess, r'let mut p1:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_flash_attn_decode_splitk_part_batched"', 12),
+    ("session.rs:splitk_part_paged_batched", sess, r'let mut p1:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_flash_attn_decode_splitk_part_paged_batched"', 17),
     ("session.rs:splitk_reduce", sess, r'let mut p2:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_flash_attn_decode_splitk_reduce"', 8),
     ("session.rs:splitk_reduce_batched", sess, r'let mut p2:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_flash_attn_decode_splitk_reduce_batched"', 9),
     ("session.rs:flash_attn_prefill", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_flash_attn_prefill"', 16),
     ("session.rs:flash_attn_prefill_f16", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_flash_attn_prefill_f16"', 17),
+    ("session.rs:flash_attn_prefill_paged", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_flash_attn_prefill_paged"', 17),
 ]
 for label, src, pat, exp in rust_abi_checks:
     m = re.search(pat, src, re.S)
@@ -235,7 +243,7 @@ ok = (
     and not dup_kernels
     and not missing_in_cu
     and not unused_in_rs
-    and len(loaded_set) == 67
+    and len(loaded_set) == 71
     and not abi_fails
     and not q6k_align_bad
     and not legacy_hits

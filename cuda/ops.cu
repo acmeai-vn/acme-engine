@@ -370,7 +370,8 @@ __device__ __forceinline__ void qk_norm_rope_kv_append_impl(
     float* k_scales,
     float* v_scales,
     uint32_t t,
-    uint32_t pos,
+    uint32_t rope_pos,
+    uint32_t kv_pos,
     uint32_t layer,
     uint32_t n_ctx,
     uint32_t n_heads,
@@ -417,7 +418,7 @@ __device__ __forceinline__ void qk_norm_rope_kv_append_impl(
                 __syncwarp();
             }
             for (uint32_t p_i = lane; p_i < half_rope; p_i += 32u) {
-                apply_rope_pair(sh, rope_dim, pos, rope_theta, interleaved, p_i, rope_inv_freq);
+                apply_rope_pair(sh, rope_dim, rope_pos, rope_theta, interleaved, p_i, rope_inv_freq);
             }
             __syncwarp();
             if (head_dim == 128u) {
@@ -442,7 +443,7 @@ __device__ __forceinline__ void qk_norm_rope_kv_append_impl(
             __syncwarp();
         }
         for (uint32_t p_i = lane; p_i < half_rope; p_i += 32u) {
-            apply_rope_pair(qh, rope_dim, pos, rope_theta, interleaved, p_i, rope_inv_freq);
+            apply_rope_pair(qh, rope_dim, rope_pos, rope_theta, interleaved, p_i, rope_inv_freq);
         }
         return;
     }
@@ -476,7 +477,7 @@ __device__ __forceinline__ void qk_norm_rope_kv_append_impl(
         __syncwarp();
     }
     for (uint32_t p_i = lane; p_i < half_rope; p_i += 32u) {
-        apply_rope_pair(sh, rope_dim, pos, rope_theta, interleaved, p_i, rope_inv_freq);
+        apply_rope_pair(sh, rope_dim, rope_pos, rope_theta, interleaved, p_i, rope_inv_freq);
     }
     __syncwarp();
 
@@ -493,7 +494,7 @@ __device__ __forceinline__ void qk_norm_rope_kv_append_impl(
         return;
     }
 
-    const size_t base_elem = (static_cast<size_t>(layer) * n_ctx + pos) * kv_width + hk * head_dim;
+    const size_t base_elem = (static_cast<size_t>(layer) * n_ctx + kv_pos) * kv_width + hk * head_dim;
     if (kv_type == ACME_KV_F32) {
         float* kc = reinterpret_cast<float*>(k_cache) + base_elem;
         float* vc = reinterpret_cast<float*>(v_cache) + base_elem;
@@ -631,8 +632,104 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append(
     qk_norm_rope_kv_append_impl(
         s_h, q, k, v, q_norm, k_norm,
         k_cache, v_cache, k_scales, v_scales,
-        t, pos, layer, n_ctx, n_heads, n_kv_heads, head_dim,
+        t, pos, pos, layer, n_ctx, n_heads, n_kv_heads, head_dim,
         rope_dim, interleaved, has_qk_norm, kv_type, q8_group_size,
+        rope_theta, eps, rope_inv_freq, h_idx, sg, threadIdx.x
+    );
+}
+
+// PagedAttention fused QK-norm + RoPE + KV pool append (`KV_BLOCK_SIZE = 16`).
+extern "C" __global__ void acme_qk_norm_rope_kv_append_paged(
+    float* q,
+    float* k,
+    const float* v,
+    const float* q_norm,
+    const float* k_norm,
+    uint8_t* k_pool,
+    uint8_t* v_pool,
+    float* k_scales,
+    float* v_scales,
+    const uint32_t* block_table,
+    const uint32_t* meta_dev,
+    uint32_t start_pos_imm,
+    uint32_t use_pos_dev,
+    uint32_t layer,
+    uint32_t pool_tokens,
+    uint32_t n_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t interleaved,
+    uint32_t has_qk_norm,
+    uint32_t kv_type,
+    uint32_t q8_group_size,
+    uint32_t batch,
+    float rope_theta,
+    float eps,
+    const double* rope_inv_freq
+) {
+    __shared__ __align__(16) float s_h[4][256];
+    const uint32_t sg = threadIdx.y;
+    const uint32_t t = blockIdx.y;
+    const uint32_t h_idx = blockIdx.x * blockDim.y + sg;
+    if (sg >= 4u || t >= batch || h_idx >= (n_heads + n_kv_heads)) {
+        return;
+    }
+    const uint32_t start_pos = (use_pos_dev != 0u) ? meta_dev[1] : start_pos_imm;
+    const uint32_t logical_pos = start_pos + t;
+    const uint32_t phys_blk = __ldg(&block_table[logical_pos >> 4u]);
+    const uint32_t phys_pos = (phys_blk << 4u) | (logical_pos & 15u);
+    qk_norm_rope_kv_append_impl(
+        s_h, q, k, v, q_norm, k_norm,
+        k_pool, v_pool, k_scales, v_scales,
+        t, logical_pos, phys_pos, layer, pool_tokens, n_heads, n_kv_heads, head_dim,
+        rope_dim, interleaved, has_qk_norm, kv_type, q8_group_size,
+        rope_theta, eps, rope_inv_freq, h_idx, sg, threadIdx.x
+    );
+}
+
+// Batched multi-slot PagedAttention QK-norm + RoPE + KV pool append (`1` launch for all `B` slots).
+extern "C" __global__ void acme_qk_norm_rope_kv_append_paged_batched(
+    float* q,
+    float* k,
+    const float* v,
+    const float* q_norm,
+    const float* k_norm,
+    uint8_t* k_pool,
+    uint8_t* v_pool,
+    float* k_scales,
+    float* v_scales,
+    const AcmePagedSlotDesc* slot_descs,
+    uint32_t layer,
+    uint32_t pool_tokens,
+    uint32_t n_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t interleaved,
+    uint32_t has_qk_norm,
+    uint32_t kv_type,
+    uint32_t batch,
+    float rope_theta,
+    float eps,
+    const double* rope_inv_freq
+) {
+    __shared__ __align__(16) float s_h[4][256];
+    const uint32_t sg = threadIdx.y;
+    const uint32_t t = blockIdx.y;
+    const uint32_t h_idx = blockIdx.x * blockDim.y + sg;
+    if (sg >= 4u || t >= batch || h_idx >= (n_heads + n_kv_heads)) {
+        return;
+    }
+    const AcmePagedSlotDesc desc = slot_descs[t];
+    const uint32_t* bt = reinterpret_cast<const uint32_t*>(desc.block_table_ptr);
+    const uint32_t phys_blk = __ldg(&bt[desc.pos >> 4u]);
+    const uint32_t phys_pos = (phys_blk << 4u) | (desc.pos & 15u);
+    qk_norm_rope_kv_append_impl(
+        s_h, q, k, v, q_norm, k_norm,
+        k_pool, v_pool, k_scales, v_scales,
+        t, desc.pos, phys_pos, layer, pool_tokens, n_heads, n_kv_heads, head_dim,
+        rope_dim, interleaved, has_qk_norm, kv_type, desc.q8_group_size,
         rope_theta, eps, rope_inv_freq, h_idx, sg, threadIdx.x
     );
 }
@@ -673,7 +770,7 @@ extern "C" __global__ void acme_qk_norm_rope_kv_append_batched(
         reinterpret_cast<uint8_t*>(desc.v_buf),
         reinterpret_cast<float*>(desc.k_scales),
         reinterpret_cast<float*>(desc.v_scales),
-        t, desc.pos, layer, desc.n_ctx, n_heads, n_kv_heads, head_dim,
+        t, desc.pos, desc.pos, layer, desc.n_ctx, n_heads, n_kv_heads, head_dim,
         rope_dim, interleaved, has_qk_norm, kv_type, desc.q8_group_size,
         rope_theta, eps, rope_inv_freq, h_idx, sg, threadIdx.x
     );

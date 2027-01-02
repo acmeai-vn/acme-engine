@@ -78,6 +78,11 @@ impl ServerLogger {
             ("backend", JsonValue::String(summary.device_label.clone())),
             ("slots", JsonValue::Number(summary.parallel as f64)),
             ("slot_ctx", JsonValue::Number(summary.slot_ctx as f64)),
+            ("paged_kv", JsonValue::Bool(summary.paged_kv)),
+            (
+                "kv_blocks_total",
+                JsonValue::Number(summary.kv_blocks_total as f64),
+            ),
             (
                 "keep_alive_timeout_ms",
                 JsonValue::Number(keep_alive_timeout_ms as f64),

@@ -79,6 +79,7 @@ TUỲ CHỌN:
     --kv-type <t>            f32 | f16 | q8 | kvbits (mặc định f32)
     --kvbits <path.kvbits>   tệp sidecar MMKV v1 nén KVBits int4 (~2 KB/token ở r=64)
     --kv-mode <m>            strict | shift (mặc định strict)
+    --kv-paged / --no-kv-paged  bật/tắt PagedAttention KV block pool cho serve (mặc định bật)
     --sink-tokens <n>        số token sink giữ đầu khi shift (mặc định 4)
     --prefill-batch <n>      batch prefill 1..=512 (mặc định 256)
     --threads <auto|n>       số luồng tính matvec/matmul (mặc định auto theo nhân vật lý)
@@ -217,6 +218,7 @@ pub(crate) struct Options {
     pub(crate) cors_origin: Option<String>,
     pub(crate) metrics: bool,
     pub(crate) guardrail: Option<String>,
+    pub(crate) kv_paged: bool,
 }
 
 impl Default for Options {
@@ -303,6 +305,7 @@ impl Default for Options {
             cors_origin: None,
             metrics: false,
             guardrail: None,
+            kv_paged: true,
         }
     }
 }
@@ -343,6 +346,16 @@ impl Options {
                 "--no-stream" => {
                     require_no_inline(flag, inline_val)?;
                     out.stream = false;
+                    i += 1;
+                }
+                "--kv-paged" => {
+                    require_no_inline(flag, inline_val)?;
+                    out.kv_paged = true;
+                    i += 1;
+                }
+                "--no-kv-paged" => {
+                    require_no_inline(flag, inline_val)?;
+                    out.kv_paged = false;
                     i += 1;
                 }
                 "--verify" => {
@@ -939,6 +952,12 @@ mod tests {
         let rw8 = Options::parse(&["--repack-width=8".into()]).unwrap();
         assert_eq!(rw8.repack_width, RepackWidth::W8);
         assert!(Options::parse(&["--repack-width".into(), "16".into()]).is_err());
+        let def_p = Options::parse(&[]).unwrap();
+        assert!(def_p.kv_paged);
+        let no_p = Options::parse(&["--no-kv-paged".into()]).unwrap();
+        assert!(!no_p.kv_paged);
+        let on_p = Options::parse(&["--no-kv-paged".into(), "--kv-paged".into()]).unwrap();
+        assert!(on_p.kv_paged);
     }
 
     #[test]

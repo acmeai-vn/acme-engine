@@ -39,6 +39,20 @@ struct AcmeSlotKvDesc {
 };
 static_assert(sizeof(AcmeSlotKvDesc) == 48, "AcmeSlotKvDesc must be 48 bytes");
 
+// Per-slot paged KV cache descriptor for PagedAttention batched decode (32 bytes).
+// Physical KV pool layout is `[n_layers, num_blocks, 16, kv_width]` with `KV_BLOCK_SIZE = 16`.
+#define ACME_KV_BLOCK_SIZE 16u
+struct AcmePagedSlotDesc {
+    uint64_t block_table_ptr;
+    uint32_t pos;
+    uint32_t num_blocks;
+    uint32_t max_blocks;
+    uint32_t q8_group_size;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+static_assert(sizeof(AcmePagedSlotDesc) == 32, "AcmePagedSlotDesc must be 32 bytes");
+
 // IQ4_NL non-linear 16-centroid lookup table (matches `src/ops/quant.rs` & Vulkan shader).
 __device__ __constant__ int8_t ACME_IQ4_LUT[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,

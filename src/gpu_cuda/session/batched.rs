@@ -22,6 +22,7 @@ impl CudaSession {
         positions: &[usize],
         kv_ty: u32,
         is_kvbits: bool,
+        is_paged: bool,
         splitk_enabled: bool,
         ilv_flag: u32,
         n_gpu_layers: usize,
@@ -109,7 +110,72 @@ impl CudaSession {
             }
 
             // Batched QK-norm + RoPE + KV-append (1 launch for all B slots).
-            {
+            if is_paged {
+                let pool = shared.kv_pool.as_ref().unwrap();
+                let mut q_p = shared.q_buf.ptr();
+                let mut k_p = shared.k_buf.ptr();
+                let mut v_p = shared.v_buf.ptr();
+                let mut qn_p = lw.attn_q_norm.as_ref().map_or(0, CudaBuffer::ptr);
+                let mut kn_p = lw.attn_k_norm.as_ref().map_or(0, CudaBuffer::ptr);
+                let mut kc_p = pool.k_buf.ptr();
+                let mut vc_p = pool.v_buf.ptr();
+                let mut ks_p = pool.k_scales.ptr();
+                let mut vs_p = pool.v_scales.ptr();
+                let mut descs_p = shared.batch_slot_meta.ptr();
+                let mut layer_u = layer as u32;
+                let mut pt_u = pool.pool_tokens as u32;
+                let mut nh_u = cfg.n_heads as u32;
+                let mut nkvh_u = cfg.n_kv_heads as u32;
+                let mut hd_u = cfg.head_dim as u32;
+                let mut rdim_u = cfg.rope_dim as u32;
+                let mut ilv_u = ilv_flag;
+                let mut has_qkn = u32::from(lw.attn_q_norm.is_some() && lw.attn_k_norm.is_some());
+                let mut kv_ty_u = kv_ty;
+                let mut b_u = b as u32;
+                let mut theta = cfg.rope_theta;
+                let mut eps = cfg.rms_eps;
+                let mut inv_freq_p = shared.rope_inv_freq.ptr();
+                let mut params: [*mut c_void; 23] = [
+                    &mut q_p as *mut _ as *mut c_void,
+                    &mut k_p as *mut _ as *mut c_void,
+                    &mut v_p as *mut _ as *mut c_void,
+                    &mut qn_p as *mut _ as *mut c_void,
+                    &mut kn_p as *mut _ as *mut c_void,
+                    &mut kc_p as *mut _ as *mut c_void,
+                    &mut vc_p as *mut _ as *mut c_void,
+                    &mut ks_p as *mut _ as *mut c_void,
+                    &mut vs_p as *mut _ as *mut c_void,
+                    &mut descs_p as *mut _ as *mut c_void,
+                    &mut layer_u as *mut _ as *mut c_void,
+                    &mut pt_u as *mut _ as *mut c_void,
+                    &mut nh_u as *mut _ as *mut c_void,
+                    &mut nkvh_u as *mut _ as *mut c_void,
+                    &mut hd_u as *mut _ as *mut c_void,
+                    &mut rdim_u as *mut _ as *mut c_void,
+                    &mut ilv_u as *mut _ as *mut c_void,
+                    &mut has_qkn as *mut _ as *mut c_void,
+                    &mut kv_ty_u as *mut _ as *mut c_void,
+                    &mut b_u as *mut _ as *mut c_void,
+                    &mut theta as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut inv_freq_p as *mut _ as *mut c_void,
+                ];
+                // SAFETY: Args match `acme_qk_norm_rope_kv_append_paged_batched`.
+                unsafe {
+                    launch_kernel(
+                        &shared.stream,
+                        shared.mods.qk_norm_rope_kv_append_paged_batched,
+                        (
+                            ((cfg.n_heads + cfg.n_kv_heads) as u32).div_ceil(4).max(1),
+                            b as u32,
+                            1,
+                        ),
+                        (32, 4, 1),
+                        &mut params,
+                        "acme_qk_norm_rope_kv_append_paged_batched",
+                    )?;
+                }
+            } else {
                 let mut q_p = shared.q_buf.ptr();
                 let mut k_p = shared.k_buf.ptr();
                 let mut v_p = shared.v_buf.ptr();
@@ -220,7 +286,82 @@ impl CudaSession {
                 && !matches!(lw.attn_out.ty, GgmlType::F16 | GgmlType::F32)
                 && cfg.head_dim.is_multiple_of(32);
             let mut attn_emitted_q8 = false;
-            if is_kvbits {
+            if is_paged {
+                let pool = shared.kv_pool.as_ref().unwrap();
+                attn_emitted_q8 = write_q8;
+                let mut q_p = shared.q_buf.ptr();
+                let mut kc_p = pool.k_buf.ptr();
+                let mut vc_p = pool.v_buf.ptr();
+                let mut ks_p = pool.k_scales.ptr();
+                let mut vs_p = pool.v_scales.ptr();
+                let mut descs_p = shared.batch_slot_meta.ptr();
+                let mut sm_p = shared.fa_split_meta.ptr();
+                let mut so_p = shared.fa_split_out.ptr();
+                let mut layer_u = layer as u32;
+                let mut pt_u = pool.pool_tokens as u32;
+                let mut nh_u = cfg.n_heads as u32;
+                let mut nkvh_u = cfg.n_kv_heads as u32;
+                let mut hd_u = cfg.head_dim as u32;
+                let mut kv_ty_u = kv_ty;
+                let mut sc_u = FA_MAX_SPLITS as u32;
+                let mut b_u = b as u32;
+                let mut sc = scale;
+                let mut p1: [*mut c_void; 17] = [
+                    &mut q_p as *mut _ as *mut c_void,
+                    &mut kc_p as *mut _ as *mut c_void,
+                    &mut vc_p as *mut _ as *mut c_void,
+                    &mut ks_p as *mut _ as *mut c_void,
+                    &mut vs_p as *mut _ as *mut c_void,
+                    &mut descs_p as *mut _ as *mut c_void,
+                    &mut sm_p as *mut _ as *mut c_void,
+                    &mut so_p as *mut _ as *mut c_void,
+                    &mut layer_u as *mut _ as *mut c_void,
+                    &mut pt_u as *mut _ as *mut c_void,
+                    &mut nh_u as *mut _ as *mut c_void,
+                    &mut nkvh_u as *mut _ as *mut c_void,
+                    &mut hd_u as *mut _ as *mut c_void,
+                    &mut kv_ty_u as *mut _ as *mut c_void,
+                    &mut sc_u as *mut _ as *mut c_void,
+                    &mut b_u as *mut _ as *mut c_void,
+                    &mut sc as *mut _ as *mut c_void,
+                ];
+                // SAFETY: Args match `acme_flash_attn_decode_splitk_part_paged_batched`.
+                unsafe {
+                    launch_kernel(
+                        &shared.stream,
+                        shared.mods.flash_attn_decode_splitk_part_paged_batched,
+                        (cfg.n_kv_heads as u32, FA_MAX_SPLITS as u32, b as u32),
+                        (32, 4, 1),
+                        &mut p1,
+                        "acme_flash_attn_decode_splitk_part_paged_batched",
+                    )?;
+                }
+                let mut out_p = shared.attn_buf.ptr();
+                let mut q8_p = shared.q8_buf.ptr();
+                let mut wq_u = u32::from(write_q8);
+                let mut p2: [*mut c_void; 9] = [
+                    &mut sm_p as *mut _ as *mut c_void,
+                    &mut so_p as *mut _ as *mut c_void,
+                    &mut out_p as *mut _ as *mut c_void,
+                    &mut nh_u as *mut _ as *mut c_void,
+                    &mut hd_u as *mut _ as *mut c_void,
+                    &mut sc_u as *mut _ as *mut c_void,
+                    &mut q8_p as *mut _ as *mut c_void,
+                    &mut wq_u as *mut _ as *mut c_void,
+                    &mut b_u as *mut _ as *mut c_void,
+                ];
+                // SAFETY: Args match `acme_flash_attn_decode_splitk_reduce_batched`.
+                unsafe {
+                    launch_kernel(
+                        &shared.stream,
+                        shared.mods.flash_attn_decode_splitk_reduce_batched,
+                        ((cfg.n_heads as u32).div_ceil(4).max(1), b as u32, 1),
+                        (32, 4, 1),
+                        &mut p2,
+                        "acme_flash_attn_decode_splitk_reduce_batched",
+                    )?;
+                }
+            } else if is_kvbits {
                 let kbl = &shared.kvbits_layers[layer];
                 attn_emitted_q8 = write_q8;
                 for (slot_i, sess) in sessions.iter().enumerate() {
@@ -521,6 +662,7 @@ impl CudaSession {
         let b = sessions.len();
         let kv_ty = kv_type_code(kv_type)?;
         let is_kvbits = kv_type == KvType::KvBits;
+        let is_paged = sessions[0].is_paged();
         let splitk_enabled = sessions[0].splitk_enabled;
         let ilv_flag = u32::from(sessions[0].rope_layout == RopeLayout::Interleaved);
 
@@ -531,15 +673,21 @@ impl CudaSession {
             .upload_bytes(&shared.stream, 0, &sessions[0].tok_bytes)?;
         let mut meta = std::mem::take(&mut sessions[0].slot_meta_bytes);
         meta.clear();
-        for (slot_i, sess) in sessions.iter().enumerate() {
-            meta.extend_from_slice(&sess.kv.k_buf.ptr().to_le_bytes());
-            meta.extend_from_slice(&sess.kv.v_buf.ptr().to_le_bytes());
-            meta.extend_from_slice(&sess.kv.k_scales.ptr().to_le_bytes());
-            meta.extend_from_slice(&sess.kv.v_scales.ptr().to_le_bytes());
-            meta.extend_from_slice(&(positions[slot_i] as u32).to_le_bytes());
-            meta.extend_from_slice(&(sess.kv.n_ctx as u32).to_le_bytes());
-            meta.extend_from_slice(&(sess.kv.q8_group_size as u32).to_le_bytes());
-            meta.extend_from_slice(&0u32.to_le_bytes());
+        if is_paged {
+            for (slot_i, sess) in sessions.iter().enumerate() {
+                sess.encode_paged_slot_desc(positions[slot_i], &mut meta)?;
+            }
+        } else {
+            for (slot_i, sess) in sessions.iter().enumerate() {
+                meta.extend_from_slice(&sess.kv.k_buf.ptr().to_le_bytes());
+                meta.extend_from_slice(&sess.kv.v_buf.ptr().to_le_bytes());
+                meta.extend_from_slice(&sess.kv.k_scales.ptr().to_le_bytes());
+                meta.extend_from_slice(&sess.kv.v_scales.ptr().to_le_bytes());
+                meta.extend_from_slice(&(positions[slot_i] as u32).to_le_bytes());
+                meta.extend_from_slice(&(sess.kv.n_ctx as u32).to_le_bytes());
+                meta.extend_from_slice(&(sess.kv.q8_group_size as u32).to_le_bytes());
+                meta.extend_from_slice(&0u32.to_le_bytes());
+            }
         }
         let upload_res = shared
             .batch_slot_meta
@@ -550,7 +698,7 @@ impl CudaSession {
         let use_graph =
             sessions[0].graphs_enabled && (2..=9).contains(&b) && !is_kvbits && splitk_enabled;
         if use_graph {
-            let key = (b, kv_ty, with_argmax);
+            let key = (b, kv_ty, with_argmax, is_paged);
             let mut graphs = shared
                 .batched_graphs
                 .lock()
@@ -563,6 +711,7 @@ impl CudaSession {
                     positions,
                     kv_ty,
                     is_kvbits,
+                    is_paged,
                     splitk_enabled,
                     ilv_flag,
                     n_gpu_layers,
@@ -587,6 +736,7 @@ impl CudaSession {
                 positions,
                 kv_ty,
                 is_kvbits,
+                is_paged,
                 splitk_enabled,
                 ilv_flag,
                 n_gpu_layers,
@@ -625,11 +775,13 @@ impl CudaSession {
         if !sessions[0].has_output_head || n_gpu_layers != cfg.n_layers {
             return Ok(false);
         }
+        let is_paged0 = sessions[0].is_paged();
         for s in sessions.iter().skip(1) {
             if !Arc::ptr_eq(&s.shared, &sessions[0].shared)
                 || !s.has_output_head
                 || s.n_gpu_layers != n_gpu_layers
                 || s.kv.kv_type != kv_type
+                || s.is_paged() != is_paged0
             {
                 return Ok(false);
             }
@@ -690,11 +842,13 @@ impl CudaSession {
         if !sessions[0].has_output_head || n_gpu_layers != cfg.n_layers {
             return Ok(false);
         }
+        let is_paged0 = sessions[0].is_paged();
         for s in sessions.iter().skip(1) {
             if !Arc::ptr_eq(&s.shared, &sessions[0].shared)
                 || !s.has_output_head
                 || s.n_gpu_layers != n_gpu_layers
                 || s.kv.kv_type != kv_type
+                || s.is_paged() != is_paged0
             {
                 return Ok(false);
             }
@@ -739,11 +893,13 @@ impl CudaSession {
         {
             return Ok(0);
         }
+        let is_paged = sessions[0].is_paged();
         for s in sessions.iter().skip(1) {
             if !Arc::ptr_eq(&s.shared, &sessions[0].shared)
                 || !s.has_output_head
                 || s.n_gpu_layers != n_gpu_layers
                 || s.kv.kv_type != kv_type
+                || s.is_paged() != is_paged
             {
                 return Ok(0);
             }
@@ -761,15 +917,21 @@ impl CudaSession {
             .upload_bytes(&shared.stream, 0, &sessions[0].tok_bytes)?;
         let mut meta = std::mem::take(&mut sessions[0].slot_meta_bytes);
         meta.clear();
-        for (slot_i, sess) in sessions.iter().take(max_b).enumerate() {
-            meta.extend_from_slice(&sess.kv.k_buf.ptr().to_le_bytes());
-            meta.extend_from_slice(&sess.kv.v_buf.ptr().to_le_bytes());
-            meta.extend_from_slice(&sess.kv.k_scales.ptr().to_le_bytes());
-            meta.extend_from_slice(&sess.kv.v_scales.ptr().to_le_bytes());
-            meta.extend_from_slice(&(dummy_pos[slot_i] as u32).to_le_bytes());
-            meta.extend_from_slice(&(sess.kv.n_ctx as u32).to_le_bytes());
-            meta.extend_from_slice(&(sess.kv.q8_group_size as u32).to_le_bytes());
-            meta.extend_from_slice(&0u32.to_le_bytes());
+        if is_paged {
+            for (slot_i, sess) in sessions.iter().take(max_b).enumerate() {
+                sess.encode_paged_slot_desc(dummy_pos[slot_i], &mut meta)?;
+            }
+        } else {
+            for (slot_i, sess) in sessions.iter().take(max_b).enumerate() {
+                meta.extend_from_slice(&sess.kv.k_buf.ptr().to_le_bytes());
+                meta.extend_from_slice(&sess.kv.v_buf.ptr().to_le_bytes());
+                meta.extend_from_slice(&sess.kv.k_scales.ptr().to_le_bytes());
+                meta.extend_from_slice(&sess.kv.v_scales.ptr().to_le_bytes());
+                meta.extend_from_slice(&(dummy_pos[slot_i] as u32).to_le_bytes());
+                meta.extend_from_slice(&(sess.kv.n_ctx as u32).to_le_bytes());
+                meta.extend_from_slice(&(sess.kv.q8_group_size as u32).to_le_bytes());
+                meta.extend_from_slice(&0u32.to_le_bytes());
+            }
         }
         let upload_res = shared
             .batch_slot_meta
@@ -784,7 +946,7 @@ impl CudaSession {
             .unwrap_or_else(|e| e.into_inner());
         for b in 2..=max_b {
             for with_argmax in [true, false] {
-                let key = (b, kv_ty, with_argmax);
+                let key = (b, kv_ty, with_argmax, is_paged);
                 if let std::collections::hash_map::Entry::Vacant(e) = graphs.entry(key) {
                     shared.stream.begin_capture()?;
                     let cap_res = Self::launch_batched_decode_kernels(
@@ -793,6 +955,7 @@ impl CudaSession {
                         &dummy_pos[..b],
                         kv_ty,
                         false,
+                        is_paged,
                         true,
                         ilv_flag,
                         n_gpu_layers,

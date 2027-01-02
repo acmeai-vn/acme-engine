@@ -15,7 +15,8 @@ pub mod simd;
 pub mod softmax;
 
 pub use flash_attn::{
-    flash_attention_decode, flash_attention_decode_with_pool, flash_attention_prefill, FLASH_BK,
+    flash_attention_decode, flash_attention_decode_paged, flash_attention_decode_with_pool,
+    flash_attention_prefill, flash_attention_prefill_paged, FLASH_BK,
 };
 
 pub use kquants::{

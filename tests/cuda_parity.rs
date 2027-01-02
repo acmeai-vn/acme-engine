@@ -768,4 +768,120 @@ mod cuda_hw_tests {
 
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn test_cuda_paged_attention_parity_and_batched_graphs() {
+        use acme_engine::model::BatchScratch;
+        use acme_engine::{batched_decode_step, warm_batched_cuda_graphs, ThreadPool};
+
+        if !has_supported_cuda() {
+            return;
+        }
+        let path = temp_selftest_path("paged_attn_parity");
+        write_selftest_gguf(&path).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+        let model = Model::load(&gguf).unwrap();
+
+        let prompt0: Vec<u32> = (1..=36).map(|i| (i % 100) + 1).collect();
+        let prompt1: Vec<u32> = (1..=24).map(|i| ((i * 3) % 100) + 1).collect();
+        // Shuffled non-contiguous physical blocks for 2 slots in an 8-block pool (128 tokens).
+        let bt0: [u32; 3] = [5, 2, 7];
+        let bt1: [u32; 2] = [4, 0];
+
+        for kv_type in [KvType::F32, KvType::F16, KvType::Q8] {
+            let opts = SessionOptions {
+                device: DeviceMode::Gpu,
+                gpu_backend: GpuBackend::Cuda,
+                gpu_offload: GpuOffload::All,
+                gpu_min_prompt: 1,
+                kv_type,
+                ..Default::default()
+            };
+
+            let mut p0 = Session::with_paged_pool(&model, 128, 96, opts.clone()).unwrap();
+            let mut p1 = Session::with_shared_paged_slot(&p0, &model, 96, opts.clone()).unwrap();
+            assert!(p0.is_paged_kv() && p1.is_paged_kv());
+            assert_eq!(p0.paged_pool_blocks(), Some(8));
+            p0.set_paged_block_table(&bt0).unwrap();
+            p1.set_paged_block_table(&bt1).unwrap();
+
+            let mut r0 = Session::with_options(&model, 96, opts.clone()).unwrap();
+            let mut r1 = Session::with_options(&model, 96, opts.clone()).unwrap();
+
+            // Warm Batched CUDA Graphs for paged mode.
+            {
+                let mut s_refs = [&mut p0, &mut p1];
+                let _ = warm_batched_cuda_graphs(&mut s_refs).unwrap();
+            }
+
+            let exp_p0 = r0.prefill(&prompt0).unwrap().to_vec();
+            let got_p0 = p0.prefill(&prompt0).unwrap().to_vec();
+            let exp_p1 = r1.prefill(&prompt1).unwrap().to_vec();
+            let got_p1 = p1.prefill(&prompt1).unwrap().to_vec();
+
+            for (label, got, exp) in [("p0", &got_p0, &exp_p0), ("p1", &got_p1, &exp_p1)] {
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                let mut max_abs = 0.0f32;
+                for (&a, &b) in got.iter().zip(exp.iter()) {
+                    dot += (a as f64) * (b as f64);
+                    na += (a as f64) * (a as f64);
+                    nb += (b as f64) * (b as f64);
+                    max_abs = max_abs.max((a - b).abs());
+                }
+                let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+                assert!(
+                    cos >= 0.999 && max_abs <= 5e-2,
+                    "kv={kv_type:?} prefill {label}: cos={cos:.6} max_abs={max_abs:.4}"
+                );
+            }
+
+            // Single-slot paged decode check.
+            let exp_s = r0.step(17).unwrap().to_vec();
+            let got_s = p0.step(17).unwrap().to_vec();
+            let max_s = exp_s
+                .iter()
+                .zip(got_s.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_s <= 5e-2,
+                "kv={kv_type:?} single decode max_abs={max_s}"
+            );
+
+            // B=2 batched paged decode (with Batched CUDA Graphs).
+            let mut bs = BatchScratch::new(&model.cfg, 2);
+            let pool = ThreadPool::new(2);
+            for round in 0..4u32 {
+                let toks = [10 + round, 20 + round];
+                let mut s_refs = [&mut p0, &mut p1];
+                batched_decode_step(&model, &mut s_refs, &toks, &mut bs, &pool).unwrap();
+                let exp0 = r0.step(toks[0]).unwrap();
+                let exp1 = r1.step(toks[1]).unwrap();
+                for (slot, (got, exp)) in [(p0.logits(), exp0), (p1.logits(), exp1)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut dot = 0.0f64;
+                    let mut na = 0.0f64;
+                    let mut nb = 0.0f64;
+                    let mut max_abs = 0.0f32;
+                    for (&a, &b) in got.iter().zip(exp.iter()) {
+                        dot += (a as f64) * (b as f64);
+                        na += (a as f64) * (a as f64);
+                        nb += (b as f64) * (b as f64);
+                        max_abs = max_abs.max((a - b).abs());
+                    }
+                    let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+                    assert!(
+                        cos >= 0.999 && max_abs <= 5e-2,
+                        "kv={kv_type:?} round={round} slot={slot}: cos={cos:.6} max_abs={max_abs:.4}"
+                    );
+                }
+            }
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

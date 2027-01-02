@@ -28,10 +28,11 @@ use crate::gpu_config::{
     DeviceMode, GpuBackend, GpuOffload, DEFAULT_GPU_MIN_PROMPT, DEFAULT_GPU_PREFILL_CHUNK,
     MAX_GPU_PREFILL_CHUNK,
 };
-use crate::kv_cache::{KvCache, KvMode, KvType};
+use crate::kv_cache::{CpuPagedKvPool, KvCache, KvMode, KvType};
 use crate::kvbits::KvBitsWeights;
 use crate::model::layer::{
-    forward_layer, forward_layer_batch, forward_layer_batch_traced, forward_layer_decode_multi,
+    forward_layer, forward_layer_batch, forward_layer_batch_paged, forward_layer_batch_traced,
+    forward_layer_decode_multi, forward_layer_decode_multi_paged, forward_layer_paged,
     forward_layer_traced, ExecContext,
 };
 use crate::model::repack::{RepackWidth, RepackedWeights};
@@ -156,10 +157,17 @@ struct GpuRuntime {
     chunk_size: usize,
 }
 
+struct CpuPagedState {
+    pool: CpuPagedKvPool,
+    block_table: Vec<u32>,
+}
+
 /// Trạng thái một phiên sinh: KV cache + bộ đệm trung gian + pool & kernel (+ GPU tuỳ chọn).
 pub struct Session<'m, 'g> {
     model: &'m Model<'g>,
     kv: KvCache,
+    cpu_paged: Option<CpuPagedState>,
+    paged_max_slot_ctx: Option<usize>,
     pos: usize,
     scratch: Scratch,
     batch_scratch: Option<BatchScratch>,
@@ -269,6 +277,8 @@ impl<'m, 'g> Session<'m, 'g> {
         Ok(Self {
             model,
             kv,
+            cpu_paged: None,
+            paged_max_slot_ctx: None,
             pos: 0,
             scratch: Scratch::new(cfg, max_ctx),
             batch_scratch: None,
@@ -375,6 +385,8 @@ impl<'m, 'g> Session<'m, 'g> {
                         return Ok(Self {
                             model,
                             kv,
+                            cpu_paged: None,
+                            paged_max_slot_ctx: None,
                             pos: 0,
                             scratch: Scratch::new(cfg, max_ctx),
                             batch_scratch: None,
@@ -404,6 +416,311 @@ impl<'m, 'g> Session<'m, 'g> {
         }
         let _ = base;
         Self::with_options(model, max_ctx, opts)
+    }
+
+    /// Tạo `Session` CPU dùng chung một `CpuPagedKvPool` (`PagedAttention`).
+    pub fn with_paged_cpu_pool(
+        model: &'m Model<'g>,
+        pool: CpuPagedKvPool,
+        max_slot_ctx: usize,
+        opts: SessionOptions,
+    ) -> Result<Self> {
+        let cfg = &model.cfg;
+        if max_slot_ctx == 0 {
+            return Err(AppError::InvalidInput("ctx phải lớn hơn 0".into()));
+        }
+        if max_slot_ctx > cfg.n_ctx {
+            return Err(AppError::ContextOverflow {
+                pos: max_slot_ctx,
+                ctx: cfg.n_ctx,
+            });
+        }
+        if let Some(0) = opts.threads {
+            return Err(AppError::InvalidInput("threads phải lớn hơn 0".into()));
+        }
+        if opts.prefill_batch == 0 || opts.prefill_batch > MAX_PREFILL_BATCH {
+            return Err(AppError::InvalidInput(format!(
+                "prefill_batch phải nằm trong 1..={MAX_PREFILL_BATCH} (nhận {})",
+                opts.prefill_batch
+            )));
+        }
+        let cli_kernel = match opts.kernel {
+            KernelKind::Auto => None,
+            other => Some(other),
+        };
+        let kernels = KernelTable::resolve(cli_kernel)?;
+        let n_threads = opts.threads.unwrap_or_else(default_threads);
+        let thread_pool = ThreadPool::with_options(n_threads, opts.pin_threads);
+        let kv = KvCache::with_options(cfg, 1, pool.kv_type(), KvMode::Strict, false)?;
+        Ok(Self {
+            model,
+            kv,
+            cpu_paged: Some(CpuPagedState {
+                pool,
+                block_table: Vec::new(),
+            }),
+            paged_max_slot_ctx: Some(max_slot_ctx),
+            pos: 0,
+            scratch: Scratch::new(cfg, max_slot_ctx),
+            batch_scratch: None,
+            kernels,
+            pool: thread_pool,
+            rope_layout: opts.rope_layout,
+            prefill_batch: opts.prefill_batch,
+            total_tokens_processed: 0,
+            shift_count: 0,
+            #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
+            gpu: None,
+            #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
+            gpu_cand_buf: Vec::with_capacity(GPU_TOPK_MAX),
+            gpu_synced_pos: 0,
+            gpu_synced_shifts: 0,
+            gpu_fallback_reason: None,
+            device_mode: DeviceMode::Cpu,
+            no_repack: opts.no_repack,
+            kvbits: None,
+        })
+    }
+
+    /// Tạo `Session` gốc sở hữu shared KV block pool (`CudaKvPool` hoặc `CpuPagedKvPool`).
+    /// Tự fallback về `Session::with_options` nếu backend/tùy chọn không tương thích PagedAttention.
+    pub fn with_paged_pool(
+        model: &'m Model<'g>,
+        pool_tokens: usize,
+        max_slot_ctx: usize,
+        opts: SessionOptions,
+    ) -> Result<Self> {
+        let cfg = &model.cfg;
+        if opts.kv_type == KvType::KvBits || opts.kv_mode != KvMode::Strict || pool_tokens == 0 {
+            return Self::with_options(model, max_slot_ctx, opts);
+        }
+        if max_slot_ctx == 0 {
+            return Err(AppError::InvalidInput("ctx phải lớn hơn 0".into()));
+        }
+        if max_slot_ctx > cfg.n_ctx {
+            return Err(AppError::ContextOverflow {
+                pos: max_slot_ctx,
+                ctx: cfg.n_ctx,
+            });
+        }
+        if let Some(0) = opts.threads {
+            return Err(AppError::InvalidInput("threads phải lớn hơn 0".into()));
+        }
+        if opts.prefill_batch == 0 || opts.prefill_batch > MAX_PREFILL_BATCH {
+            return Err(AppError::InvalidInput(format!(
+                "prefill_batch phải nằm trong 1..={MAX_PREFILL_BATCH} (nhận {})",
+                opts.prefill_batch
+            )));
+        }
+        if opts.gpu_prefill_chunk == 0 || opts.gpu_prefill_chunk > MAX_GPU_PREFILL_CHUNK {
+            return Err(AppError::InvalidInput(format!(
+                "gpu_prefill_chunk phải nằm trong 1..={MAX_GPU_PREFILL_CHUNK} (nhận {})",
+                opts.gpu_prefill_chunk
+            )));
+        }
+        check_backend_compile_support(opts.device, opts.gpu_backend)?;
+
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
+        if opts.device != DeviceMode::Cpu && matches!(opts.gpu_offload, GpuOffload::All) {
+            let try_cuda_paged = matches!(opts.gpu_backend, GpuBackend::Auto | GpuBackend::Cuda);
+            if try_cuda_paged {
+                match BackendSession::init_paged_cuda(model, pool_tokens, max_slot_ctx, &opts) {
+                    Ok(Some(cuda_sess)) => {
+                        let cli_kernel = match opts.kernel {
+                            KernelKind::Auto => None,
+                            other => Some(other),
+                        };
+                        let kernels = KernelTable::resolve(cli_kernel)?;
+                        let n_threads = opts.threads.unwrap_or_else(default_threads);
+                        let thread_pool = ThreadPool::with_options(n_threads, opts.pin_threads);
+                        let chunk_size = cuda_sess.effective_prefill_chunk(opts.gpu_prefill_chunk);
+                        let kv =
+                            KvCache::with_options(cfg, 1, opts.kv_type, KvMode::Strict, false)?;
+                        return Ok(Self {
+                            model,
+                            kv,
+                            cpu_paged: None,
+                            paged_max_slot_ctx: Some(max_slot_ctx),
+                            pos: 0,
+                            scratch: Scratch::new(cfg, max_slot_ctx),
+                            batch_scratch: None,
+                            kernels,
+                            pool: thread_pool,
+                            rope_layout: opts.rope_layout,
+                            prefill_batch: opts.prefill_batch,
+                            total_tokens_processed: 0,
+                            shift_count: 0,
+                            gpu: Some(GpuRuntime {
+                                session: cuda_sess,
+                                offload: opts.gpu_offload,
+                                min_prompt: opts.gpu_min_prompt,
+                                chunk_size,
+                            }),
+                            gpu_cand_buf: Vec::with_capacity(GPU_TOPK_MAX),
+                            gpu_synced_pos: 0,
+                            gpu_synced_shifts: 0,
+                            gpu_fallback_reason: None,
+                            device_mode: opts.device,
+                            no_repack: opts.no_repack,
+                            kvbits: None,
+                        });
+                    }
+                    Ok(None) => {
+                        // Non-CUDA or unavailable GPU in Auto mode: fall through.
+                        if opts.gpu_backend == GpuBackend::Vulkan
+                            || opts.gpu_backend == GpuBackend::Wgpu
+                        {
+                            return Self::with_options(model, max_slot_ctx, opts);
+                        }
+                    }
+                    Err(e) => {
+                        if opts.device == DeviceMode::Gpu {
+                            return Err(e);
+                        }
+                    }
+                }
+            } else {
+                return Self::with_options(model, max_slot_ctx, opts);
+            }
+        }
+
+        if opts.device == DeviceMode::Gpu {
+            return Self::with_options(model, max_slot_ctx, opts);
+        }
+
+        // CPU paged pool (when DeviceMode::Cpu or Auto fell back to CPU with no GPU backend)
+        let num_blocks = pool_tokens.div_ceil(crate::kv_paged::KV_BLOCK_SIZE).max(1);
+        let cpu_pool = CpuPagedKvPool::new(cfg, num_blocks, opts.kv_type, opts.large_pages)?;
+        Self::with_paged_cpu_pool(model, cpu_pool, max_slot_ctx, opts)
+    }
+
+    /// Tạo slot tiếp theo dùng chung shared KV block pool (`CudaKvPool` hoặc `CpuPagedKvPool`) với `base`.
+    pub fn with_shared_paged_slot(
+        base: &Session<'m, 'g>,
+        model: &'m Model<'g>,
+        max_slot_ctx: usize,
+        opts: SessionOptions,
+    ) -> Result<Self> {
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
+        if let Some(ref base_gpu) = base.gpu {
+            if base_gpu.session.is_paged_kv() {
+                if let Some(cloned) = base_gpu.session.clone_paged_slot(max_slot_ctx)? {
+                    let cfg = &model.cfg;
+                    let cli_kernel = match opts.kernel {
+                        KernelKind::Auto => None,
+                        other => Some(other),
+                    };
+                    let kernels = KernelTable::resolve(cli_kernel)?;
+                    let n_threads = opts.threads.unwrap_or_else(default_threads);
+                    let thread_pool = ThreadPool::with_options(n_threads, opts.pin_threads);
+                    let kv = KvCache::with_options(cfg, 1, opts.kv_type, KvMode::Strict, false)?;
+                    return Ok(Self {
+                        model,
+                        kv,
+                        cpu_paged: None,
+                        paged_max_slot_ctx: Some(max_slot_ctx),
+                        pos: 0,
+                        scratch: Scratch::new(cfg, max_slot_ctx),
+                        batch_scratch: None,
+                        kernels,
+                        pool: thread_pool,
+                        rope_layout: opts.rope_layout,
+                        prefill_batch: opts.prefill_batch,
+                        total_tokens_processed: 0,
+                        shift_count: 0,
+                        gpu: Some(GpuRuntime {
+                            session: cloned,
+                            offload: base_gpu.offload,
+                            min_prompt: base_gpu.min_prompt,
+                            chunk_size: base_gpu.chunk_size,
+                        }),
+                        gpu_cand_buf: Vec::with_capacity(GPU_TOPK_MAX),
+                        gpu_synced_pos: 0,
+                        gpu_synced_shifts: 0,
+                        gpu_fallback_reason: None,
+                        device_mode: opts.device,
+                        no_repack: opts.no_repack,
+                        kvbits: None,
+                    });
+                }
+            }
+        }
+        if let Some(ref cp) = base.cpu_paged {
+            return Self::with_paged_cpu_pool(model, cp.pool.clone(), max_slot_ctx, opts);
+        }
+        Self::with_shared_slot(base, model, max_slot_ctx, opts)
+    }
+
+    pub fn is_paged_kv(&self) -> bool {
+        if self.cpu_paged.is_some() {
+            return true;
+        }
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
+        if let Some(ref g) = self.gpu {
+            return g.session.is_paged_kv();
+        }
+        false
+    }
+
+    pub fn paged_pool_blocks(&self) -> Option<usize> {
+        if let Some(ref cp) = self.cpu_paged {
+            return Some(cp.pool.num_blocks());
+        }
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
+        if let Some(ref g) = self.gpu {
+            return g.session.paged_pool_blocks();
+        }
+        None
+    }
+
+    pub fn set_paged_block_table(&mut self, blocks: &[u32]) -> Result<()> {
+        if let Some(ref mut cp) = self.cpu_paged {
+            let num_blocks = cp.pool.num_blocks();
+            for &b in blocks {
+                if (b as usize) >= num_blocks {
+                    return Err(AppError::InvalidInput(format!(
+                        "physical block id {b} vượt num_blocks {num_blocks}"
+                    )));
+                }
+            }
+            cp.block_table.clear();
+            cp.block_table.extend_from_slice(blocks);
+            return Ok(());
+        }
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
+        if let Some(ref mut g) = self.gpu {
+            if g.session.is_paged_kv() {
+                return g.session.set_paged_block_table(blocks);
+            }
+        }
+        Err(AppError::InvalidInput(
+            "Session hiện tại không bật PagedAttention".into(),
+        ))
+    }
+
+    pub fn set_paged_pos(&mut self, pos: usize) -> Result<()> {
+        let cap = self.slot_capacity();
+        if pos > cap {
+            return Err(AppError::ContextOverflow { pos, ctx: cap });
+        }
+        if !self.is_paged_kv() {
+            return Err(AppError::InvalidInput(
+                "Session hiện tại không bật PagedAttention".into(),
+            ));
+        }
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
+        if let Some(ref mut g) = self.gpu {
+            g.session.truncate_kv(pos)?;
+        }
+        self.pos = pos;
+        self.gpu_synced_pos = self.gpu_synced_pos.min(pos);
+        Ok(())
+    }
+
+    #[inline]
+    fn slot_capacity(&self) -> usize {
+        self.paged_max_slot_ctx
+            .unwrap_or_else(|| self.kv.capacity())
     }
 
     pub fn kernel_kind(&self) -> KernelKind {
@@ -514,7 +831,7 @@ impl<'m, 'g> Session<'m, 'g> {
 
     /// Số vị trí còn dùng được.
     pub fn remaining(&self) -> usize {
-        self.kv.capacity() - self.pos
+        self.slot_capacity() - self.pos
     }
 
     pub fn logits(&self) -> &[f32] {
@@ -526,12 +843,23 @@ impl<'m, 'g> Session<'m, 'g> {
     }
 
     pub fn kv_bytes(&self) -> usize {
+        if let Some(ref cp) = self.cpu_paged {
+            return cp.pool.bytes();
+        }
+        #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
+        if let Some(ref g) = self.gpu {
+            if g.session.is_paged_kv() {
+                return g.session.kv_bytes_used() as usize;
+            }
+        }
         self.kv.bytes()
     }
 
     /// Xoá trạng thái nhưng giữ nguyên bộ đệm đã cấp phát.
     pub fn reset(&mut self) {
-        self.kv.reset();
+        if !self.is_paged_kv() {
+            self.kv.reset();
+        }
         self.pos = 0;
         self.total_tokens_processed = 0;
         self.shift_count = 0;
@@ -540,13 +868,14 @@ impl<'m, 'g> Session<'m, 'g> {
     }
 
     fn ensure_slot(&mut self) -> Result<()> {
-        if self.pos < self.kv.capacity() {
+        let cap = self.slot_capacity();
+        if self.pos < cap {
             return Ok(());
         }
         match self.kv.kv_mode() {
             KvMode::Strict => Err(AppError::ContextOverflow {
                 pos: self.pos,
-                ctx: self.kv.capacity(),
+                ctx: cap,
             }),
             KvMode::Shift { .. } => {
                 let cfg = &self.model.cfg;
@@ -564,20 +893,21 @@ impl<'m, 'g> Session<'m, 'g> {
 
     #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
     fn ensure_slot_full_gpu(&mut self) -> Result<()> {
-        if self.pos < self.kv.capacity() {
+        let cap = self.slot_capacity();
+        if self.pos < cap {
             return Ok(());
         }
         match self.kv.kv_mode() {
             KvMode::Strict => Err(AppError::ContextOverflow {
                 pos: self.pos,
-                ctx: self.kv.capacity(),
+                ctx: cap,
             }),
             KvMode::Shift { .. } => {
                 if let Some(ref mut gpu) = self.gpu {
                     let dropped = gpu.session.shift_kv_if_full(self.pos)?;
                     if dropped > 0 {
                         self.shift_count += 1;
-                        self.pos = self.kv.capacity() - dropped;
+                        self.pos = cap - dropped;
                     }
                 }
                 Ok(())
@@ -659,7 +989,11 @@ impl<'m, 'g> Session<'m, 'g> {
         };
         for (layer, lw) in w.layers.iter().enumerate() {
             let rl = repacked.map(|r| &r.layers[layer]);
-            forward_layer(cfg, lw, rl, &mut self.kv, layer, pos, s, &exec)?;
+            if let Some(ref cp) = self.cpu_paged {
+                forward_layer_paged(cfg, lw, rl, &cp.pool, &cp.block_table, layer, pos, s, &exec)?;
+            } else {
+                forward_layer(cfg, lw, rl, &mut self.kv, layer, pos, s, &exec)?;
+            }
         }
 
         // ---- đầu ra ----
@@ -1101,7 +1435,7 @@ impl<'m, 'g> Session<'m, 'g> {
         let mut offset = 0usize;
         while offset < tokens.len() {
             self.ensure_slot()?;
-            let avail = self.kv.capacity() - self.pos;
+            let avail = self.slot_capacity() - self.pos;
             let rem = tokens.len() - offset;
             let chunk_len = rem.min(avail).min(self.prefill_batch);
 
@@ -1143,17 +1477,32 @@ impl<'m, 'g> Session<'m, 'g> {
             };
             for (layer, lw) in w.layers.iter().enumerate() {
                 let rl = repacked.map(|r| &r.layers[layer]);
-                forward_layer_batch(
-                    cfg,
-                    lw,
-                    rl,
-                    &mut self.kv,
-                    layer,
-                    start_pos,
-                    chunk_len,
-                    bs,
-                    &exec,
-                )?;
+                if let Some(ref cp) = self.cpu_paged {
+                    forward_layer_batch_paged(
+                        cfg,
+                        lw,
+                        rl,
+                        &cp.pool,
+                        &cp.block_table,
+                        layer,
+                        start_pos,
+                        chunk_len,
+                        bs,
+                        &exec,
+                    )?;
+                } else {
+                    forward_layer_batch(
+                        cfg,
+                        lw,
+                        rl,
+                        &mut self.kv,
+                        layer,
+                        start_pos,
+                        chunk_len,
+                        bs,
+                        &exec,
+                    )?;
+                }
             }
 
             offset += chunk_len;
@@ -1178,7 +1527,7 @@ impl<'m, 'g> Session<'m, 'g> {
                 got: new_len,
             });
         }
-        if !self.is_full_gpu() {
+        if !self.is_full_gpu() && !self.is_paged_kv() {
             self.kv.truncate(new_len)?;
         }
         #[cfg(any(feature = "gpu-wgpu", feature = "gpu-vulkan", feature = "gpu-cuda"))]
@@ -1358,17 +1707,32 @@ impl<'m, 'g> Session<'m, 'g> {
             };
             for (layer, lw) in w.layers.iter().enumerate() {
                 let rl = repacked.map(|r| &r.layers[layer]);
-                forward_layer_batch(
-                    cfg,
-                    lw,
-                    rl,
-                    &mut self.kv,
-                    layer,
-                    start_pos,
-                    chunk_len,
-                    bs,
-                    &exec,
-                )?;
+                if let Some(ref cp) = self.cpu_paged {
+                    forward_layer_batch_paged(
+                        cfg,
+                        lw,
+                        rl,
+                        &cp.pool,
+                        &cp.block_table,
+                        layer,
+                        start_pos,
+                        chunk_len,
+                        bs,
+                        &exec,
+                    )?;
+                } else {
+                    forward_layer_batch(
+                        cfg,
+                        lw,
+                        rl,
+                        &mut self.kv,
+                        layer,
+                        start_pos,
+                        chunk_len,
+                        bs,
+                        &exec,
+                    )?;
+                }
             }
 
             for t_idx in 0..chunk_len {
@@ -2125,7 +2489,7 @@ impl<'m, 'g> Session<'m, 'g> {
                 }
             }
 
-            let avail = self.kv.capacity() - self.pos;
+            let avail = self.slot_capacity() - self.pos;
             let rem = tokens.len() - offset;
             let chunk_len = rem.min(avail).min(chunk_cap);
             let start_pos = self.pos;
@@ -2458,12 +2822,45 @@ pub fn batched_decode_step(
     } else {
         model.repacked.as_ref()
     };
-    let mut kvs: Vec<&mut KvCache> = sessions.iter_mut().map(|s| s.kv_mut()).collect();
-    for (layer, lw) in w.layers.iter().enumerate() {
-        let rl = repacked.map(|r| &r.layers[layer]);
-        forward_layer_decode_multi(cfg, lw, rl, &mut kvs, layer, &positions, bs, &exec)?;
+    if sessions.iter().all(|s| s.cpu_paged.is_some()) {
+        let pool_kv = sessions[0]
+            .cpu_paged
+            .as_ref()
+            .expect("cpu_paged checked")
+            .pool
+            .clone();
+        let block_tables: Vec<&[u32]> = sessions
+            .iter()
+            .map(|s| {
+                s.cpu_paged
+                    .as_ref()
+                    .expect("cpu_paged checked")
+                    .block_table
+                    .as_slice()
+            })
+            .collect();
+        for (layer, lw) in w.layers.iter().enumerate() {
+            let rl = repacked.map(|r| &r.layers[layer]);
+            forward_layer_decode_multi_paged(
+                cfg,
+                lw,
+                rl,
+                &pool_kv,
+                &block_tables,
+                layer,
+                &positions,
+                bs,
+                &exec,
+            )?;
+        }
+    } else {
+        let mut kvs: Vec<&mut KvCache> = sessions.iter_mut().map(|s| s.kv_mut()).collect();
+        for (layer, lw) in w.layers.iter().enumerate() {
+            let rl = repacked.map(|r| &r.layers[layer]);
+            forward_layer_decode_multi(cfg, lw, rl, &mut kvs, layer, &positions, bs, &exec)?;
+        }
+        drop(kvs);
     }
-    drop(kvs);
 
     for s_idx in 0..b {
         rmsnorm(
@@ -2649,7 +3046,7 @@ impl std::fmt::Debug for Session<'_, '_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
             .field("pos", &self.pos)
-            .field("ctx", &self.kv.capacity())
+            .field("ctx", &self.slot_capacity())
             .field("kv_bytes", &self.kv.bytes())
             .finish()
     }
