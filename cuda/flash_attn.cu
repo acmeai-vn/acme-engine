@@ -2030,7 +2030,7 @@ extern "C" __global__ void acme_flash_attn_prefill_paged(
     }
 
     const uint32_t hkv = blockIdx.x;
-    const uint32_t t_base = blockIdx.y * 4u;
+    const uint32_t t_base = blockIdx.y * blockDim.y;
     const uint32_t lx = threadIdx.x;
     const uint32_t sg = threadIdx.y;
     const uint32_t t = t_base + sg;

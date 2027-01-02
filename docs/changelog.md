@@ -64,7 +64,8 @@ This document tracks every release of **ACME Engine (`acme-engine`)**. Each mile
 | **`v0.14.0`** *(SentencePiece / Unigram + Pure NDJSON)* | `d9861df` | — *(tokenizer & logging)* | **SentencePiece BPE (`llama`/`spm`) & Unigram Viterbi (`t5`/`unigram`)** (`0` new crates, `<0xHH>` byte-fallback, XGrammar `VocabTrie`, `<end_of_turn>`) + pure NDJSON `slot_ctx_clamped` warning |
 | **`v0.15.0`** *(Chat Templates + Modular Core)* | `7d7440a` | **`Mistral-7B`**: **`1,409.0 / 40.9`** · soak **`0%` err / `+0.11%` RSS** | **`llama2` / `mistral` / `gemma` chat templates + `--template auto` GGUF detection** + modular `src/gpu_cuda/session/` & `src/cli/` — **`8/8` `cuda_parity` (`6.40s`)**, **`1,204/1,204` pure NDJSON**, first real 7.1B SentencePiece GGUF on T4 |
 | **`v0.16.0`** *(PagedAttention)* | `bc77787` | — *(serving KV pool & prefix sharing)* | **PagedAttention (`KV_BLOCK_SIZE = 16`)**: shared `CpuPagedKvPool` / `CudaKvPool`, **4 new CUDA paged kernels (`71/71`)**, 128-bit chained prefix hashing, cross-slot sharing, LRU eviction, invisible preemption, `--kv-paged` / `--no-kv-paged` (default on), 4 `acme_kv_*` Prometheus metrics |
-| **`v0.16.1`** *(Patch: CUDA `ops.cu` + Colab)* | current | — *(hotfix Release CUDA build + T4 suite)* | Hotfix `cuda/ops.cu` (`pos → kv_pos` lines `541, 560` in `qk_norm_rope_kv_append_impl`), add `OPS_KV_POS_CHECK` regression guard in [`scripts/check_cuda_abi.py`](../scripts/check_cuda_abi.py), and add Colab Section 12 PagedAttention T4 benchmark/verification |
+| **`v0.16.1`** *(Patch: CUDA `ops.cu` + Colab)* | `62596db` | — *(hotfix Release CUDA build + T4 suite)* | Hotfix `cuda/ops.cu` (`pos → kv_pos` lines `541, 560`), `OPS_KV_POS_CHECK`, Colab Section 12; T4 `ptxas -v`: **`0 B` stack frame / `0 B` spill** across all 4 paged kernels, `parity` `3/3` PASS |
+| **`v0.16.2`** *(Patch: Paged CUDA prefill & `batch=1`)* | current | — *(PagedAttention CUDA parity fix)* | Fix `acme_flash_attn_prefill_paged` generic fallback (`t_base = blockIdx.y * blockDim.y`), upload `paged_slot_desc_dev` in `run_forward_internal` for non-graph `batch == 1`, add `PAGED_PREFILL_TBASE_CHECK` & 1-tok paged prefill parity checks |
 
 ### Native CUDA Benchmark Progression vs. `llama.cpp`
 
@@ -1088,3 +1089,21 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` on **Google Colab NVIDIA Tesla T4** (units: `tok
   1. **CUDA hotfix ([`cuda/ops.cu`](../cuda/ops.cu)):** Restored `pos → kv_pos` at lines `541` and `560` inside `qk_norm_rope_kv_append_impl` (leaving packed kernels at lines `956, 975, 1208, 1227` on `pos`).
   2. **Static ABI regression guard ([`scripts/check_cuda_abi.py`](../scripts/check_cuda_abi.py)):** Added `OPS_KV_POS_CHECK` verifying `qk_norm_rope_kv_append_impl` never uses `n_ctx + pos` and packed kernels never reference `kv_pos` (`71/71`, `ABI_FAIL=0`, `AUDIT_OVERALL=PASS`).
   3. **Colab T4 PagedAttention verification ([`notebooks/acme_engine_cuda_colab.ipynb`](../notebooks/acme_engine_cuda_colab.ipynb)):** Extended Cell 3 `ptxas -v` to report register/spill stats for the new paged kernels (`flash_attn.cu` & `ops.cu`) and added **Section 12** comparing `--kv-paged` vs `--no-kv-paged` (`--parallel 8`), testing dynamic long context (`> 1024` tokens) + cross-slot prefix sharing, and verifying tight 8-block CUDA preemption recovery (`exact_match`, `0` leaked blocks).
+- **Verified Colab Tesla T4 `v0.16.1` Hardware Results (`5.3 MB` binary, CI `53261025817` & Release `53261031845` green):**
+
+| Kernel / Check (`sm_75`) | Result | Regs / SMEM / Spill |
+|---|---:|---:|
+| `acme_flash_attn_decode_splitk_part_paged_batched` | PASS | `56` regs · `4,128 B` smem · **`0 B` stack / `0 B` spill** |
+| `acme_flash_attn_prefill_paged` | PASS | `179` regs · `17,920 B` smem · **`0 B` stack / `0 B` spill** |
+| `acme_qk_norm_rope_kv_append_paged_batched` | PASS | `55` regs · `4,096 B` smem · **`0 B` stack / `0 B` spill** |
+| `acme_qk_norm_rope_kv_append_paged` | PASS | `54` regs · `4,096 B` smem · **`0 B` stack / `0 B` spill** |
+| `parity` (`[A]/[B]/[C]`) | **3/3 PASS** | `MMQ kv=f16`, `cuBLASLt kv=q8`, `Split-K=0 kv=q8` |
+| `cuda_parity` (`--release`) | `8/9` PASS | Test #9 caught generic fallback `t_base = blockIdx.y * 4u` mismatch (fixed in `v0.16.2`) |
+
+---
+
+### `v0.16.2` — Patch: PagedAttention CUDA Prefill Row Indexing & `batch=1` Slot Descriptor Upload
+- **Fixes both PagedAttention CUDA edge cases identified during `v0.16.1` Colab T4 testing:**
+  1. **Generic paged prefill indexing ([`cuda/flash_attn.cu`](../cuda/flash_attn.cu)):** Changed `const uint32_t t_base = blockIdx.y * 4u;` to `const uint32_t t_base = blockIdx.y * blockDim.y;` inside `acme_flash_attn_prefill_paged` to match the `(32, 8, 1)` launch in `src/gpu_cuda/session/layer.rs` for non-64/128 `head_dim` (fixing `test_cuda_paged_attention_parity_and_batched_graphs` failure `cos=0.999609, max_abs=0.1214` on `selftest` `head_dim = 8` where rows `24..35` were skipped).
+  2. **Non-graph `batch == 1` paged descriptor upload ([`src/gpu_cuda/session/single.rs`](../src/gpu_cuda/session/single.rs)):** Uploaded `paged_slot_desc_dev` inside `CudaSession::run_forward_internal` whenever `batch == 1 && !use_dev_meta && self.is_paged()` so 1-token prefill, chunked prefill tails, and 1-token prefix-cache suffixes always pass a valid `block_table_ptr` and `pos` to `acme_flash_attn_decode_splitk_part_paged_batched` (removing duplicate uploads in `step_gpu`, `step_gpu_topk`, `trace_step_gpu`, and `trace_step_token_gpu`; CUDA Graph paths remain on `update_graph_meta`).
+  3. **Static guard & expanded parity test ([`scripts/check_cuda_abi.py`](../scripts/check_cuda_abi.py), [`tests/cuda_parity.rs`](../tests/cuda_parity.rs)):** Added `PAGED_PREFILL_TBASE_CHECK` (`blockIdx.y * blockDim.y` required, `blockIdx.y * 4u` forbidden inside `acme_flash_attn_prefill_paged`) and expanded `test_cuda_paged_attention_parity_and_batched_graphs` with a fresh 1-token paged prefill check (`p2`, before any `step()`) and a 1-token multi-block continuation prefill check (`p0` at `pos = 36`).

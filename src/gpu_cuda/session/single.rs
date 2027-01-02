@@ -20,6 +20,9 @@ impl CudaSession {
         tap_layers: Option<[usize; 3]>,
         mut trace_out: Option<&mut Vec<LayerTrace>>,
     ) -> Result<()> {
+        if batch == 1 && !use_dev_meta && self.is_paged() {
+            self.upload_paged_slot_desc(start_pos)?;
+        }
         for layer in 0..self.n_gpu_layers {
             self.launch_layer(
                 layer,
@@ -125,7 +128,6 @@ impl CudaSession {
             .exec_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.upload_paged_slot_desc(pos)?;
         f32_slice_to_bytes(embd_row, &mut self.host_bytes);
         self.shared
             .x_buf
@@ -230,7 +232,6 @@ impl CudaSession {
         if let Some(m) = mask {
             self.upload_mask(m)?;
         }
-        self.upload_paged_slot_desc(pos)?;
         f32_slice_to_bytes(embd_row, &mut self.host_bytes);
         self.shared
             .x_buf
@@ -673,7 +674,6 @@ impl CudaSession {
             .exec_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.upload_paged_slot_desc(pos)?;
         f32_slice_to_bytes(embd_row, &mut self.host_bytes);
         self.shared
             .x_buf
@@ -714,7 +714,6 @@ impl CudaSession {
             .exec_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.upload_paged_slot_desc(pos)?;
         self.launch_embed(false, token, 1, 0)?;
         let mut eb = vec![0u8; self.cfg.d_model * 4];
         self.shared

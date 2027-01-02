@@ -800,13 +800,29 @@ mod cuda_hw_tests {
 
             let mut p0 = Session::with_paged_pool(&model, 128, 96, opts.clone()).unwrap();
             let mut p1 = Session::with_shared_paged_slot(&p0, &model, 96, opts.clone()).unwrap();
-            assert!(p0.is_paged_kv() && p1.is_paged_kv());
+            let mut p2 = Session::with_shared_paged_slot(&p0, &model, 96, opts.clone()).unwrap();
+            assert!(p0.is_paged_kv() && p1.is_paged_kv() && p2.is_paged_kv());
             assert_eq!(p0.paged_pool_blocks(), Some(8));
             p0.set_paged_block_table(&bt0).unwrap();
             p1.set_paged_block_table(&bt1).unwrap();
+            p2.set_paged_block_table(&[6]).unwrap();
 
             let mut r0 = Session::with_options(&model, 96, opts.clone()).unwrap();
             let mut r1 = Session::with_options(&model, 96, opts.clone()).unwrap();
+            let mut r2 = Session::with_options(&model, 96, opts.clone()).unwrap();
+
+            // Fresh 1-token paged prefill before any step() (ensures paged_slot_desc_dev is uploaded).
+            let exp_p2 = r2.prefill(&[42]).unwrap().to_vec();
+            let got_p2 = p2.prefill(&[42]).unwrap().to_vec();
+            let max_p2 = exp_p2
+                .iter()
+                .zip(got_p2.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_p2 <= 5e-2,
+                "kv={kv_type:?} fresh 1-tok paged prefill p2 max_abs={max_p2:.4}"
+            );
 
             // Warm Batched CUDA Graphs for paged mode.
             {
@@ -836,6 +852,19 @@ mod cuda_hw_tests {
                     "kv={kv_type:?} prefill {label}: cos={cos:.6} max_abs={max_abs:.4}"
                 );
             }
+
+            // 1-token continuation prefill at multi-block pos=36 (chunked tail batch==1).
+            let exp_p0_tail = r0.prefill(&[19]).unwrap().to_vec();
+            let got_p0_tail = p0.prefill(&[19]).unwrap().to_vec();
+            let max_tail = exp_p0_tail
+                .iter()
+                .zip(got_p0_tail.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_tail <= 5e-2,
+                "kv={kv_type:?} 1-tok continuation prefill p0 max_abs={max_tail:.4}"
+            );
 
             // Single-slot paged decode check.
             let exp_s = r0.step(17).unwrap().to_vec();

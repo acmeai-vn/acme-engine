@@ -64,7 +64,8 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **ACME Engine 
 | **`v0.14.0`** *(SentencePiece / Unigram + Pure NDJSON)* | `d9861df` | — *(mở rộng tokenizer & logging)* | **SentencePiece BPE (`llama`/`spm`) & Unigram Viterbi (`t5`/`unigram`)** (`0` crate mới, byte-fallback `<0xHH>`, XGrammar `VocabTrie`, `<end_of_turn>`) + chuyển cảnh báo `slot_ctx_clamped` sang NDJSON 100% |
 | **`v0.15.0`** *(Chat Templates + Modular Core)* | `7d7440a` | **`Mistral-7B`**: **`1,409.0 / 40.9`** · soak **`0%` lỗi / `+0.11%` RSS** | **Chat template `llama2` / `mistral` / `gemma` + `--template auto` tự nhận diện từ GGUF** + tách `src/gpu_cuda/session/` & `src/cli/` — **`8/8` `cuda_parity` (`6.40s`)**, **`1,204/1,204` NDJSON thuần**, chạy model SentencePiece 7.1B thật đầu tiên trên T4 |
 | **`v0.16.0`** *(PagedAttention)* | `bc77787` | — *(serving KV pool & prefix sharing)* | **PagedAttention (`KV_BLOCK_SIZE = 16`)**: pool dùng chung `CpuPagedKvPool` / `CudaKvPool`, **4 kernel CUDA paged mới (`71/71`)**, băm chuỗi prefix 128-bit, chia sẻ xuyên slot, thu hồi LRU, preemption ẩn, `--kv-paged` / `--no-kv-paged` (mặc định bật), 4 metric Prometheus `acme_kv_*` |
-| **`v0.16.1`** *(Patch: CUDA `ops.cu` + Colab)* | hiện tại | — *(hotfix build CUDA Release + suite T4)* | Vá `cuda/ops.cu` (`pos → kv_pos` dòng `541, 560` trong `qk_norm_rope_kv_append_impl`), thêm guard `OPS_KV_POS_CHECK` vào [`scripts/check_cuda_abi.py`](../scripts/check_cuda_abi.py), và thêm Section 12 kiểm chứng PagedAttention trên Colab T4 |
+| **`v0.16.1`** *(Patch: CUDA `ops.cu` + Colab)* | `62596db` | — *(hotfix build CUDA Release + suite T4)* | Vá `cuda/ops.cu` (`pos → kv_pos` dòng `541, 560`), `OPS_KV_POS_CHECK`, Colab Section 12; T4 `ptxas -v`: **`0 B` stack frame / `0 B` spill** cả 4 kernel paged, `parity` `3/3` PASS |
+| **`v0.16.2`** *(Patch: Paged CUDA prefill & `batch=1`)* | hiện tại | — *(vá parity PagedAttention CUDA)* | Sửa nhánh generic `acme_flash_attn_prefill_paged` (`t_base = blockIdx.y * blockDim.y`), upload `paged_slot_desc_dev` trong `run_forward_internal` cho `batch == 1` non-graph, thêm `PAGED_PREFILL_TBASE_CHECK` & kiểm chứng prefill paged 1 token |
 
 ### Tiến trình benchmark Native CUDA vs. `llama.cpp`
 
@@ -1109,3 +1110,21 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   1. **Hotfix CUDA ([`cuda/ops.cu`](../cuda/ops.cu)):** Đổi lại `pos → kv_pos` tại dòng `541` và `560` trong `qk_norm_rope_kv_append_impl` (giữ nguyên `pos` ở hai kernel packed tại dòng `956, 975, 1208, 1227`).
   2. **Guard kiểm toán tĩnh ([`scripts/check_cuda_abi.py`](../scripts/check_cuda_abi.py)):** Thêm `OPS_KV_POS_CHECK` khóa chặt `qk_norm_rope_kv_append_impl` không dùng `n_ctx + pos` và hai kernel packed không dùng `kv_pos` (`71/71`, `ABI_FAIL=0`, `AUDIT_OVERALL=PASS`).
   3. **Notebook Colab T4 ([`notebooks/acme_engine_cuda_colab.ipynb`](../notebooks/acme_engine_cuda_colab.ipynb)):** Mở rộng báo cáo `ptxas -v` ở Cell 3 cho các kernel paged mới (`flash_attn.cu` & `ops.cu`) và thêm **Section 12** so sánh `--kv-paged` vs `--no-kv-paged` (`--parallel 8`), kiểm tra dynamic long context (`> 1024` token) + chia sẻ prefix xuyên slot, và khôi phục preemption trên pool 8 block CUDA (`exact_match`, `0` block rò rỉ).
+- **Kết quả kiểm chứng thực tế trên Google Colab NVIDIA Tesla T4 `v0.16.1` (binary `5.3 MB`, CI `53261025817` & Release `53261031845` xanh 100%):**
+
+| Kernel / Kiểm thử (`sm_75`) | Kết quả | Regs / SMEM / Spill |
+|---|---:|---:|
+| `acme_flash_attn_decode_splitk_part_paged_batched` | PASS | `56` regs · `4.128 B` smem · **`0 B` stack / `0 B` spill** |
+| `acme_flash_attn_prefill_paged` | PASS | `179` regs · `17.920 B` smem · **`0 B` stack / `0 B` spill** |
+| `acme_qk_norm_rope_kv_append_paged_batched` | PASS | `55` regs · `4.096 B` smem · **`0 B` stack / `0 B` spill** |
+| `acme_qk_norm_rope_kv_append_paged` | PASS | `54` regs · `4.096 B` smem · **`0 B` stack / `0 B` spill** |
+| `parity` (`[A]/[B]/[C]`) | **3/3 PASS** | `MMQ kv=f16`, `cuBLASLt kv=q8`, `Split-K=0 kv=q8` |
+| `cuda_parity` (`--release`) | `8/9` PASS | Test #9 lộ lỗi nhánh generic `t_base = blockIdx.y * 4u` (đã vá ở `v0.16.2`) |
+
+---
+
+### `v0.16.2` — Bản vá: Chỉ số dòng prefill CUDA PagedAttention & upload descriptor `batch=1`
+- **Khắc phục triệt để 2 lỗi biên của PagedAttention CUDA phát hiện từ lượt chạy Colab T4 `v0.16.1`:**
+  1. **Chỉ số dòng nhánh generic paged prefill ([`cuda/flash_attn.cu`](../cuda/flash_attn.cu)):** Đổi `const uint32_t t_base = blockIdx.y * 4u;` sang `const uint32_t t_base = blockIdx.y * blockDim.y;` trong `acme_flash_attn_prefill_paged` cho khớp cấu hình launch `(32, 8, 1)` tại `src/gpu_cuda/session/layer.rs` với `head_dim != 64/128` (vá lỗi `test_cuda_paged_attention_parity_and_batched_graphs`: `cos=0.999609, max_abs=0.1214` trên `selftest` `head_dim = 8` do bỏ sót dòng `24..35`).
+  2. **Upload `paged_slot_desc_dev` cho `batch == 1` non-graph ([`src/gpu_cuda/session/single.rs`](../src/gpu_cuda/session/single.rs)):** Tự động gọi `self.upload_paged_slot_desc(start_pos)?` ngay đầu `CudaSession::run_forward_internal` khi `batch == 1 && !use_dev_meta && self.is_paged()`, đảm bảo prefill 1 token, phần đuôi chunked prefill 1 token và suffix 1 token sau prefix-cache hit luôn truyền đúng `block_table_ptr`/`pos` cho `acme_flash_attn_decode_splitk_part_paged_batched` (bỏ 4 lời gọi trùng lặp ở `step_gpu`, `step_gpu_topk`, `trace_step_gpu`, `trace_step_token_gpu`; đường CUDA Graph vẫn giữ ở `update_graph_meta`).
+  3. **Guard tĩnh & mở rộng test parity ([`scripts/check_cuda_abi.py`](../scripts/check_cuda_abi.py), [`tests/cuda_parity.rs`](../tests/cuda_parity.rs)):** Thêm `PAGED_PREFILL_TBASE_CHECK` (bắt buộc `blockIdx.y * blockDim.y`, cấm `blockIdx.y * 4u` trong `acme_flash_attn_prefill_paged`) và bổ sung vào `test_cuda_paged_attention_parity_and_batched_graphs` bài kiểm tra prefill paged 1 token trên slot mới (`p2`, trước mọi `step()`) cùng prefill tiếp nối 1 token đa block (`p0` tại `pos = 36`).

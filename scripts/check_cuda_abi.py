@@ -233,6 +233,18 @@ for pk in ("acme_qk_norm_rope_kv_append_packed", "acme_qk_norm_rope_kv_append_pa
         kv_pos_bad = True
 print(f"OPS_KV_POS_CHECK={'OK' if not kv_pos_bad else 'FAIL'}")
 
+# 6c. flash_attn.cu `acme_flash_attn_prefill_paged` generic fallback must use `blockIdx.y * blockDim.y`
+fa_txt = cu_texts["flash_attn.cu"]
+pf_idx = fa_txt.find("void acme_flash_attn_prefill_paged(")
+assert pf_idx != -1, "missing acme_flash_attn_prefill_paged"
+pf_end = fa_txt.find("\n}\n", pf_idx)
+pf_body = fa_txt[pf_idx:pf_end] if pf_end != -1 else fa_txt[pf_idx:]
+paged_prefill_tbase_ok = (
+    "blockIdx.y * 4u" not in pf_body
+    and "blockIdx.y * blockDim.y" in pf_body
+)
+print(f"PAGED_PREFILL_TBASE_CHECK={'OK' if paged_prefill_tbase_ok else 'FAIL'}")
+
 # 7. Docs hygiene check
 living_docs = [
     "README.md",
@@ -265,6 +277,7 @@ ok = (
     and not abi_fails
     and not q6k_align_bad
     and not kv_pos_bad
+    and paged_prefill_tbase_ok
     and not legacy_hits
     and not ver_headers
 )
