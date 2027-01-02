@@ -62,7 +62,7 @@ Tài liệu này theo dõi đầy đủ từng phiên bản của **ACME Engine 
 | **`v0.12.6`** *(Non-blocking Speculative Streaming)* | `932c5d9` | — *(serving scheduler & ổn định)* | Tách `start_session` + `step_round` cho cả 3 chế độ (`--draft-model`, `--draft-ngram`, `--eagle3`), stream token từng vòng, huỷ sớm & xen kẽ slot không chặn + vá `STORE_TILE` Vulkan (`7f630ca`) & `ThreadPool` panic propagation (`948d5a2`) |
 | **`v0.13.0`** *(Production Serving Ops Pack)* | `f6ef851` | — *(vận hành HTTP/SSE & soak)* | **HTTP/1.1 Keep-Alive** (`--keep-alive-timeout-ms`, `--keep-alive-max-requests`), **per-request inference timeout** (`--request-timeout-ms` → `504`), **structured NDJSON logs** (`--log-json`), 2 metric `acme_*` mới & script soak [`tools/soak_serve.py`](../tools/soak_serve.py) |
 | **`v0.14.0`** *(SentencePiece / Unigram + Pure NDJSON)* | `d9861df` | — *(mở rộng tokenizer & logging)* | **SentencePiece BPE (`llama`/`spm`) & Unigram Viterbi (`t5`/`unigram`)** (`0` crate mới, byte-fallback `<0xHH>`, XGrammar `VocabTrie`, `<end_of_turn>`) + chuyển cảnh báo `slot_ctx_clamped` sang NDJSON 100% |
-| **`v0.15.0`** *(Chat Templates + Modular Core)* | hiện tại | — *(template & tái cấu trúc module)* | **Chat template `llama2` / `mistral` / `gemma` + `--template auto` tự nhận diện từ GGUF** (`generate`, `chat`, `serve`, `inspect`) + tách `src/gpu_cuda/session/` (6 module) & `src/cli/` (6 module) |
+| **`v0.15.0`** *(Chat Templates + Modular Core)* | `7d7440a` | **`Mistral-7B`**: **`1,409.0 / 40.9`** · soak **`0%` lỗi / `+0.11%` RSS** | **Chat template `llama2` / `mistral` / `gemma` + `--template auto` tự nhận diện từ GGUF** + tách `src/gpu_cuda/session/` & `src/cli/` — **`8/8` `cuda_parity` (`6.40s`)**, **`1,204/1,204` NDJSON thuần**, chạy model SentencePiece 7.1B thật đầu tiên trên T4 |
 
 ### Tiến trình benchmark Native CUDA vs. `llama.cpp`
 
@@ -1081,3 +1081,11 @@ Model: `Qwen3-0.6B-Q4_K_M.gguf` trên **Google Colab NVIDIA Tesla T4** (đơn v�
   2. **Tách `src/gpu_cuda/session.rs` → `src/gpu_cuda/session/` (6 module):** Tách file 4.490 dòng thành `mod.rs`, `kernels.rs`, `layer.rs`, `single.rs`, `eagle.rs`, `batched.rs` (giữ nguyên toàn bộ public API) và cập nhật [`scripts/check_cuda_abi.py`](../scripts/check_cuda_abi.py) kiểm toán toàn thư mục (`67/67` kernel, `ABI_FAIL=0`).
   3. **Tách `src/main.rs` → `src/main.rs` + `src/cli/` (6 module):** Thu gọn `src/main.rs` từ 2.908 dòng xuống bộ điều phối 51 dòng, tách `src/cli/{mod,options,generate,bench,inspect,tools}.rs`.
   4. **Kiểm thử ([`src/tokenizer/template.rs`](../src/tokenizer/template.rs), [`src/cli/options.rs`](../src/cli/options.rs), [`tests/gguf_parse.rs`](../tests/gguf_parse.rs), [`tests/server_hardening.rs`](../tests/server_hardening.rs)):** Thêm unit test render/detect `llama2`/`mistral`/`gemma`/`auto`, test parse cờ CLI, test tự nhận diện GGUF và test tích hợp `/v1/chat/completions` tự nhận diện Mistral.
+- **Kết quả kiểm chứng thực tế trên Google Colab NVIDIA Tesla T4 (`acme-engine 0.15.0`, binary `5.0 MB`, `0 B` stack frame / `0 B` spill trên `flash_attn.cu` & `mmq_dp4a.cu`):**
+
+| Hạng mục / Kịch bản | Kết quả | Ghi chú |
+|---|---:|---|
+| **`parity` (`MMQ kv=f16`, `cuBLASLt kv=q8`, `Split-K=0 kv=q8`)** | **3/3 PASS** | `MMQ kv=f16 logits 1-cos = 3.38e-10`, `top5 = 5/5` |
+| **Bộ test phần cứng `cuda_parity` (`--release`)** | **`8/8` PASS (`6.40s`)** | Xác nhận 0 hồi quy sau khi tách `src/gpu_cuda/session/` thành 6 module |
+| **Soak test CUDA 60s (`Qwen3-0.6B-Q4_K_M`, `--parallel 4 --log-json`)** | **`1,192` req (`0` lỗi, `0.00%`)** | `1,154` OK / `38` hủy / `741` Keep-Alive / `0` timeout · `P50/P95/P99 = 202.61/244.58/306.45 ms` · `slots_busy=0` · **`RSS +0.11%`** · **`1,204/1,204` dòng NDJSON hợp lệ** (`ready in 1.57s`) |
+| **`Mistral-7B-Instruct-v0.3-Q4_K_M` (`pp512/tg128`, 3 lượt, `kv=q8`)** | **`1,409.0 ± 2.7 / 40.9 ± 0.1 tok/s`** | `TTFT 363.4 ± 0.7 ms`, `TPOT 24.45 ± 0.12 ms` (`p99 24.98 ms`), `kv=72.0 MB`, `rss=8,802 MB`; `inspect` nhận đúng `chat_template: mistral`, `0` tensor thiếu hỗ trợ; `generate` & `serve` `/v1/chat/completions` (`--template auto --llamacpp-layout`) trả HTTP `200` mạch lạc |

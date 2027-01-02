@@ -115,7 +115,7 @@ Ngoài lượng tử hóa cố định (`acme-engine quantize --type ...`), bộ
 | **`v0.12.6`** | **Speculative streaming không chặn theo từng vòng (`start_session` + `step_round` cho `--draft-model`/`--draft-ngram`/`--eagle3`, huỷ sớm & xen kẽ slot) + vá `STORE_TILE` Vulkan & `ThreadPool` panic propagation** | Đã kiểm chứng CPU/CI (`tests/server_hardening.rs` 10/10) | Đã kiểm chứng |
 | **`v0.13.0`** | **HTTP/1.1 Keep-Alive + per-request inference timeout (`504`) + structured NDJSON logs (`--log-json`) + metrics `keepalive`/`timed_out` + [`tools/soak_serve.py`](../tools/soak_serve.py)** | Đã kiểm chứng CPU/local (`tests/server_hardening.rs` 13/13) | Đã kiểm chứng |
 | **`v0.14.0`** | **SentencePiece BPE (`llama`/`spm`) & Unigram Viterbi (`t5`/`unigram`) (`<0xHH>` fallback, XGrammar `VocabTrie`) + cảnh báo `slot_ctx_clamped` NDJSON** | `d9861df` | Đã kiểm chứng |
-| **`v0.15.0`** | **Chat template `llama2` / `mistral` / `gemma` + `--template auto` tự nhận diện từ GGUF + tách `src/gpu_cuda/session/` (6 module) & `src/cli/` (6 module)** | Đã kiểm chứng CPU/local | **Hiện tại** |
+| **`v0.15.0`** | **Chat template `llama2` / `mistral` / `gemma` + `--template auto` tự nhận diện từ GGUF + tách `src/gpu_cuda/session/` (6 module) & `src/cli/` (6 module)** | Đã kiểm chứng Colab T4 (**`8/8` parity**, soak 60s **`0%` lỗi / `+0.11%` RSS**, **`Mistral-7B` `1,409.0 / 40.9 tok/s`**) | **Hiện tại** |
 
 ---
 

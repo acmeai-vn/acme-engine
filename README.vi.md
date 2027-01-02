@@ -63,6 +63,8 @@
 | **`KVBits r=64` (`ctx=2304`, `pp2048 / tg128`)** | **`4.4 MB` KV**, **`1,753.3 / 135.7 tok/s`** | — | **Nén KV `56.9×`** (`TPOT p50 = 7.34 ms`) |
 | **Serve đa luồng `--parallel 8` (`c=1/4/8`, `kv=q8`)** | **`278.5 / 605.8 / 809.0 tok/s`** *(`12.64 req/s`, `ready in 1.51s`, `0` lỗi)* | — | **`+173.7%` (`2.74×`) ở `c=4`, `+228.3%` (`3.28×`) ở `c=8`** vs `v0.11.4` (`TTFT p99 -62.4%` vs `v0.12.3`) |
 | **`Qwen3-4B-Q4_K_M` (`kv=q8`, `pp512 / tg128`, 3 lượt)** | **`2,412.6 ± 48.0 / 60.0 ± 0.3 tok/s`** *(`v0.11.3` peak pp: `2,636.7`)* | `1,939.74 / 48.85 tok/s` *(`-d 512`; `-d 0`: `52.20`)* | **`+24.4%` pp / `+22.8%` tg đúng độ sâu KV** (**`+14.9%` vs `-d 0`**) |
+| **`Mistral-7B-Instruct-v0.3-Q4_K_M` (`kv=q8`, `--template auto --llamacpp-layout`, 3 lượt)** | **`1,409.0 ± 2.7 / 40.9 ± 0.1 tok/s`** | — | `TTFT 363.4 ms`, `TPOT p50 24.43 ms`, tự nhận diện SentencePiece BPE + `[INST]`, HTTP `200` `/v1/chat/completions` |
+| **Soak test CUDA 60s (`Qwen3-0.6B`, `--parallel 4 --log-json`)** | **`1,192` req (`0` lỗi, `741` Keep-Alive, `RSS +0.11%`, `1,204/1,204` NDJSON hợp lệ)** | — | `P50/P95/P99 = 202.6/244.6/306.5 ms`, `slots_busy=0`, `ready in 1.57s` |
 
 > Số liệu gốc & lệnh tái lập nằm tại [`benchmarks/`](benchmarks/README.md) ([`v0.12.4_colab_t4_qwen3_0.6b.json`](benchmarks/v0.12.4_colab_t4_qwen3_0.6b.json)). Tiến trình chi tiết từng phiên bản xem tại [`docs/changelog.vi.md`](docs/changelog.vi.md).
 
@@ -137,9 +139,9 @@ Internet → Cloudflare / Nginx / Caddy (TLS + Rate Limit) → acme-engine serve
 
 ## Backend NVIDIA CUDA gốc (`sm_75+`)
 
-Triển khai đúng kiến trúc 0-dependency học từ [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs): feature **`gpu-cuda = []`** (0 crate mới, 0 proc-macro), biên dịch `.fatbin` + PTX đa kiến trúc qua [`build.rs`](build.rs) & [`src/cuda_build_spec.rs`](src/cuda_build_spec.rs) (`ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`), FFI trực tiếp `libcuda` + `libcublasLt` cô lập trong [`src/gpu_cuda/`](src/gpu_cuda/) với **6 module `.cu`** ([`cuda/`](cuda/): `mmq_dp4a.cu`, `prefill_gemm.cu`, `flash_attn.cu`, `kvbits_cuda.cu`, `ops.cu`, `eagle_cuda.cu` — **`63` kernel**), **`CUDA Graphs` (`cuGraphLaunch`)** mặc định cho decode `B=1` (`ACME_CUDA_GRAPHS=0` để tắt), `ACME_CUDA_PREFILL_MODE=auto|mmq|cublas`, và `--gpu-backend auto|cuda|vulkan|wgpu`.
+Triển khai đúng kiến trúc 0-dependency học từ [`jepa-rs`](https://github.com/acmeai-vn/jepa-rs): feature **`gpu-cuda = []`** (0 crate mới, 0 proc-macro), biên dịch `.fatbin` + PTX đa kiến trúc qua [`build.rs`](build.rs) & [`src/cuda_build_spec.rs`](src/cuda_build_spec.rs) (`ACME_CUDA_ARCHS`, `ACME_CUDA_CHECK_ONLY=1`), FFI trực tiếp `libcuda` + `libcublasLt` cô lập trong [`src/gpu_cuda/`](src/gpu_cuda/) với **6 module `.cu`** ([`cuda/`](cuda/): `mmq_dp4a.cu`, `prefill_gemm.cu`, `flash_attn.cu`, `kvbits_cuda.cu`, `ops.cu`, `eagle_cuda.cu` — **`67` kernel**), **`CUDA Graphs` (`cuGraphLaunch`)** mặc định cho decode `B=1` (`ACME_CUDA_GRAPHS=0` để tắt), `ACME_CUDA_PREFILL_MODE=auto|mmq|cublas`, và `--gpu-backend auto|cuda|vulkan|wgpu`.
 
-Chạy `./scripts/build_cuda.sh` hoặc mở [Colab 1-click](notebooks/acme_engine_cuda_colab.ipynb) trên máy có GPU NVIDIA (T4 `sm_75` tới RTX 50xx `sm_120`) để biên dịch `.fatbin` và kiểm chứng `acme-engine parity --ref cpu --cand cuda`. *(Đã xác minh **`6/6` `cuda_parity` PASS** trên Google Colab NVIDIA Tesla T4 với `1-cos = 3.38e-10`, cùng `ACME_CUDA_CHECK_ONLY=1` trên 7 target `clippy`, `0` proc-macro và kiểm đếm `63/63` ký hiệu kernel.)*
+Chạy `./scripts/build_cuda.sh` hoặc mở [Colab 1-click](notebooks/acme_engine_cuda_colab.ipynb) trên máy có GPU NVIDIA (T4 `sm_75` tới RTX 50xx `sm_120`) để biên dịch `.fatbin` và kiểm chứng `acme-engine parity --ref cpu --cand cuda`. *(Đã xác minh **`8/8` `cuda_parity` PASS** trên Google Colab NVIDIA Tesla T4 với `1-cos = 3.38e-10`, soak test 60s `0%` lỗi / `+0.11%` RSS, **`Mistral-7B-Instruct-v0.3-Q4_K_M` `1,409.0 / 40.9 tok/s`**, cùng `ACME_CUDA_CHECK_ONLY=1` trên `clippy`, `0` proc-macro và kiểm đếm `67/67` ký hiệu kernel.)*
 
 ---
 

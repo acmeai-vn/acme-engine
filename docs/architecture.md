@@ -115,7 +115,7 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 | **`v0.12.6`** | **Non-blocking per-round speculative streaming (`start_session` + `step_round` for `--draft-model`/`--draft-ngram`/`--eagle3`, early cancel & multi-slot interleaving) + Vulkan `STORE_TILE` & `ThreadPool` panic propagation** | CPU/CI verified (`tests/server_hardening.rs` 10/10) | Verified |
 | **`v0.13.0`** | **HTTP/1.1 Keep-Alive + per-request inference timeout (`504`) + structured NDJSON logs (`--log-json`) + `keepalive`/`timed_out` metrics + [`tools/soak_serve.py`](../tools/soak_serve.py)** | CPU/local verified (`tests/server_hardening.rs` 13/13) | Verified |
 | **`v0.14.0`** | **SentencePiece BPE (`llama`/`spm`) & Unigram Viterbi (`t5`/`unigram`) (`<0xHH>` fallback, XGrammar `VocabTrie`) + pure NDJSON `slot_ctx_clamped` warning** | `d9861df` | Verified |
-| **`v0.15.0`** | **`llama2` / `mistral` / `gemma` chat templates + `--template auto` GGUF auto-detection + modular `src/gpu_cuda/session/` (6 modules) & `src/cli/` (6 modules)** | CPU/local verified | **Current** |
+| **`v0.15.0`** | **`llama2` / `mistral` / `gemma` chat templates + `--template auto` GGUF auto-detection + modular `src/gpu_cuda/session/` (6 modules) & `src/cli/` (6 modules)** | Colab T4 verified (**`8/8` parity**, 60s soak **`0%` err / `+0.11%` RSS**, **`Mistral-7B` `1,409.0 / 40.9 tok/s`**) | **Current** |
 
 ---
 
