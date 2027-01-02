@@ -26,7 +26,7 @@ use crate::speculative::{
     MIN_NGRAM_N,
 };
 use crate::thread_pool::ThreadPool;
-use crate::tokenizer::Bpe;
+use crate::tokenizer::{Bpe, Template};
 
 pub const DEFAULT_PARALLEL_SLOTS: usize = 4;
 pub const MAX_PARALLEL_SLOTS: usize = 16;
@@ -88,6 +88,7 @@ pub struct ModelSummary {
     pub slot_ctx: usize,
     pub clamped_from_slot_ctx: Option<usize>,
     pub parallel: usize,
+    pub detected_template: Template,
 }
 
 /// Ngữ pháp đính kèm mỗi request (đã biên dịch trước ở HTTP handler để trả 400 sớm).
@@ -532,6 +533,7 @@ fn run_worker(
         slot_ctx,
         clamped_from_slot_ctx,
         parallel: cfg.parallel,
+        detected_template: bpe.detected_template(),
     };
     let _ = init_tx.send(Ok(summary));
 

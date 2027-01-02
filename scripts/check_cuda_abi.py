@@ -124,8 +124,17 @@ for k, exp in expected_abi.items():
     if got is None or got[1] != exp:
         abi_fails.append((k, exp, got))
 
-with open(os.path.join(ROOT, "src", "gpu_cuda", "session.rs"), "r", encoding="utf-8") as fh:
-    sess = fh.read()
+sess_dir = os.path.join(ROOT, "src", "gpu_cuda", "session")
+if os.path.isdir(sess_dir):
+    sess_parts = []
+    for f in sorted(os.listdir(sess_dir)):
+        if f.endswith(".rs"):
+            with open(os.path.join(sess_dir, f), "r", encoding="utf-8") as fh:
+                sess_parts.append(fh.read())
+    sess = "\n".join(sess_parts)
+else:
+    with open(os.path.join(ROOT, "src", "gpu_cuda", "session.rs"), "r", encoding="utf-8") as fh:
+        sess = fh.read()
 with open(os.path.join(ROOT, "src", "gpu_cuda", "eagle.rs"), "r", encoding="utf-8") as fh:
     eag = fh.read()
 

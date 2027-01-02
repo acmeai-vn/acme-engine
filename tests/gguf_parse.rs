@@ -292,3 +292,118 @@ fn gguf_loads_sentencepiece_llama_and_unigram_models() {
         std::fs::remove_file(&path).ok();
     }
 }
+
+#[test]
+fn gguf_detects_chat_templates_accurately() {
+    use acme_engine::tokenizer::spm::{
+        TOKEN_TYPE_BYTE, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL, TOKEN_TYPE_UNKNOWN,
+    };
+    use acme_engine::tokenizer::Template;
+
+    let make_spm_tokens = |extra: &[&str]| {
+        let mut tokens = vec!["<unk>".to_string(), "<s>".to_string(), "</s>".to_string()];
+        let mut scores = vec![0.0f32, 0.0, 0.0];
+        let mut types = vec![TOKEN_TYPE_UNKNOWN, TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL];
+        for b in 0u8..=255 {
+            tokens.push(format!("<0x{b:02X}>"));
+            scores.push(-100.0);
+            types.push(TOKEN_TYPE_BYTE);
+        }
+        for tok in extra {
+            tokens.push((*tok).to_string());
+            scores.push(0.0);
+            types.push(TOKEN_TYPE_NORMAL);
+        }
+        (tokens, scores, types)
+    };
+
+    // 1. Mistral via [INST] chat_template
+    let (toks, scores, types) = make_spm_tokens(&["▁hi"]);
+    let b1 = Builder::new()
+        .kv_str("general.architecture", "llama")
+        .kv_str("general.name", "Mistral-7B-Instruct-v0.3")
+        .kv_str("tokenizer.ggml.model", "llama")
+        .kv_str(
+            "tokenizer.chat_template",
+            "{{ bos_token }}[INST] {{ content }} [/INST]",
+        )
+        .kv_strs("tokenizer.ggml.tokens", toks)
+        .kv_f32s("tokenizer.ggml.scores", scores)
+        .kv_i32s("tokenizer.ggml.token_type", types)
+        .kv_u32("tokenizer.ggml.bos_token_id", 1)
+        .kv_u32("tokenizer.ggml.eos_token_id", 2)
+        .build(32);
+    let p1 = write_tmp("tpl_mistral", &b1);
+    let g1 = GgufFile::open(&p1).unwrap();
+    assert_eq!(Template::detect_from_gguf(&g1), Template::Mistral);
+    assert_eq!(
+        Bpe::from_gguf(&g1).unwrap().detected_template(),
+        Template::Mistral
+    );
+    std::fs::remove_file(&p1).ok();
+
+    // 2. Llama-2 via <<SYS>> chat_template
+    let (toks, scores, types) = make_spm_tokens(&["▁hi"]);
+    let b2 = Builder::new()
+        .kv_str("general.architecture", "llama")
+        .kv_str("tokenizer.ggml.model", "llama")
+        .kv_str(
+            "tokenizer.chat_template",
+            "[INST] <<SYS>>\n{{ sys }}\n<</SYS>>\n\n{{ msg }} [/INST]",
+        )
+        .kv_strs("tokenizer.ggml.tokens", toks)
+        .kv_f32s("tokenizer.ggml.scores", scores)
+        .kv_i32s("tokenizer.ggml.token_type", types)
+        .kv_u32("tokenizer.ggml.bos_token_id", 1)
+        .kv_u32("tokenizer.ggml.eos_token_id", 2)
+        .build(32);
+    let p2 = write_tmp("tpl_llama2", &b2);
+    let g2 = GgufFile::open(&p2).unwrap();
+    assert_eq!(Template::detect_from_gguf(&g2), Template::Llama2);
+    assert_eq!(
+        Bpe::from_gguf(&g2).unwrap().detected_template(),
+        Template::Llama2
+    );
+    std::fs::remove_file(&p2).ok();
+
+    // 3. Gemma via architecture + <start_of_turn>
+    let (toks, scores, types) = make_spm_tokens(&["<start_of_turn>", "<end_of_turn>"]);
+    let b3 = Builder::new()
+        .kv_str("general.architecture", "gemma2")
+        .kv_str("tokenizer.ggml.model", "llama")
+        .kv_strs("tokenizer.ggml.tokens", toks)
+        .kv_f32s("tokenizer.ggml.scores", scores)
+        .kv_i32s("tokenizer.ggml.token_type", types)
+        .kv_u32("tokenizer.ggml.bos_token_id", 1)
+        .kv_u32("tokenizer.ggml.eos_token_id", 2)
+        .build(32);
+    let p3 = write_tmp("tpl_gemma", &b3);
+    let g3 = GgufFile::open(&p3).unwrap();
+    assert_eq!(Template::detect_from_gguf(&g3), Template::Gemma);
+    assert_eq!(
+        Bpe::from_gguf(&g3).unwrap().detected_template(),
+        Template::Gemma
+    );
+    std::fs::remove_file(&p3).ok();
+
+    // 4. ChatML explicit
+    let (toks, scores, types) = make_spm_tokens(&["<|im_start|>", "<|im_end|>"]);
+    let b4 = Builder::new()
+        .kv_str("general.architecture", "qwen3")
+        .kv_str("tokenizer.chat_template", "chatml")
+        .kv_str("tokenizer.ggml.model", "llama")
+        .kv_strs("tokenizer.ggml.tokens", toks)
+        .kv_f32s("tokenizer.ggml.scores", scores)
+        .kv_i32s("tokenizer.ggml.token_type", types)
+        .kv_u32("tokenizer.ggml.bos_token_id", 1)
+        .kv_u32("tokenizer.ggml.eos_token_id", 2)
+        .build(32);
+    let p4 = write_tmp("tpl_chatml", &b4);
+    let g4 = GgufFile::open(&p4).unwrap();
+    assert_eq!(Template::detect_from_gguf(&g4), Template::ChatMl);
+    assert_eq!(
+        Bpe::from_gguf(&g4).unwrap().detected_template(),
+        Template::ChatMl
+    );
+    std::fs::remove_file(&p4).ok();
+}

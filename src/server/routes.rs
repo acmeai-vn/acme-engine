@@ -100,7 +100,7 @@ impl ServerConfig {
             cors_origin: None,
             enable_metrics: false,
             guardrail_path: None,
-            template: Template::ChatMl,
+            template: Template::Auto,
             default_max_tokens: None,
             session_opts: SessionOptions::default(),
         }
@@ -214,6 +214,7 @@ pub fn start_server(cfg: ServerConfig) -> Result<RunningServer> {
     })?;
 
     let summary = sched.summary.clone();
+    let resolved_template = cfg.template.resolve(summary.detected_template);
     let metrics = Arc::clone(&sched.metrics);
     let shutdown = Arc::new(AtomicBool::new(false));
     let cors_clone = cfg.cors_origin.clone();
@@ -226,7 +227,7 @@ pub fn start_server(cfg: ServerConfig) -> Result<RunningServer> {
         cors_origin: cfg.cors_origin,
         enable_metrics: cfg.enable_metrics,
         guardrail,
-        template: cfg.template,
+        template: resolved_template,
         default_max_tokens: cfg.default_max_tokens,
         request_timeout_ms: cfg.request_timeout_ms,
         logger,
@@ -767,6 +768,7 @@ fn handle_chat_completions(
         &RenderOptions {
             template: router.template,
             add_generation_prompt: true,
+            bos: router.template.wants_leading_bos(),
             ..Default::default()
         },
     );

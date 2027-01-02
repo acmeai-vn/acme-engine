@@ -970,3 +970,126 @@ fn structured_json_logging_emits_valid_ndjson_records() {
 
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn server_auto_detects_mistral_template_and_serves_chat() {
+    use acme_engine::testkit::Builder;
+    use acme_engine::tokenizer::spm::{
+        TOKEN_TYPE_BYTE, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL, TOKEN_TYPE_UNKNOWN,
+    };
+    use acme_engine::tokenizer::Template;
+
+    let d = 32usize;
+    let heads = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = 8usize;
+    let q = heads * head_dim;
+    let kv = kv_heads * head_dim;
+    let i = 64usize;
+    let ctx = 256usize;
+
+    let mut tokens = vec!["<unk>".to_string(), "<s>".to_string(), "</s>".to_string()];
+    let mut scores = vec![0.0f32, 0.0, 0.0];
+    let mut types = vec![TOKEN_TYPE_UNKNOWN, TOKEN_TYPE_CONTROL, TOKEN_TYPE_CONTROL];
+    for b in 0u8..=255 {
+        tokens.push(format!("<0x{b:02X}>"));
+        scores.push(-100.0);
+        types.push(TOKEN_TYPE_BYTE);
+    }
+    for tok in ["▁", "[INST]", "[/INST]", "▁hi"] {
+        tokens.push(tok.to_string());
+        scores.push(-0.5);
+        types.push(if tok.starts_with('[') {
+            TOKEN_TYPE_CONTROL
+        } else {
+            TOKEN_TYPE_NORMAL
+        });
+    }
+    let v = tokens.len();
+
+    let small = |k: usize| -> f32 { ((k * 2654435761 % 1000) as f32 / 5000.0) - 0.1 };
+    let ones = |_: usize| -> f32 { 1.0 };
+
+    let bytes = Builder::new()
+        .kv_str("general.architecture", "llama")
+        .kv_str("general.name", "Mistral-7B-Instruct-selftest")
+        .kv_u32("llama.block_count", 1)
+        .kv_u32("llama.embedding_length", d as u32)
+        .kv_u32("llama.feed_forward_length", i as u32)
+        .kv_u32("llama.attention.head_count", heads as u32)
+        .kv_u32("llama.attention.head_count_kv", kv_heads as u32)
+        .kv_u32("llama.attention.key_length", head_dim as u32)
+        .kv_u32("llama.attention.value_length", head_dim as u32)
+        .kv_f32("llama.attention.layer_norm_rms_epsilon", 1e-6)
+        .kv_f32("llama.rope.freq_base", 1e4)
+        .kv_u32("llama.rope.dimension_count", head_dim as u32)
+        .kv_u32("llama.context_length", ctx as u32)
+        .kv_u32("llama.vocab_size", v as u32)
+        .kv_bool("llama.attention.qk_norm", false)
+        .kv_bool("llama.tie_word_embeddings", true)
+        .kv_str("tokenizer.ggml.model", "llama")
+        .kv_str(
+            "tokenizer.chat_template",
+            "{{ bos_token }}[INST] {{ content }} [/INST]",
+        )
+        .kv_strs("tokenizer.ggml.tokens", tokens)
+        .kv_f32s("tokenizer.ggml.scores", scores)
+        .kv_i32s("tokenizer.ggml.token_type", types)
+        .kv_u32("tokenizer.ggml.bos_token_id", 1)
+        .kv_u32("tokenizer.ggml.eos_token_id", 2)
+        .kv_u32("tokenizer.ggml.unknown_token_id", 0)
+        .kv_bool("tokenizer.ggml.add_space_prefix", true)
+        .f32_tensor("token_embd.weight", vec![v, d], small)
+        .f32_tensor("output_norm.weight", vec![d], ones)
+        .f32_tensor("blk.0.attn_norm.weight", vec![d], ones)
+        .f16_tensor("blk.0.attn_q.weight", vec![q, d], small)
+        .f16_tensor("blk.0.attn_k.weight", vec![kv, d], small)
+        .f16_tensor("blk.0.attn_v.weight", vec![kv, d], small)
+        .f16_tensor("blk.0.attn_output.weight", vec![d, q], small)
+        .f32_tensor("blk.0.ffn_norm.weight", vec![d], ones)
+        .f16_tensor("blk.0.ffn_gate.weight", vec![i, d], small)
+        .f16_tensor("blk.0.ffn_up.weight", vec![i, d], small)
+        .f16_tensor("blk.0.ffn_down.weight", vec![d, i], small)
+        .build(32);
+
+    let tmp = std::env::temp_dir().join(format!("acme_mistral_auto_{}.gguf", std::process::id()));
+    std::fs::write(&tmp, bytes).unwrap();
+
+    let mut cfg = ServerConfig::with_defaults(tmp.clone(), "mistral-auto".into());
+    assert_eq!(cfg.template, Template::Auto);
+    cfg.port = 0;
+    cfg.parallel = 1;
+    cfg.total_ctx = 256;
+    cfg.session_opts = SessionOptions {
+        device: DeviceMode::Cpu,
+        ..Default::default()
+    };
+    let mut srv = start_server(cfg).unwrap();
+    assert_eq!(srv.summary.detected_template, Template::Mistral);
+
+    let payload = JsonValue::object([
+        ("model", JsonValue::String("mistral-auto".into())),
+        (
+            "messages",
+            JsonValue::Array(vec![JsonValue::object([
+                ("role", JsonValue::String("user".into())),
+                ("content", JsonValue::String("hi".into())),
+            ])]),
+        ),
+        ("max_tokens", JsonValue::Number(4.0)),
+        ("temperature", JsonValue::Number(0.0)),
+    ])
+    .to_json_string();
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        srv.addr,
+        payload.len()
+    );
+    let (st, _, body) = http_send_raw(srv.addr, req.as_bytes());
+    assert_eq!(st, 200, "body={body}");
+    let parsed = parse_json(&body).expect("valid chat response json");
+    assert!(parsed.get("choices").is_some());
+
+    srv.stop();
+    let _ = std::fs::remove_file(&tmp);
+}

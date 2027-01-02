@@ -19,6 +19,7 @@ use super::spm::{
     self, decode_spm_token_bytes, encode_spm_bpe, encode_spm_unigram, parse_byte_fallback_token,
     SpmData, TOKEN_TYPE_CONTROL, TOKEN_TYPE_UNKNOWN, TOKEN_TYPE_UNUSED, TOKEN_TYPE_USER_DEFINED,
 };
+use super::template::Template;
 
 /// Giới hạn số mảnh BPE được lưu cache (spec §8.3).
 const MAX_CACHE_ENTRIES: usize = 10_000;
@@ -42,6 +43,7 @@ pub struct Bpe {
     /// Cache mảnh lặp lại, giới hạn `MAX_CACHE_ENTRIES` phần tử.
     cache: Mutex<HashMap<String, Vec<u32>>>,
     stop_ids: Vec<u32>,
+    detected_template: Template,
     pub bos: u32,
     pub eos: u32,
 }
@@ -51,6 +53,7 @@ impl std::fmt::Debug for Bpe {
         // Không in toàn bộ bảng từ (hàng trăm nghìn phần tử).
         f.debug_struct("Bpe")
             .field("kind", &self.model_kind())
+            .field("template", &self.detected_template.as_str())
             .field("vocab_len", &self.vocab.len())
             .field("merges", &self.ranks.len())
             .field("specials", &self.specials.len())
@@ -139,6 +142,12 @@ impl Bpe {
             }
         }
 
+        let detected_template = if token_to_id.contains_key("<start_of_turn>") {
+            Template::Gemma
+        } else {
+            Template::ChatMl
+        };
+
         Ok(Self {
             kind: TokenizerKind::Gpt2Bpe,
             vocab,
@@ -148,6 +157,7 @@ impl Bpe {
             byte_ids,
             cache: Mutex::new(HashMap::new()),
             stop_ids,
+            detected_template,
             bos,
             eos,
         })
@@ -210,6 +220,14 @@ impl Bpe {
             }
         }
 
+        let detected_template = if token_to_id.contains_key("<start_of_turn>") {
+            Template::Gemma
+        } else if token_to_id.contains_key("<|im_start|>") {
+            Template::ChatMl
+        } else {
+            Template::Llama2
+        };
+
         let byte_ids = spm.byte_ids;
         let kind = if unigram {
             TokenizerKind::SpmUnigram(spm)
@@ -226,9 +244,14 @@ impl Bpe {
             byte_ids,
             cache: Mutex::new(HashMap::new()),
             stop_ids,
+            detected_template,
             bos,
             eos,
         })
+    }
+
+    pub fn detected_template(&self) -> Template {
+        self.detected_template
     }
 
     pub fn model_kind(&self) -> &'static str {
@@ -263,13 +286,13 @@ impl Bpe {
             .unwrap_or(0);
         let eos = m.opt_u32("tokenizer.ggml.eos_token_id").unwrap_or(bos);
 
-        match model_kind {
+        let mut bpe = match model_kind {
             "gpt2" => {
                 let merges = match m.get("tokenizer.ggml.merges") {
                     Some(v) => string_array(v).unwrap_or_default(),
                     None => Vec::new(),
                 };
-                Self::new(vocab, &merges, token_types.as_deref(), bos, eos)
+                Self::new(vocab, &merges, token_types.as_deref(), bos, eos)?
             }
             "llama" | "spm" | "t5" | "unigram" => {
                 let scores = m.get("tokenizer.ggml.scores").and_then(|v| match v {
@@ -282,7 +305,9 @@ impl Bpe {
                     _ => None,
                 });
                 let unk = m.opt_u32("tokenizer.ggml.unknown_token_id").unwrap_or(0);
-                let add_space_prefix = m.opt_bool("tokenizer.ggml.add_space_prefix").unwrap_or(true);
+                let add_space_prefix = m
+                    .opt_bool("tokenizer.ggml.add_space_prefix")
+                    .unwrap_or(true);
                 let unigram = matches!(model_kind, "t5" | "unigram");
                 Self::new_spm(
                     vocab,
@@ -293,12 +318,16 @@ impl Bpe {
                     unk,
                     add_space_prefix,
                     unigram,
-                )
+                )?
             }
-            other => Err(AppError::Tokenizer(format!(
-                "tokenizer.ggml.model = `{other}` không hỗ trợ (hỗ trợ: gpt2, llama, spm, t5, unigram)"
-            ))),
-        }
+            other => {
+                return Err(AppError::Tokenizer(format!(
+                    "tokenizer.ggml.model = `{other}` không hỗ trợ (hỗ trợ: gpt2, llama, spm, t5, unigram)"
+                )));
+            }
+        };
+        bpe.detected_template = Template::detect_from_gguf(g);
+        Ok(bpe)
     }
 
     pub fn vocab_len(&self) -> usize {

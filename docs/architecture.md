@@ -114,7 +114,8 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 | **`v0.12.5`** | **GGUF metadata ceilings & tensor cross-check + Slowloris total-request `deadline` (`408`) + `slot_ctx` auto-clamp + CI `.spv`/Lavapipe & Release tests + `benchmarks/`** | Hardening & reproducibility release (raw T4 JSON committed in [`benchmarks/`](../benchmarks/README.md)) | Verified |
 | **`v0.12.6`** | **Non-blocking per-round speculative streaming (`start_session` + `step_round` for `--draft-model`/`--draft-ngram`/`--eagle3`, early cancel & multi-slot interleaving) + Vulkan `STORE_TILE` & `ThreadPool` panic propagation** | CPU/CI verified (`tests/server_hardening.rs` 10/10) | Verified |
 | **`v0.13.0`** | **HTTP/1.1 Keep-Alive + per-request inference timeout (`504`) + structured NDJSON logs (`--log-json`) + `keepalive`/`timed_out` metrics + [`tools/soak_serve.py`](../tools/soak_serve.py)** | CPU/local verified (`tests/server_hardening.rs` 13/13) | Verified |
-| **`v0.14.0`** | **SentencePiece BPE (`llama`/`spm`) & Unigram Viterbi (`t5`/`unigram`) (`<0xHH>` fallback, XGrammar `VocabTrie`) + pure NDJSON `slot_ctx_clamped` warning** | CPU/local verified | **Current** |
+| **`v0.14.0`** | **SentencePiece BPE (`llama`/`spm`) & Unigram Viterbi (`t5`/`unigram`) (`<0xHH>` fallback, XGrammar `VocabTrie`) + pure NDJSON `slot_ctx_clamped` warning** | `d9861df` | Verified |
+| **`v0.15.0`** | **`llama2` / `mistral` / `gemma` chat templates + `--template auto` GGUF auto-detection + modular `src/gpu_cuda/session/` (6 modules) & `src/cli/` (6 modules)** | CPU/local verified | **Current** |
 
 ---
 
@@ -157,7 +158,8 @@ acme-engine/
 │   ├── eagle3/            # convert_hf_eagle3.py, train_eagle3.py
 │   ├── compile_vk_shaders.{ps1,sh}, bench.{ps1,sh}, convert_hf_to_gguf_v0.py, make_golden.py
 ├── src/
-│   ├── main.rs            # CLI & server: serve, chat, generate, inspect, bench, ppl, parity, profile-kernels, quantize, selftest
+│   ├── main.rs            # Thin CLI dispatcher (51 lines) delegating to src/cli/
+│   ├── cli/               # mod, options, generate (generate/chat/serve), bench, inspect, tools (selftest/ppl/parity/profile-kernels/quantize)
 │   ├── lib.rs             # Public Rust API
 │   ├── error.rs           # AppError + exit codes 1..=9
 │   ├── json.rs            # Pure-std RFC 8259 parser/serializer (0 unsafe)
@@ -165,7 +167,7 @@ acme-engine/
 │   ├── gpu_config.rs      # DeviceMode, GpuBackend (Auto/Cuda/Vulkan/Wgpu), GpuOffload
 │   ├── gpu_backend.rs     # Unified Cpu / Cuda / Vulkan / Wgpu abstraction
 │   ├── gguf/              # reader (+ mmap prefetch), tensor, types (F32/F16/Q8_0/Q4_0/Q5_0/IQ4_NL/Q4_K/Q6_K), value
-│   ├── gpu_cuda/          # (#[cfg(feature = "gpu-cuda")], 0 extra crates): ffi, device, kv_cache, eagle, session
+│   ├── gpu_cuda/          # (#[cfg(feature = "gpu-cuda")], 0 extra crates): ffi, device, kv_cache, eagle, session/{mod,kernels,layer,single,eagle,batched}
 │   ├── gpu_vk/            # (#[cfg(feature = "gpu-vulkan")]): device, memory, buffer, pipelines, kv_cache, eagle (VkEagleDraft), session
 │   │   └── shaders/       # 56 *.comp -> 56 *.spv (coopmat_128, dp4a, mmq_small_dp4a, kvbits Split-K, masked argmax)
 │   ├── gpu/               # (#[cfg(feature = "gpu-wgpu")], 0 unsafe): device, buffer, pipelines, kv_cache, session
@@ -179,7 +181,7 @@ acme-engine/
 │   ├── server/            # (0 unsafe): http, routes, sse, scheduler (+ GrammarCache, Prefix Cache), tools, guardrail, metrics
 │   ├── ops/               # matvec, matmul, flash_attn, kquants, norm, quant, rope, silu, softmax, simd/{mod,scalar,avx2,avx512,neon}
 │   ├── model/             # config, weights, repack (W4/W8), layer (+ traced hooks), forward, scratch
-│   ├── tokenizer/         # bpe, bytes, pretok, template (ChatML + Role::Tool)
+│   ├── tokenizer/         # bpe, spm (SentencePiece BPE/Unigram), bytes, pretok, template (auto/chatml/chatml-think/llama2/mistral/gemma + Role::Tool)
 │   ├── quantize.rs        # F32/F16 -> Q8_0/Q4_0/Q5_0/IQ4_NL/Q4_K/Q4_K_M/Q6_K + --plan + --verify
 │   ├── thread_pool.rs     # Fixed ThreadPool + dynamic work-stealing + spin-then-park + --pin-threads
 │   ├── kv_cache.rs        # KvCache f32/f16/Q8_G, KvMode strict/shift, truncate, --large-pages
@@ -209,7 +211,7 @@ acme-engine/
 ```mermaid
 flowchart TD
     subgraph L1["1. CLI & OpenAI HTTP/SSE Server"]
-        CLI["CLI (src/main.rs): serve | chat | generate | inspect | bench | ppl | parity | profile-kernels | quantize | selftest"]
+        CLI["CLI (src/main.rs + src/cli/): serve | chat | generate | inspect | bench | ppl | parity | profile-kernels | quantize | selftest"]
         HTTP["HTTP/1.1 + SSE (src/server/: http, routes, sse, metrics, tools, guardrail)"]
     end
 
@@ -218,7 +220,7 @@ flowchart TD
         GRAM["XGrammar (src/grammar/): CompiledGrammar + VocabTrie + 0-alloc Matcher"]
         SPEC["Speculative v2 (speculative.rs, eagle3.rs): Draft Model | N-gram | EAGLE-3 + Auto-Bypass"]
         PAR["NumericBridge (parity.rs): Per-layer trace & auto-bisect"]
-        TOK["Tokenizer (src/tokenizer/): Byte-level BPE + ChatML + Role::Tool"]
+        TOK["Tokenizer (src/tokenizer/): GPT-2 BPE + SPM/Unigram + auto/ChatML/Llama2/Mistral/Gemma + Role::Tool"]
         SAMP["Sampler (sampler.rs): Temp/Repeat/TopK/TopP + ChaCha20Rng"]
     end
 
