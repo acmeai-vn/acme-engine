@@ -215,6 +215,24 @@ print(f"Q6_K_ALIGN_CHECK={'OK' if not q6k_align_bad else 'FAIL'}")
 for b in q6k_align_bad:
     print("  BAD:", b)
 
+# 6b. ops.cu `qk_norm_rope_kv_append_impl` must use `kv_pos`, never undefined `pos`, for KV indexing
+ops_txt = cu_texts["ops.cu"]
+impl_idx = ops_txt.find("static __device__ __forceinline__ void qk_norm_rope_kv_append_impl(")
+if impl_idx == -1:
+    impl_idx = ops_txt.find("void qk_norm_rope_kv_append_impl(")
+assert impl_idx != -1, "missing qk_norm_rope_kv_append_impl"
+impl_end = ops_txt.find("\n}\n", impl_idx)
+impl_body = ops_txt[impl_idx:impl_end] if impl_end != -1 else ops_txt[impl_idx:]
+kv_pos_bad = bool(re.search(r"\bn_ctx\s*\+\s*pos\b", impl_body))
+for pk in ("acme_qk_norm_rope_kv_append_packed", "acme_qk_norm_rope_kv_append_packed_f16"):
+    p_idx = ops_txt.find(f"void {pk}(")
+    assert p_idx != -1, f"missing {pk}"
+    p_end = ops_txt.find("\n}\n", p_idx)
+    p_body = ops_txt[p_idx:p_end] if p_end != -1 else ops_txt[p_idx:]
+    if re.search(r"\bkv_pos\b", p_body):
+        kv_pos_bad = True
+print(f"OPS_KV_POS_CHECK={'OK' if not kv_pos_bad else 'FAIL'}")
+
 # 7. Docs hygiene check
 living_docs = [
     "README.md",
@@ -246,6 +264,7 @@ ok = (
     and len(loaded_set) == 71
     and not abi_fails
     and not q6k_align_bad
+    and not kv_pos_bad
     and not legacy_hits
     and not ver_headers
 )

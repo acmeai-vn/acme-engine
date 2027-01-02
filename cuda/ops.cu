@@ -538,7 +538,7 @@ __device__ __forceinline__ void qk_norm_rope_kv_append_impl(
         const float vd = vamax / 127.0f;
         const float kinv = (kamax > 0.0f) ? (127.0f / kamax) : 0.0f;
         const float vinv = (vamax > 0.0f) ? (127.0f / vamax) : 0.0f;
-        const size_t s_base = ((static_cast<size_t>(layer) * n_ctx + pos) * n_kv_heads + hk) * 4u;
+        const size_t s_base = ((static_cast<size_t>(layer) * n_ctx + kv_pos) * n_kv_heads + hk) * 4u;
         if ((lane & 7u) == 0u) {
             k_scales[s_base + g] = kd;
             v_scales[s_base + g] = vd;
@@ -557,7 +557,7 @@ __device__ __forceinline__ void qk_norm_rope_kv_append_impl(
         int8_t* kc = reinterpret_cast<int8_t*>(k_cache) + base_elem;
         int8_t* vc = reinterpret_cast<int8_t*>(v_cache) + base_elem;
         const uint32_t n_grp = head_dim / q8_group_size;
-        const size_t s_base = ((static_cast<size_t>(layer) * n_ctx + pos) * n_kv_heads + hk) * n_grp;
+        const size_t s_base = ((static_cast<size_t>(layer) * n_ctx + kv_pos) * n_kv_heads + hk) * n_grp;
         for (uint32_t g = 0u; g < n_grp; ++g) {
             const uint32_t d0 = g * q8_group_size;
             float kamax = 0.0f, vamax = 0.0f;

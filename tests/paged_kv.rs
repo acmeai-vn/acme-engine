@@ -376,6 +376,12 @@ fn server_paged_preemption_under_tight_block_pool_recovers_cleanly() {
         sched.metrics.kv_preemptions_total.load(Ordering::Relaxed) >= 1,
         "expected >=1 preemption under tight 4-block pool"
     );
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while sched.metrics.kv_blocks_used.load(Ordering::Relaxed) != 0
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(
         sched.metrics.kv_blocks_used.load(Ordering::Relaxed),
         0,
