@@ -245,6 +245,19 @@ paged_prefill_tbase_ok = (
 )
 print(f"PAGED_PREFILL_TBASE_CHECK={'OK' if paged_prefill_tbase_ok else 'FAIL'}")
 
+# 6d. flash_attn.cu `flash_attn_prefill_wmma_paged` must avoid conditional `__shfl_sync`
+#     deadlock in epilogue and buffer `sS` into `float4` registers + `__syncwarp()` before writing `sP`.
+pw_idx = fa_txt.find("void flash_attn_prefill_wmma_paged(")
+assert pw_idx != -1, "missing flash_attn_prefill_wmma_paged"
+pw_end = fa_txt.find("\n}\n", pw_idx)
+pw_body = fa_txt[pw_idx:pw_end] if pw_end != -1 else fa_txt[pw_idx:]
+paged_wmma_sync_ok = (
+    "__shfl_sync" not in pw_body
+    and "const float4* s_row4" in pw_body
+    and "if (gt < batch)" not in pw_body
+)
+print(f"PAGED_WMMA_SYNC_CHECK={'OK' if paged_wmma_sync_ok else 'FAIL'}")
+
 # 7. Docs hygiene check
 living_docs = [
     "README.md",
@@ -278,6 +291,7 @@ ok = (
     and not q6k_align_bad
     and not kv_pos_bad
     and paged_prefill_tbase_ok
+    and paged_wmma_sync_ok
     and not legacy_hits
     and not ver_headers
 )

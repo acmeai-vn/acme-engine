@@ -1849,38 +1849,80 @@ __device__ __forceinline__ void flash_attn_prefill_wmma_paged(
                     }
                 }
                 wmma::store_matrix_sync(&sWork[sg].sS[0][0], accS0, 36u, wmma::mem_row_major);
-                if (tile_len > 16u) {
-                    wmma::store_matrix_sync(&sWork[sg].sS[0][16], accS1, 36u, wmma::mem_row_major);
+                wmma::store_matrix_sync(&sWork[sg].sS[0][16], accS1, 36u, wmma::mem_row_major);
+                __syncwarp();
+            }
+
+            // Online softmax (2 lanes per query row, log2/exp2f domain, bank-free float4/uint2).
+            float alpha = 0.0f;
+            if (warp_active) {
+                const uint32_t c_base = c_half * 16u;
+                const float4* s_row4 = reinterpret_cast<const float4*>(&sWork[sg].sS[r_local][c_base]);
+                const float4 r0 = s_row4[0];
+                const float4 r1 = s_row4[1];
+                const float4 r2 = s_row4[2];
+                const float4 r3 = s_row4[3];
+                // Finish all reads from sWork[sg].sS before aliasing writes to sWork[sg].sP.
+                __syncwarp();
+
+                float v[16] = {
+                    r0.x, r0.y, r0.z, r0.w,
+                    r1.x, r1.y, r1.z, r1.w,
+                    r2.x, r2.y, r2.z, r2.w,
+                    r3.x, r3.y, r3.z, r3.w
+                };
+                float m_loc = -INFINITY;
+                const bool all_causal = __all_sync(
+                    ACME_FULL_WARP_MASK,
+                    row_valid && (tile_len == 32u) && (k0 + 31u <= my_pos)
+                );
+                if (all_causal) {
+#pragma unroll
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        v[j] *= scale_log2;
+                        m_loc = fmaxf(m_loc, v[j]);
+                    }
+                    const float m_tile = fmaxf(m_loc, __shfl_xor_sync(ACME_FULL_WARP_MASK, m_loc, 1));
+                    const float m_new = fmaxf(m_row, m_tile);
+                    alpha = (m_row > -1e30f) ? exp2f(m_row - m_new) : 0.0f;
+                    float l_loc = 0.0f;
+#pragma unroll
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        v[j] = exp2f(v[j] - m_new);
+                        l_loc += v[j];
+                    }
+                    const float l_tile = l_loc + __shfl_xor_sync(ACME_FULL_WARP_MASK, l_loc, 1);
+                    l_row = l_row * alpha + l_tile;
+                    m_row = m_new;
+                } else {
+#pragma unroll
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        const uint32_t c = c_base + j;
+                        const bool valid_k = row_valid && (c < tile_len) && (k0 + c <= my_pos);
+                        v[j] = valid_k ? (v[j] * scale_log2) : -INFINITY;
+                        m_loc = fmaxf(m_loc, v[j]);
+                    }
+                    const float m_tile = fmaxf(m_loc, __shfl_xor_sync(ACME_FULL_WARP_MASK, m_loc, 1));
+                    const float m_new = fmaxf(m_row, m_tile);
+                    alpha = (isfinite(m_row) && isfinite(m_new)) ? exp2f(m_row - m_new) : 0.0f;
+                    float l_loc = 0.0f;
+#pragma unroll
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        v[j] = (isfinite(v[j]) && isfinite(m_new)) ? exp2f(v[j] - m_new) : 0.0f;
+                        l_loc += v[j];
+                    }
+                    const float l_tile = l_loc + __shfl_xor_sync(ACME_FULL_WARP_MASK, l_loc, 1);
+                    l_row = l_row * alpha + l_tile;
+                    m_row = m_new;
                 }
+                uint2* p_row2 = reinterpret_cast<uint2*>(&sWork[sg].sP[r_local][c_base]);
+                p_row2[0] = make_uint2(acme_pack_f16x2(v[0], v[1]), acme_pack_f16x2(v[2], v[3]));
+                p_row2[1] = make_uint2(acme_pack_f16x2(v[4], v[5]), acme_pack_f16x2(v[6], v[7]));
+                p_row2[2] = make_uint2(acme_pack_f16x2(v[8], v[9]), acme_pack_f16x2(v[10], v[11]));
+                p_row2[3] = make_uint2(acme_pack_f16x2(v[12], v[13]), acme_pack_f16x2(v[14], v[15]));
+                __syncwarp();
             }
             __syncthreads();
-
-            float row_alpha = 1.0f;
-            if (warp_active) {
-                float local_max = -INFINITY;
-                for (uint32_t j = c_half * 16u; j < c_half * 16u + 16u; ++j) {
-                    const uint32_t kp = k0 + j;
-                    if (row_valid && j < tile_len && kp <= my_pos) {
-                        local_max = fmaxf(local_max, sWork[sg].sS[r_local][j] * scale_log2);
-                    }
-                }
-                local_max = fmaxf(local_max, __shfl_xor_sync(ACME_FULL_WARP_MASK, local_max, 1));
-                const float m_new = fmaxf(m_row, local_max);
-                row_alpha = (isfinite(m_row) && isfinite(m_new)) ? exp2f(m_row - m_new) : 0.0f;
-                float local_l = 0.0f;
-                for (uint32_t j = c_half * 16u; j < c_half * 16u + 16u; ++j) {
-                    const uint32_t kp = k0 + j;
-                    float pv = 0.0f;
-                    if (row_valid && j < tile_len && kp <= my_pos && isfinite(m_new)) {
-                        pv = exp2f(sWork[sg].sS[r_local][j] * scale_log2 - m_new);
-                        local_l += pv;
-                    }
-                    sWork[sg].sP[r_local][j] = __float2half_rn(pv);
-                }
-                local_l += __shfl_xor_sync(ACME_FULL_WARP_MASK, local_l, 1);
-                l_row = l_row * row_alpha + local_l;
-                m_row = m_new;
-            }
 
             // Cooperative load V[k0..k0+32] -> sKV[32][136]
             if (fast_q8_128) {
@@ -1930,37 +1972,50 @@ __device__ __forceinline__ void flash_attn_prefill_wmma_paged(
             __syncthreads();
 
             if (warp_active) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fragP0, fragP1;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fragP0;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fragP1;
                 wmma::load_matrix_sync(fragP0, &sWork[sg].sP[0][0], 40u);
-                if (tile_len > 16u) {
-                    wmma::load_matrix_sync(fragP1, &sWork[sg].sP[0][16], 40u);
-                }
-                const uint32_t base_r = (lx >> 2u);
-                if (!acc_zero) {
+                wmma::load_matrix_sync(fragP1, &sWork[sg].sP[0][16], 40u);
+                // Finish all reads from sWork[sg].sP before aliasing sTile in sWork[sg].sS.
+                __syncwarp();
+                const bool all_one = !acc_zero && __all_sync(ACME_FULL_WARP_MASK, alpha == 1.0f);
+                const bool all_zero = acc_zero || __all_sync(ACME_FULL_WARP_MASK, alpha == 0.0f);
+                if (!all_one) {
+                    if (all_zero) {
+                        if (!acc_zero) {
 #pragma unroll
-                    for (uint32_t td = 0u; td < N_D_TILES; ++td) {
-                        wmma::store_matrix_sync(&sWork[sg].sS[0][0], accO[td], 36u, wmma::mem_row_major);
-                        __syncwarp();
-                        for (uint32_t i = lx; i < 256u; i += 32u) {
-                            const uint32_t rr = i >> 4u;
-                            const uint32_t cc = i & 15u;
-                            float a_r = __shfl_sync(ACME_FULL_WARP_MASK, row_alpha, rr * 2u);
-                            sWork[sg].sS[rr][cc] *= a_r;
+                            for (uint32_t td = 0u; td < N_D_TILES; ++td) {
+                                wmma::fill_fragment(accO[td], 0.0f);
+                            }
                         }
-                        __syncwarp();
-                        wmma::load_matrix_sync(accO[td], &sWork[sg].sS[0][0], 36u, wmma::mem_row_major);
+                    } else {
+                        const uint32_t c_base = c_half * 16u;
+#pragma unroll
+                        for (uint32_t td = 0u; td < N_D_TILES; td += 2u) {
+                            wmma::store_matrix_sync(&sWork[sg].sS[0][0], accO[td], 36u, wmma::mem_row_major);
+                            wmma::store_matrix_sync(&sWork[sg].sS[0][16], accO[td + 1u], 36u, wmma::mem_row_major);
+                            __syncwarp();
+                            float4* st4 = reinterpret_cast<float4*>(&sWork[sg].sS[r_local][c_base]);
+#pragma unroll
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                float4 a = st4[j];
+                                a.x *= alpha; a.y *= alpha; a.z *= alpha; a.w *= alpha;
+                                st4[j] = a;
+                            }
+                            __syncwarp();
+                            wmma::load_matrix_sync(accO[td], &sWork[sg].sS[0][0], 36u, wmma::mem_row_major);
+                            wmma::load_matrix_sync(accO[td + 1u], &sWork[sg].sS[0][16], 36u, wmma::mem_row_major);
+                            __syncwarp();
+                        }
                     }
                 }
-                (void)base_r;
 #pragma unroll
                 for (uint32_t td = 0u; td < N_D_TILES; ++td) {
-                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fragV0, fragV1;
-                    wmma::load_matrix_sync(fragV0, &sKV[0][td * 16u], 136u);
-                    wmma::mma_sync(accO[td], fragP0, fragV0, accO[td]);
-                    if (tile_len > 16u) {
-                        wmma::load_matrix_sync(fragV1, &sKV[16][td * 16u], 136u);
-                        wmma::mma_sync(accO[td], fragP1, fragV1, accO[td]);
-                    }
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fragV;
+                    wmma::load_matrix_sync(fragV, &sKV[0][td * 16u], 136u);
+                    wmma::mma_sync(accO[td], fragP0, fragV, accO[td]);
+                    wmma::load_matrix_sync(fragV, &sKV[16][td * 16u], 136u);
+                    wmma::mma_sync(accO[td], fragP1, fragV, accO[td]);
                 }
                 acc_zero = false;
             }
@@ -1968,20 +2023,21 @@ __device__ __forceinline__ void flash_attn_prefill_wmma_paged(
         }
 
         if (warp_active) {
-            const float inv_l = (l_row > 0.0f) ? (1.0f / l_row) : 0.0f;
+            float* sTile = &sWork[sg].sS[0][0];
+            const uint32_t base_idx = r_local * 20u + c_half * 8u;
+            const float inv_l = (row_valid && l_row > 0.0f) ? (1.0f / l_row) : 0.0f;
+            float* oh_row = out + static_cast<size_t>(my_t) * q_width + qh * HEAD_DIM + c_half * 8u;
 #pragma unroll
             for (uint32_t td = 0u; td < N_D_TILES; ++td) {
-                wmma::store_matrix_sync(&sWork[sg].sS[0][0], accO[td], 36u, wmma::mem_row_major);
+                wmma::store_matrix_sync(sTile, accO[td], 20u, wmma::mem_row_major);
                 __syncwarp();
-                for (uint32_t i = lx; i < 256u; i += 32u) {
-                    const uint32_t rr = i >> 4u;
-                    const uint32_t cc = i & 15u;
-                    const uint32_t gt = t_warp_base + rr;
-                    if (gt < batch) {
-                        const float il = __shfl_sync(ACME_FULL_WARP_MASK, inv_l, rr * 2u);
-                        out[static_cast<size_t>(gt) * q_width + qh * HEAD_DIM + td * 16u + cc] =
-                            sWork[sg].sS[rr][cc] * il;
-                    }
+                if (row_valid) {
+                    const float4* st4 = reinterpret_cast<const float4*>(&sTile[base_idx]);
+                    const float4 a0 = st4[0];
+                    const float4 a1 = st4[1];
+                    float4* dst4 = reinterpret_cast<float4*>(oh_row + td * 16u);
+                    dst4[0] = make_float4(a0.x * inv_l, a0.y * inv_l, a0.z * inv_l, a0.w * inv_l);
+                    dst4[1] = make_float4(a1.x * inv_l, a1.y * inv_l, a1.z * inv_l, a1.w * inv_l);
                 }
                 __syncwarp();
             }

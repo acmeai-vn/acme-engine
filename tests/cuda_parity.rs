@@ -913,4 +913,148 @@ mod cuda_hw_tests {
 
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn test_cuda_paged_attention_wmma_hd128_odd_batch_parity() {
+        use acme_engine::model::BatchScratch;
+        use acme_engine::testkit::write_selftest_gguf_sized;
+        use acme_engine::{batched_decode_step, warm_batched_cuda_graphs, ThreadPool};
+
+        if !has_supported_cuda() {
+            return;
+        }
+        let path = temp_selftest_path("paged_attn_wmma_hd128");
+        write_selftest_gguf_sized(&path, 1, 256, 256, 2, 1, 512).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+        let model = Model::load(&gguf).unwrap();
+        assert_eq!(model.cfg.head_dim, 128);
+
+        // Odd prompt length (35) specifically guards against conditional `__shfl_sync` warp deadlocks.
+        let prompt0: Vec<u32> = (1..=35).map(|i| (i % 100) + 1).collect();
+        let prompt1: Vec<u32> = (1..=24).map(|i| ((i * 3) % 100) + 1).collect();
+        let bt0: [u32; 3] = [5, 2, 7];
+        let bt1: [u32; 2] = [4, 0];
+
+        for kv_type in [KvType::F32, KvType::F16, KvType::Q8] {
+            let opts = SessionOptions {
+                device: DeviceMode::Gpu,
+                gpu_backend: GpuBackend::Cuda,
+                gpu_offload: GpuOffload::All,
+                gpu_min_prompt: 1,
+                kv_type,
+                ..Default::default()
+            };
+
+            let mut p0 = Session::with_paged_pool(&model, 128, 96, opts.clone()).unwrap();
+            let mut p1 = Session::with_shared_paged_slot(&p0, &model, 96, opts.clone()).unwrap();
+            let mut p2 = Session::with_shared_paged_slot(&p0, &model, 96, opts.clone()).unwrap();
+            p0.set_paged_block_table(&bt0).unwrap();
+            p1.set_paged_block_table(&bt1).unwrap();
+            p2.set_paged_block_table(&[6]).unwrap();
+
+            let mut r0 = Session::with_options(&model, 96, opts.clone()).unwrap();
+            let mut r1 = Session::with_options(&model, 96, opts.clone()).unwrap();
+            let mut r2 = Session::with_options(&model, 96, opts.clone()).unwrap();
+
+            // Fresh 1-token paged prefill before any step().
+            let exp_p2 = r2.prefill(&[42]).unwrap().to_vec();
+            let got_p2 = p2.prefill(&[42]).unwrap().to_vec();
+            let max_p2 = exp_p2
+                .iter()
+                .zip(got_p2.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_p2 <= 5e-2,
+                "hd=128 kv={kv_type:?} fresh 1-tok prefill p2 max_abs={max_p2:.4}"
+            );
+
+            {
+                let mut s_refs = [&mut p0, &mut p1];
+                let _ = warm_batched_cuda_graphs(&mut s_refs).unwrap();
+            }
+
+            let exp_p0 = r0.prefill(&prompt0).unwrap().to_vec();
+            let got_p0 = p0.prefill(&prompt0).unwrap().to_vec();
+            let exp_p1 = r1.prefill(&prompt1).unwrap().to_vec();
+            let got_p1 = p1.prefill(&prompt1).unwrap().to_vec();
+
+            for (label, got, exp) in [("p0_odd35", &got_p0, &exp_p0), ("p1_24", &got_p1, &exp_p1)] {
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                let mut max_abs = 0.0f32;
+                for (&a, &b) in got.iter().zip(exp.iter()) {
+                    dot += (a as f64) * (b as f64);
+                    na += (a as f64) * (a as f64);
+                    nb += (b as f64) * (b as f64);
+                    max_abs = max_abs.max((a - b).abs());
+                }
+                let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+                assert!(
+                    cos >= 0.999 && max_abs <= 5e-2,
+                    "hd=128 kv={kv_type:?} prefill {label}: cos={cos:.6} max_abs={max_abs:.4}"
+                );
+            }
+
+            // 1-token continuation at multi-block pos=35 (chunked tail batch==1).
+            let exp_tail = r0.prefill(&[19]).unwrap().to_vec();
+            let got_tail = p0.prefill(&[19]).unwrap().to_vec();
+            let max_tail = exp_tail
+                .iter()
+                .zip(got_tail.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_tail <= 5e-2,
+                "hd=128 kv={kv_type:?} 1-tok continuation max_abs={max_tail:.4}"
+            );
+
+            // Single-slot decode.
+            let exp_s = r0.step(17).unwrap().to_vec();
+            let got_s = p0.step(17).unwrap().to_vec();
+            let max_s = exp_s
+                .iter()
+                .zip(got_s.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_s <= 5e-2,
+                "hd=128 kv={kv_type:?} single decode max_abs={max_s:.4}"
+            );
+
+            // B=2 batched paged decode with Batched CUDA Graphs.
+            let mut bs = BatchScratch::new(&model.cfg, 2);
+            let pool = ThreadPool::new(2);
+            for round in 0..4u32 {
+                let toks = [10 + round, 20 + round];
+                let mut s_refs = [&mut p0, &mut p1];
+                batched_decode_step(&model, &mut s_refs, &toks, &mut bs, &pool).unwrap();
+                let exp0 = r0.step(toks[0]).unwrap();
+                let exp1 = r1.step(toks[1]).unwrap();
+                for (slot, (got, exp)) in [(p0.logits(), exp0), (p1.logits(), exp1)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut dot = 0.0f64;
+                    let mut na = 0.0f64;
+                    let mut nb = 0.0f64;
+                    let mut max_abs = 0.0f32;
+                    for (&a, &b) in got.iter().zip(exp.iter()) {
+                        dot += (a as f64) * (b as f64);
+                        na += (a as f64) * (a as f64);
+                        nb += (b as f64) * (b as f64);
+                        max_abs = max_abs.max((a - b).abs());
+                    }
+                    let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+                    assert!(
+                        cos >= 0.999 && max_abs <= 5e-2,
+                        "hd=128 kv={kv_type:?} round={round} slot={slot}: cos={cos:.6} max_abs={max_abs:.4}"
+                    );
+                }
+            }
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
 }
