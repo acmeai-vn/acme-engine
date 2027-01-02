@@ -58,7 +58,7 @@ impl CudaSession {
             && match self.prefill_mode {
                 CudaPrefillMode::MmqWmma => false,
                 CudaPrefillMode::Cublas => true,
-                CudaPrefillMode::Auto => batch >= 64,
+                CudaPrefillMode::Auto => true,
             }
     }
 

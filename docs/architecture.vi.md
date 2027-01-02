@@ -119,7 +119,8 @@ Ngoài lượng tử hóa cố định (`acme-engine quantize --type ...`), bộ
 | **`v0.16.0`** | **PagedAttention (`KV_BLOCK_SIZE = 16`)**: pool dùng chung `CpuPagedKvPool` / `CudaKvPool`, 4 kernel CUDA paged mới (**`71/71`**), băm chuỗi prefix 128-bit, chia sẻ xuyên slot, thu hồi LRU, preemption ẩn, `--kv-paged` / `--no-kv-paged` (mặc định bật), 4 metric Prometheus `acme_kv_*` | Đã kiểm chứng CPU/server (`tests/paged_kv.rs` **`4/4`** PASS gồm khôi phục preemption trên pool 4 block & khớp bit-exact) | Xong |
 | **`v0.16.1`** | **Bản vá**: sửa `kv_pos` trong `cuda/ops.cu` (`qk_norm_rope_kv_append_impl`), guard `OPS_KV_POS_CHECK`, Section 12 Colab T4 | `62596db` (`ptxas -v`: `0 B` spill cả 4 kernel paged) | Xong |
 | **`v0.16.2`** | **Bản vá**: sửa nhánh generic `acme_flash_attn_prefill_paged` (`t_base = blockIdx.y * blockDim.y`), upload descriptor `batch == 1`, `PAGED_PREFILL_TBASE_CHECK` | `91bff33` (CI & Release xanh) | Xong |
-| **`v0.16.3`** | **Bản vá**: xóa deadlock `__shfl_sync` batch lẻ + xung đột union `sS`/`sP` trong `flash_attn_prefill_wmma_paged`, `PAGED_WMMA_SYNC_CHECK`, test `head_dim=128` batch lẻ (#10) | **Đã kiểm chứng Colab T4** (`10/10` `cuda_parity` `12.28s`, Cell 12 PASS: `73/74` hits, ctx `1.548` tok, preemption `exact_match`) | **Hiện tại** |
+| **`v0.16.3`** | **Bản vá**: xóa deadlock `__shfl_sync` batch lẻ + xung đột union `sS`/`sP` trong `flash_attn_prefill_wmma_paged`, `PAGED_WMMA_SYNC_CHECK`, test `head_dim=128` batch lẻ (#10) | `fafc6e4` (Colab T4: `10/10` `cuda_parity` `12.28s`, Cell 12 PASS) | Xong |
+| **`v0.16.4`** | **Tối ưu**: **`74/74` kernel CUDA** — `fused QKV`/`Direct-F16` prefill paged, `Auto` `cuBLASLt` `batch >= 10` (pre-warm `m=16`), Split-K paged 2-head GQA `p`/`p+4` tái dùng `block_table` | Chờ đo lại Colab T4 (đã kích hoạt Release `v0.16.4`) | **Hiện tại** |
 
 ---
 

@@ -119,7 +119,8 @@ Beyond fixed-format quantization (`acme-engine quantize --type ...`), the offlin
 | **`v0.16.0`** | **PagedAttention (`KV_BLOCK_SIZE = 16`)**: shared `CpuPagedKvPool` / `CudaKvPool`, 4 new CUDA paged kernels (**`71/71`**), 128-bit chained prefix hashing, cross-slot sharing, LRU eviction, invisible preemption, `--kv-paged` / `--no-kv-paged` (default on), 4 `acme_kv_*` Prometheus metrics | CPU/server verified (`tests/paged_kv.rs` **`4/4`** PASS incl. tight 4-block preemption recovery & bit-exact parity) | Done |
 | **`v0.16.1`** | **Patch**: `cuda/ops.cu` `kv_pos` fix inside `qk_norm_rope_kv_append_impl`, `OPS_KV_POS_CHECK` static guard, Colab T4 Section 12 | `62596db` (`ptxas -v`: `0 B` spill on all 4 paged kernels) | Done |
 | **`v0.16.2`** | **Patch**: `acme_flash_attn_prefill_paged` generic `t_base = blockIdx.y * blockDim.y`, `batch == 1` paged descriptor upload, `PAGED_PREFILL_TBASE_CHECK` | `91bff33` (CI & Release green) | Done |
-| **`v0.16.3`** | **Patch**: eliminate odd-batch `__shfl_sync` warp deadlock + `sS`/`sP` union race in `flash_attn_prefill_wmma_paged`, `PAGED_WMMA_SYNC_CHECK`, `head_dim=128` odd-batch test (#10) | **Colab T4 verified** (`10/10` `cuda_parity` `12.28s`, Cell 12 PASS: `73/74` hits, `1,548`-tok ctx, `exact_match` preemption) | **Current** |
+| **`v0.16.3`** | **Patch**: eliminate odd-batch `__shfl_sync` warp deadlock + `sS`/`sP` union race in `flash_attn_prefill_wmma_paged`, `PAGED_WMMA_SYNC_CHECK`, `head_dim=128` odd-batch test (#10) | `fafc6e4` (Colab T4: `10/10` `cuda_parity` `12.28s`, Cell 12 PASS) | Done |
+| **`v0.16.4`** | **Perf**: **`74/74` CUDA kernels** — fused `QKV`/`Direct-F16` paged prefill, `Auto` `cuBLASLt` `batch >= 10` (`m=16` pre-warm), 2-head GQA `p`/`p+4` paged Split-K with `block_table` caching | Pending Colab T4 re-bench (`v0.16.4` Release triggered) | **Current** |
 
 ---
 

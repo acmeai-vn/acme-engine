@@ -837,7 +837,9 @@ pub struct CudaModules {
     pub qk_norm_rope_kv_append_batched: CUfunction,
     pub qk_norm_rope_kv_append_paged_batched: CUfunction,
     pub qk_norm_rope_kv_append_packed: CUfunction,
+    pub qk_norm_rope_kv_append_packed_paged: CUfunction,
     pub qk_norm_rope_kv_append_packed_f16: CUfunction,
+    pub qk_norm_rope_kv_append_packed_f16_paged: CUfunction,
     pub kv_shift_rope: CUfunction,
     pub swiglu: CUfunction,
     pub swiglu_f16: CUfunction,
@@ -894,6 +896,7 @@ pub struct CudaModules {
     pub flash_attn_prefill: CUfunction,
     pub flash_attn_prefill_f16: CUfunction,
     pub flash_attn_prefill_paged: CUfunction,
+    pub flash_attn_prefill_paged_f16: CUfunction,
     pub flash_attn_decode: CUfunction,
     pub flash_attn_decode_splitk_part: CUfunction,
     pub flash_attn_decode_splitk_part_batched: CUfunction,
@@ -968,9 +971,17 @@ impl CudaModules {
                 "acme_qk_norm_rope_kv_append_paged_batched",
             )?,
             qk_norm_rope_kv_append_packed: get_fn(m_ops, "acme_qk_norm_rope_kv_append_packed")?,
+            qk_norm_rope_kv_append_packed_paged: get_fn(
+                m_ops,
+                "acme_qk_norm_rope_kv_append_packed_paged",
+            )?,
             qk_norm_rope_kv_append_packed_f16: get_fn(
                 m_ops,
                 "acme_qk_norm_rope_kv_append_packed_f16",
+            )?,
+            qk_norm_rope_kv_append_packed_f16_paged: get_fn(
+                m_ops,
+                "acme_qk_norm_rope_kv_append_packed_f16_paged",
             )?,
             kv_shift_rope: get_fn(m_ops, "acme_kv_shift_rope")?,
             swiglu: get_fn(m_ops, "acme_swiglu")?,
@@ -1025,6 +1036,7 @@ impl CudaModules {
             flash_attn_prefill: get_fn(m_fa, "acme_flash_attn_prefill")?,
             flash_attn_prefill_f16: get_fn(m_fa, "acme_flash_attn_prefill_f16")?,
             flash_attn_prefill_paged: get_fn(m_fa, "acme_flash_attn_prefill_paged")?,
+            flash_attn_prefill_paged_f16: get_fn(m_fa, "acme_flash_attn_prefill_paged_f16")?,
             flash_attn_decode: get_fn(m_fa, "acme_flash_attn_decode")?,
             flash_attn_decode_splitk_part: get_fn(m_fa, "acme_flash_attn_decode_splitk_part")?,
             flash_attn_decode_splitk_part_batched: get_fn(

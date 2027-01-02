@@ -32,8 +32,7 @@ impl CudaSession {
         let ffn = self.cfg.ffn_len;
         let is_paged = self.is_paged();
         let w_f16_scratch_bytes = self.shared.w_f16_scratch.as_ref().map_or(0, |b| b.bytes());
-        let fused_qkv_ok = !is_paged
-            && use_cublas_prefill
+        let fused_qkv_ok = use_cublas_prefill
             && self.kv.kv_type != KvType::KvBits
             && self.shared.cublas.is_some()
             && self.shared.x_f16_buf.is_some()
@@ -47,8 +46,7 @@ impl CudaSession {
             && lw.attn_k.out_dim == kv_w
             && lw.attn_v.out_dim == kv_w;
 
-        let use_fa_f16 = !is_paged
-            && use_cublas_prefill
+        let use_fa_f16 = use_cublas_prefill
             && self.fp16_inter_enabled
             && self.kv.kv_type != KvType::KvBits
             && matches!(self.cfg.head_dim, 64 | 128)
@@ -81,13 +79,8 @@ impl CudaSession {
                 let mut q_p = self.shared.q_buf.ptr();
                 let mut qn_p = lw.attn_q_norm.as_ref().map_or(0, CudaBuffer::ptr);
                 let mut kn_p = lw.attn_k_norm.as_ref().map_or(0, CudaBuffer::ptr);
-                let mut kc_p = self.kv.k_buf.ptr();
-                let mut vc_p = self.kv.v_buf.ptr();
-                let mut ks_p = self.kv.k_scales.ptr();
-                let mut vs_p = self.kv.v_scales.ptr();
                 let mut sp_u = start_pos as u32;
                 let mut layer_u = layer as u32;
-                let mut n_ctx_u = self.kv.n_ctx as u32;
                 let mut nh_u = self.cfg.n_heads as u32;
                 let mut nkvh_u = self.cfg.n_kv_heads as u32;
                 let mut hd_u = self.cfg.head_dim as u32;
@@ -95,54 +88,115 @@ impl CudaSession {
                 let mut ilv_u = u32::from(self.rope_layout == RopeLayout::Interleaved);
                 let mut has_qkn = u32::from(lw.attn_q_norm.is_some() && lw.attn_k_norm.is_some());
                 let mut kv_ty_u = kv_ty;
-                let mut grp_u = self.kv.q8_group_size as u32;
                 let mut b_u = batch as u32;
                 let mut theta = self.cfg.rope_theta;
                 let mut eps = self.cfg.rms_eps;
                 let mut inv_freq_p = self.shared.rope_inv_freq.ptr();
                 let mut out_q_f16 = u32::from(use_fa_f16);
-                let mut params: [*mut c_void; 24] = [
-                    &mut qkv_p as *mut _ as *mut c_void,
-                    &mut q_p as *mut _ as *mut c_void,
-                    &mut qn_p as *mut _ as *mut c_void,
-                    &mut kn_p as *mut _ as *mut c_void,
-                    &mut kc_p as *mut _ as *mut c_void,
-                    &mut vc_p as *mut _ as *mut c_void,
-                    &mut ks_p as *mut _ as *mut c_void,
-                    &mut vs_p as *mut _ as *mut c_void,
-                    &mut sp_u as *mut _ as *mut c_void,
-                    &mut layer_u as *mut _ as *mut c_void,
-                    &mut n_ctx_u as *mut _ as *mut c_void,
-                    &mut nh_u as *mut _ as *mut c_void,
-                    &mut nkvh_u as *mut _ as *mut c_void,
-                    &mut hd_u as *mut _ as *mut c_void,
-                    &mut rdim_u as *mut _ as *mut c_void,
-                    &mut ilv_u as *mut _ as *mut c_void,
-                    &mut has_qkn as *mut _ as *mut c_void,
-                    &mut kv_ty_u as *mut _ as *mut c_void,
-                    &mut grp_u as *mut _ as *mut c_void,
-                    &mut b_u as *mut _ as *mut c_void,
-                    &mut theta as *mut _ as *mut c_void,
-                    &mut eps as *mut _ as *mut c_void,
-                    &mut inv_freq_p as *mut _ as *mut c_void,
-                    &mut out_q_f16 as *mut _ as *mut c_void,
-                ];
-                // SAFETY: Args match `acme_qk_norm_rope_kv_append_packed_f16`.
-                unsafe {
-                    launch_kernel(
-                        &self.shared.stream,
-                        self.shared.mods.qk_norm_rope_kv_append_packed_f16,
-                        (
-                            ((self.cfg.n_heads + self.cfg.n_kv_heads) as u32)
-                                .div_ceil(4)
-                                .max(1),
-                            batch as u32,
-                            1,
-                        ),
-                        (32, 4, 1),
-                        &mut params,
-                        "acme_qk_norm_rope_kv_append_packed_f16",
-                    )?;
+                if is_paged {
+                    let pool = self.shared.kv_pool.as_ref().unwrap();
+                    let bt_dev = self.paged_block_table_dev.as_ref().unwrap();
+                    let mut kc_p = pool.k_buf.ptr();
+                    let mut vc_p = pool.v_buf.ptr();
+                    let mut ks_p = pool.k_scales.ptr();
+                    let mut vs_p = pool.v_scales.ptr();
+                    let mut bt_p = bt_dev.ptr();
+                    let mut pt_u = pool.pool_tokens as u32;
+                    let mut grp_u = pool.q8_group_size as u32;
+                    let mut params: [*mut c_void; 25] = [
+                        &mut qkv_p as *mut _ as *mut c_void,
+                        &mut q_p as *mut _ as *mut c_void,
+                        &mut qn_p as *mut _ as *mut c_void,
+                        &mut kn_p as *mut _ as *mut c_void,
+                        &mut kc_p as *mut _ as *mut c_void,
+                        &mut vc_p as *mut _ as *mut c_void,
+                        &mut ks_p as *mut _ as *mut c_void,
+                        &mut vs_p as *mut _ as *mut c_void,
+                        &mut bt_p as *mut _ as *mut c_void,
+                        &mut sp_u as *mut _ as *mut c_void,
+                        &mut layer_u as *mut _ as *mut c_void,
+                        &mut pt_u as *mut _ as *mut c_void,
+                        &mut nh_u as *mut _ as *mut c_void,
+                        &mut nkvh_u as *mut _ as *mut c_void,
+                        &mut hd_u as *mut _ as *mut c_void,
+                        &mut rdim_u as *mut _ as *mut c_void,
+                        &mut ilv_u as *mut _ as *mut c_void,
+                        &mut has_qkn as *mut _ as *mut c_void,
+                        &mut kv_ty_u as *mut _ as *mut c_void,
+                        &mut grp_u as *mut _ as *mut c_void,
+                        &mut b_u as *mut _ as *mut c_void,
+                        &mut theta as *mut _ as *mut c_void,
+                        &mut eps as *mut _ as *mut c_void,
+                        &mut inv_freq_p as *mut _ as *mut c_void,
+                        &mut out_q_f16 as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: Args match `acme_qk_norm_rope_kv_append_packed_f16_paged`.
+                    unsafe {
+                        launch_kernel(
+                            &self.shared.stream,
+                            self.shared.mods.qk_norm_rope_kv_append_packed_f16_paged,
+                            (
+                                ((self.cfg.n_heads + self.cfg.n_kv_heads) as u32)
+                                    .div_ceil(4)
+                                    .max(1),
+                                batch as u32,
+                                1,
+                            ),
+                            (32, 4, 1),
+                            &mut params,
+                            "acme_qk_norm_rope_kv_append_packed_f16_paged",
+                        )?;
+                    }
+                } else {
+                    let mut kc_p = self.kv.k_buf.ptr();
+                    let mut vc_p = self.kv.v_buf.ptr();
+                    let mut ks_p = self.kv.k_scales.ptr();
+                    let mut vs_p = self.kv.v_scales.ptr();
+                    let mut n_ctx_u = self.kv.n_ctx as u32;
+                    let mut grp_u = self.kv.q8_group_size as u32;
+                    let mut params: [*mut c_void; 24] = [
+                        &mut qkv_p as *mut _ as *mut c_void,
+                        &mut q_p as *mut _ as *mut c_void,
+                        &mut qn_p as *mut _ as *mut c_void,
+                        &mut kn_p as *mut _ as *mut c_void,
+                        &mut kc_p as *mut _ as *mut c_void,
+                        &mut vc_p as *mut _ as *mut c_void,
+                        &mut ks_p as *mut _ as *mut c_void,
+                        &mut vs_p as *mut _ as *mut c_void,
+                        &mut sp_u as *mut _ as *mut c_void,
+                        &mut layer_u as *mut _ as *mut c_void,
+                        &mut n_ctx_u as *mut _ as *mut c_void,
+                        &mut nh_u as *mut _ as *mut c_void,
+                        &mut nkvh_u as *mut _ as *mut c_void,
+                        &mut hd_u as *mut _ as *mut c_void,
+                        &mut rdim_u as *mut _ as *mut c_void,
+                        &mut ilv_u as *mut _ as *mut c_void,
+                        &mut has_qkn as *mut _ as *mut c_void,
+                        &mut kv_ty_u as *mut _ as *mut c_void,
+                        &mut grp_u as *mut _ as *mut c_void,
+                        &mut b_u as *mut _ as *mut c_void,
+                        &mut theta as *mut _ as *mut c_void,
+                        &mut eps as *mut _ as *mut c_void,
+                        &mut inv_freq_p as *mut _ as *mut c_void,
+                        &mut out_q_f16 as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: Args match `acme_qk_norm_rope_kv_append_packed_f16`.
+                    unsafe {
+                        launch_kernel(
+                            &self.shared.stream,
+                            self.shared.mods.qk_norm_rope_kv_append_packed_f16,
+                            (
+                                ((self.cfg.n_heads + self.cfg.n_kv_heads) as u32)
+                                    .div_ceil(4)
+                                    .max(1),
+                                batch as u32,
+                                1,
+                            ),
+                            (32, 4, 1),
+                            &mut params,
+                            "acme_qk_norm_rope_kv_append_packed_f16",
+                        )?;
+                    }
                 }
                 q_written_f16 = use_fa_f16;
             } else {
@@ -161,13 +215,8 @@ impl CudaSession {
                 let mut q_p = self.shared.q_buf.ptr();
                 let mut qn_p = lw.attn_q_norm.as_ref().map_or(0, CudaBuffer::ptr);
                 let mut kn_p = lw.attn_k_norm.as_ref().map_or(0, CudaBuffer::ptr);
-                let mut kc_p = self.kv.k_buf.ptr();
-                let mut vc_p = self.kv.v_buf.ptr();
-                let mut ks_p = self.kv.k_scales.ptr();
-                let mut vs_p = self.kv.v_scales.ptr();
                 let mut sp_u = start_pos as u32;
                 let mut layer_u = layer as u32;
-                let mut n_ctx_u = self.kv.n_ctx as u32;
                 let mut nh_u = self.cfg.n_heads as u32;
                 let mut nkvh_u = self.cfg.n_kv_heads as u32;
                 let mut hd_u = self.cfg.head_dim as u32;
@@ -175,52 +224,112 @@ impl CudaSession {
                 let mut ilv_u = u32::from(self.rope_layout == RopeLayout::Interleaved);
                 let mut has_qkn = u32::from(lw.attn_q_norm.is_some() && lw.attn_k_norm.is_some());
                 let mut kv_ty_u = kv_ty;
-                let mut grp_u = self.kv.q8_group_size as u32;
                 let mut b_u = batch as u32;
                 let mut theta = self.cfg.rope_theta;
                 let mut eps = self.cfg.rms_eps;
                 let mut inv_freq_p = self.shared.rope_inv_freq.ptr();
-                let mut params: [*mut c_void; 23] = [
-                    &mut qkv_p as *mut _ as *mut c_void,
-                    &mut q_p as *mut _ as *mut c_void,
-                    &mut qn_p as *mut _ as *mut c_void,
-                    &mut kn_p as *mut _ as *mut c_void,
-                    &mut kc_p as *mut _ as *mut c_void,
-                    &mut vc_p as *mut _ as *mut c_void,
-                    &mut ks_p as *mut _ as *mut c_void,
-                    &mut vs_p as *mut _ as *mut c_void,
-                    &mut sp_u as *mut _ as *mut c_void,
-                    &mut layer_u as *mut _ as *mut c_void,
-                    &mut n_ctx_u as *mut _ as *mut c_void,
-                    &mut nh_u as *mut _ as *mut c_void,
-                    &mut nkvh_u as *mut _ as *mut c_void,
-                    &mut hd_u as *mut _ as *mut c_void,
-                    &mut rdim_u as *mut _ as *mut c_void,
-                    &mut ilv_u as *mut _ as *mut c_void,
-                    &mut has_qkn as *mut _ as *mut c_void,
-                    &mut kv_ty_u as *mut _ as *mut c_void,
-                    &mut grp_u as *mut _ as *mut c_void,
-                    &mut b_u as *mut _ as *mut c_void,
-                    &mut theta as *mut _ as *mut c_void,
-                    &mut eps as *mut _ as *mut c_void,
-                    &mut inv_freq_p as *mut _ as *mut c_void,
-                ];
-                // SAFETY: Args match `acme_qk_norm_rope_kv_append_packed`.
-                unsafe {
-                    launch_kernel(
-                        &self.shared.stream,
-                        self.shared.mods.qk_norm_rope_kv_append_packed,
-                        (
-                            ((self.cfg.n_heads + self.cfg.n_kv_heads) as u32)
-                                .div_ceil(4)
-                                .max(1),
-                            batch as u32,
-                            1,
-                        ),
-                        (32, 4, 1),
-                        &mut params,
-                        "acme_qk_norm_rope_kv_append_packed",
-                    )?;
+                if is_paged {
+                    let pool = self.shared.kv_pool.as_ref().unwrap();
+                    let bt_dev = self.paged_block_table_dev.as_ref().unwrap();
+                    let mut kc_p = pool.k_buf.ptr();
+                    let mut vc_p = pool.v_buf.ptr();
+                    let mut ks_p = pool.k_scales.ptr();
+                    let mut vs_p = pool.v_scales.ptr();
+                    let mut bt_p = bt_dev.ptr();
+                    let mut pt_u = pool.pool_tokens as u32;
+                    let mut grp_u = pool.q8_group_size as u32;
+                    let mut params: [*mut c_void; 24] = [
+                        &mut qkv_p as *mut _ as *mut c_void,
+                        &mut q_p as *mut _ as *mut c_void,
+                        &mut qn_p as *mut _ as *mut c_void,
+                        &mut kn_p as *mut _ as *mut c_void,
+                        &mut kc_p as *mut _ as *mut c_void,
+                        &mut vc_p as *mut _ as *mut c_void,
+                        &mut ks_p as *mut _ as *mut c_void,
+                        &mut vs_p as *mut _ as *mut c_void,
+                        &mut bt_p as *mut _ as *mut c_void,
+                        &mut sp_u as *mut _ as *mut c_void,
+                        &mut layer_u as *mut _ as *mut c_void,
+                        &mut pt_u as *mut _ as *mut c_void,
+                        &mut nh_u as *mut _ as *mut c_void,
+                        &mut nkvh_u as *mut _ as *mut c_void,
+                        &mut hd_u as *mut _ as *mut c_void,
+                        &mut rdim_u as *mut _ as *mut c_void,
+                        &mut ilv_u as *mut _ as *mut c_void,
+                        &mut has_qkn as *mut _ as *mut c_void,
+                        &mut kv_ty_u as *mut _ as *mut c_void,
+                        &mut grp_u as *mut _ as *mut c_void,
+                        &mut b_u as *mut _ as *mut c_void,
+                        &mut theta as *mut _ as *mut c_void,
+                        &mut eps as *mut _ as *mut c_void,
+                        &mut inv_freq_p as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: Args match `acme_qk_norm_rope_kv_append_packed_paged`.
+                    unsafe {
+                        launch_kernel(
+                            &self.shared.stream,
+                            self.shared.mods.qk_norm_rope_kv_append_packed_paged,
+                            (
+                                ((self.cfg.n_heads + self.cfg.n_kv_heads) as u32)
+                                    .div_ceil(4)
+                                    .max(1),
+                                batch as u32,
+                                1,
+                            ),
+                            (32, 4, 1),
+                            &mut params,
+                            "acme_qk_norm_rope_kv_append_packed_paged",
+                        )?;
+                    }
+                } else {
+                    let mut kc_p = self.kv.k_buf.ptr();
+                    let mut vc_p = self.kv.v_buf.ptr();
+                    let mut ks_p = self.kv.k_scales.ptr();
+                    let mut vs_p = self.kv.v_scales.ptr();
+                    let mut n_ctx_u = self.kv.n_ctx as u32;
+                    let mut grp_u = self.kv.q8_group_size as u32;
+                    let mut params: [*mut c_void; 23] = [
+                        &mut qkv_p as *mut _ as *mut c_void,
+                        &mut q_p as *mut _ as *mut c_void,
+                        &mut qn_p as *mut _ as *mut c_void,
+                        &mut kn_p as *mut _ as *mut c_void,
+                        &mut kc_p as *mut _ as *mut c_void,
+                        &mut vc_p as *mut _ as *mut c_void,
+                        &mut ks_p as *mut _ as *mut c_void,
+                        &mut vs_p as *mut _ as *mut c_void,
+                        &mut sp_u as *mut _ as *mut c_void,
+                        &mut layer_u as *mut _ as *mut c_void,
+                        &mut n_ctx_u as *mut _ as *mut c_void,
+                        &mut nh_u as *mut _ as *mut c_void,
+                        &mut nkvh_u as *mut _ as *mut c_void,
+                        &mut hd_u as *mut _ as *mut c_void,
+                        &mut rdim_u as *mut _ as *mut c_void,
+                        &mut ilv_u as *mut _ as *mut c_void,
+                        &mut has_qkn as *mut _ as *mut c_void,
+                        &mut kv_ty_u as *mut _ as *mut c_void,
+                        &mut grp_u as *mut _ as *mut c_void,
+                        &mut b_u as *mut _ as *mut c_void,
+                        &mut theta as *mut _ as *mut c_void,
+                        &mut eps as *mut _ as *mut c_void,
+                        &mut inv_freq_p as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: Args match `acme_qk_norm_rope_kv_append_packed`.
+                    unsafe {
+                        launch_kernel(
+                            &self.shared.stream,
+                            self.shared.mods.qk_norm_rope_kv_append_packed,
+                            (
+                                ((self.cfg.n_heads + self.cfg.n_kv_heads) as u32)
+                                    .div_ceil(4)
+                                    .max(1),
+                                batch as u32,
+                                1,
+                            ),
+                            (32, 4, 1),
+                            &mut params,
+                            "acme_qk_norm_rope_kv_append_packed",
+                        )?;
+                    }
                 }
             }
         } else {
@@ -662,6 +771,60 @@ impl CudaSession {
                         "acme_flash_attn_decode_splitk_reduce",
                     )?;
                 }
+            } else if use_fa_f16 {
+                let bt_dev = self.paged_block_table_dev.as_ref().unwrap();
+                let x_f16_buf = self.shared.x_f16_buf.as_ref().unwrap();
+                let mut q_p = self.shared.q_buf.ptr();
+                let mut kc_p = pool.k_buf.ptr();
+                let mut vc_p = pool.v_buf.ptr();
+                let mut ks_p = pool.k_scales.ptr();
+                let mut vs_p = pool.v_scales.ptr();
+                let mut bt_p = bt_dev.ptr();
+                let mut out_p = x_f16_buf.ptr();
+                let mut layer_u = layer as u32;
+                let mut pt_u = pool.pool_tokens as u32;
+                let mut nh_u = self.cfg.n_heads as u32;
+                let mut nkvh_u = self.cfg.n_kv_heads as u32;
+                let mut hd_u = self.cfg.head_dim as u32;
+                let mut kv_ty_u = kv_ty;
+                let mut grp_u = pool.q8_group_size as u32;
+                let mut sp_u = start_pos as u32;
+                let mut b_u = batch as u32;
+                let mut sc = scale;
+                let mut q_f16_u = u32::from(q_written_f16);
+                let mut params: [*mut c_void; 18] = [
+                    &mut q_p as *mut _ as *mut c_void,
+                    &mut kc_p as *mut _ as *mut c_void,
+                    &mut vc_p as *mut _ as *mut c_void,
+                    &mut ks_p as *mut _ as *mut c_void,
+                    &mut vs_p as *mut _ as *mut c_void,
+                    &mut bt_p as *mut _ as *mut c_void,
+                    &mut out_p as *mut _ as *mut c_void,
+                    &mut layer_u as *mut _ as *mut c_void,
+                    &mut pt_u as *mut _ as *mut c_void,
+                    &mut nh_u as *mut _ as *mut c_void,
+                    &mut nkvh_u as *mut _ as *mut c_void,
+                    &mut hd_u as *mut _ as *mut c_void,
+                    &mut kv_ty_u as *mut _ as *mut c_void,
+                    &mut grp_u as *mut _ as *mut c_void,
+                    &mut sp_u as *mut _ as *mut c_void,
+                    &mut b_u as *mut _ as *mut c_void,
+                    &mut sc as *mut _ as *mut c_void,
+                    &mut q_f16_u as *mut _ as *mut c_void,
+                ];
+                let gy = (batch as u32).div_ceil(32).max(1);
+                // SAFETY: Args match `acme_flash_attn_prefill_paged_f16`.
+                unsafe {
+                    launch_kernel(
+                        &self.shared.stream,
+                        self.shared.mods.flash_attn_prefill_paged_f16,
+                        (self.cfg.n_kv_heads as u32, gy, 1),
+                        (32, 4, 1),
+                        &mut params,
+                        "acme_flash_attn_prefill_paged_f16",
+                    )?;
+                }
+                attn_emitted_f16 = true;
             } else {
                 let bt_dev = self.paged_block_table_dev.as_ref().unwrap();
                 let mut q_p = self.shared.q_buf.ptr();

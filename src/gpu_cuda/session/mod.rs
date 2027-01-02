@@ -36,7 +36,7 @@ const CUDA_DEFAULT_PREFILL_BATCH_CAP: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CudaPrefillMode {
-    /// Default: `batch >= 64` -> pre-warmed `cuBLASLt` Tensor Cores, `10 <= batch < 64` -> WMMA MMQ.
+    /// Default: `batch >= 10` -> pre-warmed `cuBLASLt` Tensor Cores (`2..=9` -> `mmq_small`).
     Auto,
     /// Explicit `ACME_CUDA_PREFILL_MODE=mmq`.
     MmqWmma,
@@ -553,7 +553,7 @@ impl CudaSession {
             (&cublas, &x_f16_buf, &w_f16_scratch)
         {
             if let Some(lw0) = layers.first() {
-                if batch_cap >= 64 {
+                if batch_cap >= 16 {
                     let mut shapes: Vec<(usize, usize, u64, bool)> = vec![
                         (lw0.attn_q.out_dim, lw0.attn_q.in_dim, q_buf.ptr(), false),
                         (lw0.attn_k.out_dim, lw0.attn_k.in_dim, k_buf.ptr(), false),
@@ -588,9 +588,9 @@ impl CudaSession {
                             shapes.push((gu_n, d, f_buf.ptr(), fp16_inter_enabled));
                         }
                     }
-                    let mut warm_ms: Vec<usize> = Vec::with_capacity(2);
-                    for cand in [512usize, batch_cap] {
-                        if cand >= 64 && cand <= batch_cap && !warm_ms.contains(&cand) {
+                    let mut warm_ms: Vec<usize> = Vec::with_capacity(3);
+                    for cand in [16usize, 512usize, batch_cap] {
+                        if cand >= 16 && cand <= batch_cap && !warm_ms.contains(&cand) {
                             warm_ms.push(cand);
                         }
                     }

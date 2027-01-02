@@ -99,7 +99,9 @@ expected_abi = {
     "acme_qk_norm_rope_kv_append_batched": 18,
     "acme_qk_norm_rope_kv_append_paged_batched": 23,
     "acme_qk_norm_rope_kv_append_packed": 23,
+    "acme_qk_norm_rope_kv_append_packed_paged": 24,
     "acme_qk_norm_rope_kv_append_packed_f16": 24,
+    "acme_qk_norm_rope_kv_append_packed_f16_paged": 25,
     "acme_rmsnorm_f16": 6,
     "acme_rmsnorm_f32": 6,
     "acme_rmsnorm_q8_1": 8,
@@ -114,6 +116,7 @@ expected_abi = {
     "acme_flash_attn_prefill": 16,
     "acme_flash_attn_prefill_f16": 17,
     "acme_flash_attn_prefill_paged": 17,
+    "acme_flash_attn_prefill_paged_f16": 18,
     "acme_flash_attn_decode_splitk_part": 19,
     "acme_flash_attn_decode_splitk_part_batched": 12,
     "acme_flash_attn_decode_splitk_part_paged_batched": 17,
@@ -150,7 +153,9 @@ rust_abi_checks = [
     ("session.rs:swiglu_packed_f16", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_swiglu_packed_f16"', 4),
     ("session.rs:swiglu_packed_f16_in", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_swiglu_packed_f16_in"', 4),
     ("session.rs:qk_norm_rope_kv_append_packed", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_qk_norm_rope_kv_append_packed"', 23),
+    ("session.rs:qk_norm_rope_kv_append_packed_paged", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_qk_norm_rope_kv_append_packed_paged"', 24),
     ("session.rs:qk_norm_rope_kv_append_packed_f16", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_qk_norm_rope_kv_append_packed_f16"', 24),
+    ("session.rs:qk_norm_rope_kv_append_packed_f16_paged", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_qk_norm_rope_kv_append_packed_f16_paged"', 25),
     ("session.rs:qk_norm_rope_kv_append", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_qk_norm_rope_kv_append"', 26),
     ("session.rs:qk_norm_rope_kv_append_paged", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_qk_norm_rope_kv_append_paged"', 27),
     ("session.rs:qk_norm_rope_kv_append_batched", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_qk_norm_rope_kv_append_batched"', 18),
@@ -166,6 +171,7 @@ rust_abi_checks = [
     ("session.rs:flash_attn_prefill", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_flash_attn_prefill"', 16),
     ("session.rs:flash_attn_prefill_f16", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_flash_attn_prefill_f16"', 17),
     ("session.rs:flash_attn_prefill_paged", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_flash_attn_prefill_paged"', 17),
+    ("session.rs:flash_attn_prefill_paged_f16", sess, r'let mut params:\s*\[\*mut c_void;\s*(\d+)\]\s*=\s*\[(?:(?!let mut).)*?"acme_flash_attn_prefill_paged_f16"', 18),
 ]
 for label, src, pat, exp in rust_abi_checks:
     m = re.search(pat, src, re.S)
@@ -215,15 +221,20 @@ print(f"Q6_K_ALIGN_CHECK={'OK' if not q6k_align_bad else 'FAIL'}")
 for b in q6k_align_bad:
     print("  BAD:", b)
 
-# 6b. ops.cu `qk_norm_rope_kv_append_impl` must use `kv_pos`, never undefined `pos`, for KV indexing
+# 6b. ops.cu `*_impl` helpers must use `kv_pos`, never undefined `pos`, for KV indexing
 ops_txt = cu_texts["ops.cu"]
-impl_idx = ops_txt.find("static __device__ __forceinline__ void qk_norm_rope_kv_append_impl(")
-if impl_idx == -1:
-    impl_idx = ops_txt.find("void qk_norm_rope_kv_append_impl(")
-assert impl_idx != -1, "missing qk_norm_rope_kv_append_impl"
-impl_end = ops_txt.find("\n}\n", impl_idx)
-impl_body = ops_txt[impl_idx:impl_end] if impl_end != -1 else ops_txt[impl_idx:]
-kv_pos_bad = bool(re.search(r"\bn_ctx\s*\+\s*pos\b", impl_body))
+kv_pos_bad = False
+for impl_name in (
+    "qk_norm_rope_kv_append_impl",
+    "qk_norm_rope_kv_append_packed_impl",
+    "qk_norm_rope_kv_append_packed_f16_impl",
+):
+    impl_idx = ops_txt.find(f"void {impl_name}(")
+    assert impl_idx != -1, f"missing {impl_name}"
+    impl_end = ops_txt.find("\n}\n", impl_idx)
+    impl_body = ops_txt[impl_idx:impl_end] if impl_end != -1 else ops_txt[impl_idx:]
+    if re.search(r"\bn_ctx\s*\+\s*pos\b", impl_body):
+        kv_pos_bad = True
 for pk in ("acme_qk_norm_rope_kv_append_packed", "acme_qk_norm_rope_kv_append_packed_f16"):
     p_idx = ops_txt.find(f"void {pk}(")
     assert p_idx != -1, f"missing {pk}"
@@ -251,10 +262,13 @@ pw_idx = fa_txt.find("void flash_attn_prefill_wmma_paged(")
 assert pw_idx != -1, "missing flash_attn_prefill_wmma_paged"
 pw_end = fa_txt.find("\n}\n", pw_idx)
 pw_body = fa_txt[pw_idx:pw_end] if pw_end != -1 else fa_txt[pw_idx:]
+ep_idx = pw_body.find("if (OUT_F16)")
+ep_body = pw_body[ep_idx:] if ep_idx != -1 else pw_body
 paged_wmma_sync_ok = (
     "__shfl_sync" not in pw_body
     and "const float4* s_row4" in pw_body
-    and "if (gt < batch)" not in pw_body
+    and ep_idx != -1
+    and "if (gt < batch)" not in ep_body
 )
 print(f"PAGED_WMMA_SYNC_CHECK={'OK' if paged_wmma_sync_ok else 'FAIL'}")
 
@@ -286,7 +300,7 @@ ok = (
     and not dup_kernels
     and not missing_in_cu
     and not unused_in_rs
-    and len(loaded_set) == 71
+    and len(loaded_set) == 74
     and not abi_fails
     and not q6k_align_bad
     and not kv_pos_bad
